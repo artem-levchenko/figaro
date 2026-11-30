@@ -35,8 +35,11 @@ undo step and the ~150 ms wait for Figma's change report. Any other script
 whose code only reads skips the wait too: the plugin reads the code, and the
 script answers when it ends. Only a script that may write waits for the report.
 A writing script gets a checkpoint (a version in File → Version history) before
-the first one in a file and then hourly; --checkpoint LABEL forces one,
---no-checkpoint skips it. Every reply says what the script changed.
+the first one in a file and then hourly; a script whose code only reads, selects,
+moves the view or switches the page gets none. --checkpoint LABEL forces one,
+--no-checkpoint skips it. Every reply says what the script changed. An import by
+key or a figma.teamLibrary call that doesn't answer in 20 s (--import-timeout;
+icomp: 30 s) fails with an error the script can catch.
 
 Anywhere a node id is taken, `page` (current page) and `sel` (first selected
 node) work too, and so does a Figma link (Copy link to selection): its file
@@ -71,6 +74,8 @@ Helpers available inside exec'd code (as `h.*`):
 import argparse
 import json
 import os
+import re
+import shlex
 import socket
 import sys
 import time
@@ -106,6 +111,8 @@ AGENT = os.environ.get("FIGARO_AGENT") or None  # who is calling, shown in the f
 QUEUE_TIMEOUT = None  # max seconds to wait for a busy file; bridge default = --timeout
 READ_ONLY = False  # the plugin rolls back whatever the script changed
 CHECKPOINT = None  # a label forces a checkpoint, False skips it, None = hourly rule
+IMPORT_TIMEOUT = None  # seconds for a library call in the script; None = the plugin's 20 s
+LIBRARY_PROBE = 10  # doctor's library probe gives up after this many seconds
 
 # An agent's sandbox that keeps commands off the network (Codex, Cursor) blocks
 # 127.0.0.1 too: the call fails with "Operation not permitted", not "refused".
@@ -200,7 +207,7 @@ def _answer(body, status):
 
 
 def _exec(code, timeout=60, read_only=False, quick=False, libs=None, probe=False, images=None,
-          print_result=False, live=False):
+          print_result=False, live=False, import_timeout=None):
     """POST /exec. `live`: print the script's print() lines as it prints them, and leave them
     out of the reply's `logs` (an older bridge sends them all at the end, and _emit prints them)."""
     payload = {"code": code, "timeout": timeout}
@@ -214,6 +221,9 @@ def _exec(code, timeout=60, read_only=False, quick=False, libs=None, probe=False
         payload["read_only"] = True
     if CHECKPOINT is not None:
         payload["checkpoint"] = CHECKPOINT
+    import_timeout = import_timeout or IMPORT_TIMEOUT
+    if import_timeout:  # an older bridge ignores it, and the plugin keeps its own 20 s
+        payload["import_timeout"] = import_timeout
     if quick:  # a built-in reader — no undo step, change list or wait for Figma's events
         payload["quick"] = True
     if probe:  # doctor's check of the connection: the plugin's window doesn't show it
@@ -261,15 +271,65 @@ def _log_line(line):
     print(f"  log: {line}", file=sys.stderr, flush=True)
 
 
+NOTICE_ALWAYS = False  # status, doctor and targets show the "is released" notice every time
+
+
+def _notice_to_print(notice):
+    """The bridge's notice, with the "Figaro N is released" part dropped when this agent was told
+    today already: the skill says "tell the user once", and it came with every call. One stamp
+    file per agent name (one shared when none is given) next to the token file."""
+    if not notice:
+        return notice
+    parts = [p for p in notice.split("; ") if p]
+    keep = [p for p in parts if " is released (this is " not in p]
+    if len(keep) == len(parts) or NOTICE_ALWAYS:
+        return notice
+    today = time.strftime("%Y-%m-%d")
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", AGENT or "") or "shared"
+    stamp = figaro_token.token_path(PORT).parent / f"update-notice-{name}"
+    try:
+        seen = stamp.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        seen = ""
+    if seen == today:
+        return "; ".join(keep) or None
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(today, encoding="utf-8")
+    except OSError:
+        pass
+    return notice
+
+
+def _parsed_result(resp):
+    """--raw: a `result` string that is JSON becomes the value itself, so a consumer parses once;
+    the string stays under `result_text`."""
+    text = resp.get("result")
+    if not isinstance(text, str):
+        return resp
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return resp
+    out = {}
+    for k, v in resp.items():
+        out[k] = value if k == "result" else v
+        if k == "result":
+            out["result_text"] = text
+    return out
+
+
 def _emit(resp, raw=False):
     if raw:
+        resp = _parsed_result(resp)
         print(json.dumps(resp, indent=2, ensure_ascii=False))
         return 0 if resp.get("ok") else 1
 
     for line in resp.get("logs") or []:
         _log_line(line)
-    if resp.get("notice"):
-        print(f"   ⚠ {resp['notice']}", file=sys.stderr)
+    notice = _notice_to_print(resp.get("notice"))
+    if notice:
+        print(f"   ⚠ {notice}", file=sys.stderr)
     for line in _change_lines(resp):
         print(line, file=sys.stderr)
 
@@ -660,6 +720,8 @@ def cmd_doctor(args):
         return 1
     ok(f"round trip works ({r.get('elapsed_ms', '?')}ms)")
 
+    _library_probe(ok)
+
     status, r = _exec(
         "return {file: figma.root.name, page: figma.currentPage.name, "
         "pages: figma.root.children.length};", 10, quick=True, probe=True)
@@ -670,6 +732,45 @@ def cmd_doctor(args):
         print("\n  The plugin is bound to whichever file was open when you ran it.")
         print("  Switched files? Run the plugin again in the new one.")
     return 1 if stale else 0
+
+
+def _piped_script():
+    """`figaro exec <<'JS' … JS` without --stdin: the script on a piped stdin. None when stdin is
+    a terminal or cannot be read (then there is nothing to wait for)."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return None
+        try:
+            fd = sys.stdin.fileno()
+        except (OSError, ValueError, AttributeError):
+            return read_stdin()  # a stand-in stream with no descriptor: nothing to wait for
+        if os.name == "nt":
+            return None  # no heredoc there, and a pipe cannot be asked whether it has data
+        import select
+        ready, _, _ = select.select([fd], [], [], 0.5)
+        if not ready:
+            return None  # an open pipe that sends nothing (an agent's harness): do not wait for it
+        return read_stdin()
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _library_probe(ok):
+    """One read-only library request, LIBRARY_PROBE seconds at most: import by key
+    and figma.teamLibrary go minutes without an answer at times (2026-11-28),
+    while the rest of Figma answers. A line either way; never a failure of doctor."""
+    code = ("const t0 = Date.now();"
+            "await figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync();"
+            "return Date.now() - t0;")
+    status, r = _exec(code, LIBRARY_PROBE, quick=True, probe=True, import_timeout=LIBRARY_PROBE)
+    if r.get("ok"):
+        ms = r.get("value")
+        ok(f"library: answers ({ms} ms)" if isinstance(ms, (int, float)) else "library: answers")
+    elif status in (0, 504) or "did not answer" in str(r.get("error", "")):
+        print(f"  !  library: no answer in {LIBRARY_PROBE} s — imports by key will hang; "
+              "retry later or reload the file")
+    else:
+        print(f"  !  library: {r.get('error', 'no answer')}")
 
 
 def cmd_exec(args):
@@ -688,8 +789,14 @@ def cmd_exec(args):
     elif args.code:
         code = args.code
     else:
-        print("figaro: provide code (positional, --file, or --stdin)", file=sys.stderr)
-        return 2
+        code = _piped_script()
+        if code is None:
+            print("figaro: provide code (positional, --file, or --stdin)", file=sys.stderr)
+            return 2
+        if not code.strip():
+            print("figaro: stdin was empty: no script came through the pipe or heredoc "
+                  "(positional code, --file or --stdin also work)", file=sys.stderr)
+            return 2
     libs = cli_extras.read_libs(args.lib)
     images = cli_extras.read_images(args.image)
     # --raw prints the whole reply, `result` and `logs` included: the bridge sends it at the end.
@@ -874,6 +981,12 @@ def _add_common_flags(p):
                     help="skip the hourly checkpoint for this script")
 
 
+def _add_import_timeout(p, default, said):
+    p.add_argument("--import-timeout", type=cli_extras.above_zero, default=default, metavar="SECONDS",
+                   help=f"how long an import by key or a figma.teamLibrary call may take ({said}): "
+                        "then it fails with an error the script can catch, and the script goes on")
+
+
 class Parser(argparse.ArgumentParser):
     """argparse's parser, but a command's error names the flag it doesn't know. `exec -o out.json
     --stdin` took `out.json` for the script and said "argument --stdin: not allowed with argument
@@ -909,6 +1022,90 @@ def unknown_flags(parser, tokens):
     return out
 
 
+def _flag_table(ap):
+    """{flag: takes a value} of every command's flags: what `normalize_argv` may split or move."""
+    table = {}
+    for action in ap._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sp in action.choices.values():
+                for flag, a in sp._option_string_actions.items():
+                    if flag not in ("-h", "--help"):
+                        table[flag] = a.nargs != 0
+    return table
+
+
+def _known_flag(token, table):
+    """The flag a token is (`-T`, `--target=x`, or `-Tx`), or None."""
+    flag = token.split("=", 1)[0] if token.startswith("--") else token
+    if flag in table:
+        return flag
+    if not token.startswith("--") and len(token) > 2 and token[:2] in table and table[token[:2]]:
+        return token[:2]
+    return None
+
+
+def _split_glued(token, table):
+    """`-T KEY -A name` as one argument (a shell variable zsh does not split) → its pieces; None
+    when the item is anything else. Only an item that begins with a known flag, and whose every
+    other piece is a value of a flag before it: script code and the text of `figaro text` stay whole."""
+    if not token.startswith("-") or not re.search(r"\s", token):
+        return None
+    try:
+        pieces = shlex.split(token)
+    except ValueError:
+        return None
+    if len(pieces) < 2 or _known_flag(pieces[0], table) is None:
+        return None
+    wants_value = False
+    for piece in pieces:
+        flag = _known_flag(piece, table) if piece.startswith("-") else None
+        if piece.startswith("-") and flag is None and not wants_value:
+            return None
+        if flag is not None and not wants_value:
+            wants_value = table[flag] and "=" not in piece and piece == flag
+        elif wants_value:
+            wants_value = False
+        else:
+            return None  # a word no flag asked for: it is text, not flags
+    return pieces
+
+
+LEADING_FLAGS = ("-T", "--target", "-A", "--agent", "--timeout", "-t", "--raw", "-R", "--read-only")
+
+
+def normalize_argv(argv, ap):
+    """Two repairs of what agents send, before argparse sees it:
+    - one argument that holds several flags (`"-T KEY -A name"`) becomes separate arguments;
+    - `-T/-A/--timeout/--raw/-R` before the subcommand move behind it
+      (`figaro -T KEY -A name find …`). `--host` and `--port` stay where they are."""
+    table = _flag_table(ap)
+    out = []
+    for token in argv:
+        pieces = _split_glued(token, table)
+        out.extend(pieces if pieces else [token])
+    kept, moved, i = [], [], 0
+    while i < len(out):
+        token = out[i]
+        flag = _known_flag(token, table) if token.startswith("-") else None
+        if token.split("=", 1)[0] in ("--host", "--port"):
+            kept.append(token)
+            if "=" not in token and i + 1 < len(out):
+                kept.append(out[i + 1])
+                i += 1
+        elif flag in LEADING_FLAGS:
+            moved.append(token)
+            if table[flag] and "=" not in token and token == flag and i + 1 < len(out):
+                moved.append(out[i + 1])
+                i += 1
+        else:
+            break
+        i += 1
+    rest = out[i:]
+    if not moved or not rest or rest[0].startswith("-"):
+        return out  # no subcommand after the flags: leave it all to argparse
+    return kept + [rest[0]] + moved + rest[1:]
+
+
 def build_parser():
     ap = Parser(prog="figaro", description=__doc__.splitlines()[0],
                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -934,6 +1131,7 @@ def build_parser():
 
     p_exec = sub.add_parser("exec", help="run a JS script in the file: the Plugin API plus h.* helpers")
     _add_common_flags(p_exec)
+    _add_import_timeout(p_exec, None, "default 20")
     g = p_exec.add_mutually_exclusive_group()
     g.add_argument("code", nargs="?", help="the script, inline")
     g.add_argument("--file", "-f", help="read the script from a file")
@@ -985,6 +1183,7 @@ def build_parser():
         p = sub.add_parser(name, help="an instance of a published library component, by key"
                            if name == "import-component" else "short for import-component")
         _add_common_flags(p)
+        _add_import_timeout(p, 30, "default 30")
         p.add_argument("key")
         p.add_argument("--focus", action="store_true", help="scroll Figma's view to the instance")
 
@@ -1058,13 +1257,18 @@ def main():
         sys.argv.insert(1, "exec")
 
     ap = build_parser()
+    sys.argv[1:] = normalize_argv(sys.argv[1:], ap)
+    # `figaro -T KEY "<js>"`: the flags moved behind the script, so the script is the command now
+    if len(sys.argv) >= 2 and sys.argv[1] not in DISPATCH and not sys.argv[1].startswith("-"):
+        sys.argv.insert(1, "exec")
     args = ap.parse_args()
 
     if args.cmd is None:
         ap.print_help()
         sys.exit(2)
 
-    global HOST, PORT, TARGET, PARALLEL, AGENT, QUEUE_TIMEOUT, READ_ONLY, CHECKPOINT
+    global HOST, PORT, TARGET, PARALLEL, AGENT, QUEUE_TIMEOUT, READ_ONLY, CHECKPOINT, NOTICE_ALWAYS, IMPORT_TIMEOUT
+    NOTICE_ALWAYS = args.cmd in ("status", "doctor", "targets")
     HOST = args.host
     PORT = args.port
     if args.cmd == "exec":
@@ -1076,6 +1280,7 @@ def main():
     READ_ONLY = getattr(args, "read_only", False)
     CHECKPOINT = (False if getattr(args, "no_checkpoint", False)
                   else getattr(args, "checkpoint", None))
+    IMPORT_TIMEOUT = getattr(args, "import_timeout", None)
 
     try:
         rc = DISPATCH[args.cmd](args)

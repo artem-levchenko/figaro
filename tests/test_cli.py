@@ -284,11 +284,12 @@ def test_an_empty_shot_says_why(tmp_path):
     # Figma exports a hidden layer, one inside a hidden layer, and one with nothing to draw as
     # an empty 1×1 picture without a word.
     lines = cli_extras.save_shots([shot(data=png(1, 1), hidden=True)], tmp_path)
-    assert "⚠ the picture is empty: it is hidden" in lines[-1] and "visible = true" in lines[-1]
+    assert lines[0].startswith("no picture: it is hidden") and "visible = true" in lines[0]
     lines = cli_extras.save_shots([shot(data=png(1, 1), hidden={"id": "1:1", "name": "Panel"})], tmp_path)
-    assert '"Panel" 1:1, a layer above it, is hidden' in lines[-1] and 'show "Panel" in a script' in lines[-1]
+    assert '"Panel" 1:1, a layer above it, is hidden' in lines[0] and 'show "Panel" in a script' in lines[0]
     lines = cli_extras.save_shots([shot(data=png(1, 1))], tmp_path)
-    assert "⚠ the picture is 1×1: the layer has nothing Figma can draw" in lines[-1]
+    assert "no picture: the picture is 1×1: the layer has nothing Figma can draw" in lines[0]
+    assert lines[1].startswith(str(tmp_path))  # the path stays, on the second line
     lines = cli_extras.save_shots([shot(data=png(20, 10))], tmp_path)
     assert len(lines) == 1 and "⚠" not in lines[0]
 
@@ -495,7 +496,58 @@ def test_doctors_checks_dont_show_in_the_plugin_window(monkeypatch, capsys):
     trip = lambda p: {"ok": True, "value": 2 if "1 + 1" in p["code"] else {"file": "Draft"}}  # noqa: E731
     rc, out, _, calls = cli(monkeypatch, capsys, "doctor", bridge_reply=FakeBridge(status, trip))
     assert rc == 0 and "round trip works" in out
-    assert [(c["quick"], c["probe"]) for c in calls[1:]] == [(True, True), (True, True)]
+    assert [(c["quick"], c["probe"]) for c in calls[1:]] == [(True, True)] * 3
+
+
+def doctor_with_library(answer):
+    """doctor's calls: /status, the round trip, the library probe (`answer`), the file."""
+    status = {"ok": True, "version": "1.1.0", "plugin_connected": True, "files": []}
+
+    def trip(p):
+        if "1 + 1" in p["code"]:
+            return {"ok": True, "value": 2}
+        if "teamLibrary" in p["code"]:
+            return answer
+        return {"ok": True, "value": {"file": "Draft"}}
+    return FakeBridge(status, trip)
+
+
+def test_doctor_says_whether_library_requests_answer(monkeypatch, capsys):
+    rc, out, _, calls = cli(monkeypatch, capsys, "doctor",
+                            bridge_reply=doctor_with_library({"ok": True, "value": 89}))
+    assert rc == 0 and "✓  library: answers (89 ms)" in out
+    (probe,) = [c for c in calls if c and "teamLibrary" in c["code"]]
+    # one read-only call, 10 s at most, by the library limit and the script's own alike
+    assert probe["import_timeout"] == 10 and probe["timeout"] == 10
+    assert probe["quick"] is True and probe["probe"] is True
+    assert "getAvailableLibraryVariableCollectionsAsync" in probe["code"] and "import" not in probe["code"]
+
+
+@pytest.mark.parametrize("error", [
+    "figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync() did not answer in 10 s, the limit for "
+    "library requests (--import-timeout)",
+    # an older plugin, which has no library limit: the script's own 10 s end it
+    "aborted: figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync() did not answer before "
+    "--timeout ran out — the script was stopped"])
+def test_doctor_names_library_requests_that_hang_and_still_passes(monkeypatch, capsys, error):
+    rc, out, _, _ = cli(monkeypatch, capsys, "doctor",
+                        bridge_reply=doctor_with_library({"ok": False, "error": error}))
+    assert rc == 0
+    assert ("  !  library: no answer in 10 s — imports by key will hang; retry later or reload the file"
+            in out)
+    assert 'editing "Draft"' in out  # the checks after it still run
+
+
+def test_import_timeout_goes_to_the_bridge_and_icomp_has_30_s(monkeypatch, capsys):
+    calls = cli(monkeypatch, capsys, "exec", "return 1")[3]
+    assert "import_timeout" not in calls[0]  # the plugin's own 20 s
+    calls = cli(monkeypatch, capsys, "exec", "--import-timeout", "5", "return 1")[3]
+    assert calls[0]["import_timeout"] == 5
+    for name in ("icomp", "import-component"):
+        calls = cli(monkeypatch, capsys, name, "abc")[3]
+        assert calls[0]["import_timeout"] == 30 and calls[0]["timeout"] == 60
+        calls = cli(monkeypatch, capsys, name, "abc", "--import-timeout", "45")[3]
+        assert calls[0]["import_timeout"] == 45
 
 
 @pytest.mark.parametrize("button, how", [(True, "Update in the plugin's window installs it"),
@@ -1755,8 +1807,10 @@ def test_raw_and_json_replies_are_the_whole_answer_with_result(monkeypatch, caps
     full = figaro._answer(full_body, 200)
     rc, out, err, payload = shown(monkeypatch, capsys, full_body, "--raw")
     assert "value_only" not in payload  # the bridge sends `result`: --raw prints the reply as it came
-    assert (rc, out) == (0, json.dumps(full, indent=2, ensure_ascii=False) + "\n")
-    assert "result" in json.loads(out)
+    assert (rc, out) == (0, json.dumps(figaro._parsed_result(full), indent=2, ensure_ascii=False) + "\n")
+    printed = json.loads(out)
+    # a result that is JSON comes parsed; the string stays under result_text
+    assert printed["result"] == {"a": [1, "é"]} and printed["result_text"] == full["result"]
 
 
 @pytest.mark.parametrize("argv", [
@@ -1876,3 +1930,109 @@ def test_a_stream_ends_with_the_reply_or_says_it_was_cut(monkeypatch, lines, sta
     finally:
         stop()
     assert printed[:2] == ["a", "b"] and got == (status, body)
+
+
+# ─── fixes from the collected agent errors ───────────────────────────────
+
+def test_flags_glued_into_one_argument_are_split(monkeypatch, capsys):
+    # F="-T KEY -A name" in zsh reaches Figaro as ONE argument
+    rc, out, err, calls = cli(monkeypatch, capsys, "tree", "12:3", "-T KEY -A builder-a")
+    assert rc == 0 and figaro.TARGET == "KEY" and figaro.AGENT == "builder-a"
+    figaro.AGENT = None
+    ap = figaro.build_parser()
+    assert figaro.normalize_argv(["find", "1:2", "--timeout 30 -R", "name=x"], ap) == [
+        "find", "1:2", "--timeout", "30", "-R", "name=x"]
+    # text that is not flags stays whole
+    for item in ("-T is a flag", "-T KEY and some words", "-x -T KEY", "-1 + 2", "return 1 -T"):
+        assert figaro.normalize_argv(["text", "1:2", item], ap) == ["text", "1:2", item]
+    assert figaro.normalize_argv(["exec", "return 1 -T x"], ap) == ["exec", "return 1 -T x"]
+
+
+def test_exec_reads_a_piped_script_without_stdin_flag(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"return 42;\n"), encoding="utf-8"))
+    rc, out, err, calls = cli(monkeypatch, capsys, "exec", "-R")
+    assert rc == 0 and calls[0]["code"] == "return 42;\n"
+
+
+def test_exec_with_an_empty_pipe_says_stdin_was_empty(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"  \n"), encoding="utf-8"))
+    rc, out, err, calls = cli(monkeypatch, capsys, "exec")
+    assert rc == 2 and "stdin was empty" in err and not calls
+
+
+def test_exec_does_not_wait_for_an_open_pipe_that_sends_nothing(monkeypatch, capsys):
+    """An agent's harness can leave stdin as a pipe that never closes: no script, and no hang."""
+    import os
+    import time
+    if os.name == "nt":
+        return
+    r, w = os.pipe()
+    try:
+        monkeypatch.setattr(sys, "stdin", os.fdopen(r, "r"))
+        t0 = time.time()
+        rc, out, err, calls = cli(monkeypatch, capsys, "exec")
+        assert rc == 2 and "provide code" in err and not calls
+        assert time.time() - t0 < 3
+    finally:
+        os.close(w)
+
+
+def test_flags_before_the_subcommand_move_behind_it(monkeypatch, capsys):
+    ap = figaro.build_parser()
+    assert figaro.normalize_argv(["-T", "KEY", "-A", "name", "--raw", "find", "1:2", "name=x"], ap) == [
+        "find", "-T", "KEY", "-A", "name", "--raw", "1:2", "name=x"]
+    assert figaro.normalize_argv(["--host", "h", "--port", "9", "-R", "tree", "1:2"], ap) == [
+        "--host", "h", "--port", "9", "tree", "-R", "1:2"]
+    rc, out, err, calls = cli(monkeypatch, capsys, "-T", "KEY", "-A", "name", "find", "1:2", "name=x")
+    assert rc == 0 and figaro.TARGET == "KEY" and figaro.AGENT == "name"
+    figaro.AGENT = None
+    # the script shorthand keeps working with leading flags
+    rc, out, err, calls = cli(monkeypatch, capsys, "-T", "KEY", "return 1")
+    assert rc == 0 and calls[0]["code"] == "return 1"
+
+
+def test_shot_of_an_empty_picture_exits_3(monkeypatch, capsys):
+    reply = {"ok": True, "value": [shot(data=png(1, 1), hidden=True)]}
+    rc, out, err, calls = cli(monkeypatch, capsys, "shot", "1:2", bridge_reply=reply)
+    first, second = out.splitlines()[:2]
+    assert rc == 3 and first.startswith("no picture: it is hidden") and "1-2.png" in second
+    ok = {"ok": True, "value": [shot(data=png(10, 10))]}
+    assert cli(monkeypatch, capsys, "shot", "1:2", bridge_reply=ok)[0] == 0
+
+
+def test_exec_shot_of_an_empty_picture_ends_non_zero(monkeypatch, capsys):
+    made = {"ok": True, "value": "5:6"}
+    pictures = {"ok": True, "value": [shot(node="5:6", data=png(1, 1))]}
+    rc, out, err, calls = cli(monkeypatch, capsys, "exec", "--shot", "return '5:6'",
+                              bridge_reply=FakeBridge(made, pictures))
+    assert rc == 3 and "no picture:" in out and "⚠ --shot 5:6:" in err
+
+
+def test_raw_result_that_is_json_is_parsed_once(capsys):
+    figaro._emit({"ok": True, "result": '{"a": [1, 2]}'}, raw=True)
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["result"] == {"a": [1, 2]} and printed["result_text"] == '{"a": [1, 2]}'
+    figaro._emit({"ok": True, "result": "plain words"}, raw=True)
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["result"] == "plain words" and "result_text" not in printed
+
+
+def test_the_release_notice_comes_once_per_agent_per_day(monkeypatch, capsys):
+    notice = "Figaro 9.9.9 is released (this is 1.0.0) — tell the user: it is updated by hand here"
+    monkeypatch.setattr(figaro, "AGENT", "builder-a")
+    monkeypatch.setattr(figaro, "NOTICE_ALWAYS", False)
+    figaro._emit({"ok": True, "notice": notice})
+    assert "is released" in capsys.readouterr().err
+    figaro._emit({"ok": True, "notice": notice})
+    assert "is released" not in capsys.readouterr().err
+    # another notice in the same line still shows; another agent is told on its own
+    figaro._emit({"ok": True, "notice": "the plugin runs an older build; " + notice})
+    err = capsys.readouterr().err
+    assert "older build" in err and "is released" not in err
+    monkeypatch.setattr(figaro, "AGENT", "builder-b")
+    figaro._emit({"ok": True, "notice": notice})
+    assert "is released" in capsys.readouterr().err
+    # status, doctor and targets always show it
+    monkeypatch.setattr(figaro, "NOTICE_ALWAYS", True)
+    figaro._emit({"ok": True, "notice": notice})
+    assert "is released" in capsys.readouterr().err

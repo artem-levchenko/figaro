@@ -9,6 +9,46 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+### Added
+
+- **`figaro doctor` says whether library requests answer.** One read-only library call, 10 s at most, gives a
+  line: `library: answers (89 ms)`, or `library: no answer in 10 s — imports by key will hang; retry later or
+  reload the file`. It never makes `doctor` fail.
+
+### Changed
+
+- **A library call that doesn't answer fails in 20 s, not at the script's `--timeout`.** On 2026-11-28
+  `figma.importComponentByKeyAsync()` went 25 to 420 s without an answer in two files, even for a component the
+  file already used, and 40 minutes later took 89 ms. Now an import by key (`importComponentByKeyAsync`,
+  `importComponentSetByKeyAsync`, `importStyleByKeyAsync`, `figma.variables.importVariableByKeyAsync`, and the
+  helpers that call them) or a `figma.teamLibrary` call fails after `--import-timeout` seconds (20 by default;
+  `icomp` 30) with an error the script can catch to go on without it. Uncaught, the reply names the call and
+  how long it waited, with what the script had changed before it, and the hint no longer says a retry is
+  unlikely to help: this is usually temporary — run `figaro doctor`, retry in a few minutes, or reload the file.
+
+### Fixed
+
+- **A script that changes nothing in the document saves no version.** The automatic checkpoint — before the
+  first writing script in a file, then hourly — was decided before the script ran, so one that only set
+  `figma.currentPage.selection` saved "Figaro · before changes by …" in a shared library's history. Now the
+  plugin saves it only when the script's code may change the document; selecting, moving the view and
+  switching the page don't count. A version saved after the first change would already hold it, so the code
+  decides, read as it is for `-R` and `undo`, where whatever is unclear counts as a write. A script that saved
+  no version leaves the hour unused. `--checkpoint "label"` still saves one before any script.
+- **Flags in one shell variable work.** `F="-T KEY -A name"; figaro tree 1:2 $F` reaches Figaro as one argument in
+  zsh, and made up 110 of 188 errors in the collected sessions. An argument that begins with a known flag and
+  holds only flags and their values is split; script code and text are never split. When the `-T` value still
+  carries flags, the bridge says so and names the fix (`${=VAR}`, an array, a shell function).
+- **Flags before the subcommand work:** `figaro -T KEY -A name find …` (also `--timeout`, `--raw`, `-R`).
+- **`figaro exec <<'JS' … JS` reads the heredoc** without `--stdin`; an empty stdin says "stdin was empty".
+- **`figaro shot` of an empty picture exits with code 3** and prints `no picture: <reason>` before the path;
+  `exec --shot` ends with code 3 and the `⚠ --shot` line.
+- **`--raw` prints a JSON `result` parsed**, and keeps the string under `result_text`.
+- **The "Figaro N is released" notice comes once per agent name per day** (a stamp file next to the token);
+  `status`, `doctor` and `targets` always show it.
+- **Three more hints:** a `PATTERN` paint cannot be written (keep or clone the layer), `figma.mixed` is a
+  symbol, and an `h.hex` error for a colour object.
+
 ## [1.14.0] — 2026-11-26
 
 ### Changed

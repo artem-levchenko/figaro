@@ -1,6 +1,7 @@
 """The bridge's side of exec: change reports, read-only, checkpoints, undo.
 
-    POST /exec    {..., read_only?, checkpoint?, quick?, libs?, images?, value_only?, stream?}
+    POST /exec    {..., read_only?, checkpoint?, quick?, libs?, images?, value_only?, stream?,
+                   import_timeout?}
                   -> {..., changes?, line?, source?, lib?, lib_missing?, rolled_back?, checkpoint?}
                   stream: once the script prints, NDJSON — {"logs": [...]} lines, then the
                   reply with its "status" (bridge.Live)
@@ -38,11 +39,18 @@ import figma_links
 # writing script in a file, then at most once an hour. Everyone with access to
 # the file sees its title in File → Version history. "Save versions as agents
 # work" off in the window's settings stops these; a label still saves one.
+# The bridge sends an automatic one as `checkpointAuto`, and the plugin skips it
+# for a script whose code changes nothing in the document (selection, view,
+# page): its reply then says `skipped`, and the hour is not counted as used.
 CHECKPOINT_EVERY = 60 * 60
 STATE_DIR = Path(os.environ.get("FIGARO_STATE_DIR") or Path.home() / ".cache" / "figaro")
 CHECKPOINTS_FILE = STATE_DIR / "checkpoints.json"
 CHECKPOINTS: dict = {}  # document id -> unix time of the last checkpoint we made there
 _loaded = False
+# document id -> the time CHECKPOINTS had before a checkpoint was sent there:
+# put back when the plugin's reply says that no version was saved. One per
+# document, as a file's writers run one at a time (the file's lock).
+_BEFORE: dict = {}
 
 RELOAD_WAIT = 15.0  # seconds for the reloaded plugin to connect again
 
@@ -59,6 +67,8 @@ class Options(NamedTuple):
                                    # renders the text (result_text.render); the plugin never sees this
     stream: bool = False           # print() lines go to the caller as they come (bridge.Live);
                                    # the plugin never sees this either
+    import_timeout: float | None = None  # seconds a library call (import by key, figma.teamLibrary)
+                                         # may take in the script; None: the plugin's own 20 s
 
 
 IMAGES_MAX = 20            # files in one request
@@ -91,8 +101,11 @@ def exec_options(body):
     stream = body.get("stream", False)
     if not isinstance(stream, bool):
         raise ValueError("'stream' must be true or false")
+    import_timeout = body.get("import_timeout")
+    if import_timeout is not None:
+        import_timeout = bridge._seconds(import_timeout, "import_timeout")
     return Options(read_only or quick, checkpoint, quick, _libs(body.get("libs")),
-                   _images(body.get("images")), value_only, stream)
+                   _images(body.get("images")), value_only, stream, import_timeout)
 
 
 def _libs(value):
@@ -131,9 +144,14 @@ def exec_fields(conn_id, agent, opts, parallel=False):
         fields["quick"] = True
     if agent:
         fields["agent"] = agent
-    title = None if opts.quick else _checkpoint_title(conn_id, agent, read_only, opts.checkpoint)
+    title, auto = (None, False) if opts.quick else _checkpoint_title(
+        conn_id, agent, read_only, opts.checkpoint)
     if title:
         fields["checkpoint"] = title
+        if auto:  # the plugin may skip it: a script that changes nothing gets no version
+            fields["checkpointAuto"] = True
+    if opts.import_timeout is not None:
+        fields["importTimeout"] = opts.import_timeout
     if opts.libs:
         fields["libs"] = _lib_fields(conn_id, opts.libs)
     if opts.images:
@@ -183,19 +201,24 @@ def resolve_target(target):
 
 
 def _checkpoint_title(conn_id, agent, read_only, requested):
+    """(title, automatic) of the checkpoint to send, or (None, False). The time
+    is recorded at once — the next queued writer must see it — and the one before
+    is kept, for a reply that says no version was saved (decorate)."""
     if requested is False:
-        return None
+        return None, False
     doc = _doc(conn_id)
-    if isinstance(requested, str):
-        _remember(doc, time.time())
-        return f"Figaro · {requested}"
-    if read_only or not bridge_settings.on("versions"):
-        return None
     last = _checkpoints().get(doc)
+    if isinstance(requested, str):
+        _BEFORE[doc] = last
+        _remember(doc, time.time())
+        return f"Figaro · {requested}", False
+    if read_only or not bridge_settings.on("versions"):
+        return None, False
     if last is not None and time.time() - last < CHECKPOINT_EVERY:
-        return None
+        return None, False
+    _BEFORE[doc] = last
     _remember(doc, time.time())
-    return f"Figaro · before changes by {agent or 'an agent'}"
+    return f"Figaro · before changes by {agent or 'an agent'}", True
 
 
 def _doc(conn_id):
@@ -246,8 +269,14 @@ def decorate(body, result, entry):
         body["notice"] = f"{body['notice']}; {notice}" if body.get("notice") else notice
     info = bridge.PLUGINS.get(entry.get("conn")) or {}
     checkpoint = result.get("checkpoint")
-    if isinstance(checkpoint, dict) and checkpoint.get("error") and entry.get("conn"):
-        _remember(_doc(entry["conn"]), None)
+    if isinstance(checkpoint, dict) and (checkpoint.get("error") or checkpoint.get("skipped")):
+        if entry.get("conn"):  # no version was saved: the next writer tries again, the hour is not used
+            doc = _doc(entry["conn"])
+            _remember(doc, _BEFORE.pop(doc, None))
+        if checkpoint.get("skipped"):  # nothing to tell: the script changed nothing a version would keep
+            body.pop("checkpoint", None)
+    elif checkpoint is not None and entry.get("conn"):
+        _BEFORE.pop(_doc(entry["conn"]), None)
     for digest in result.get("libMissing") or []:
         (info.get("sent_libs") or {}).pop(digest, None)
         body["lib_missing"] = True  # the script did not run: a retry sends the code and is safe

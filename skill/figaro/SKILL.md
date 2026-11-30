@@ -38,6 +38,8 @@ The references next to this file — read each one when you reach its step:
   asks (then `bash start-bridge.sh --stop` in the Figaro folder).
 - Name yourself: `-A <name>` in every call, a short role such as `-A designer`. The user sees it in the
   plugin's window, other agents in the file's queue, and `undo` won't undo another agent's script.
+- Don't keep flags in a string variable (`F="-T KEY -A name"`: zsh passes it as one argument). Use a shell
+  function: `f() { figaro "$@" -T KEY -A name; }`.
 
 ## 2. The loop: look → change → look
 
@@ -158,8 +160,9 @@ JS
 
 - **A checkpoint is saved by itself**: before the first script that writes to the file, then once an hour —
   a version "Figaro · before changes by …" in File → Version history, which everyone with access to the file
-  sees. The user can turn this off in the plugin's settings: then the answer has no `checkpoint:` line. Before
-  a risky bulk edit add `--checkpoint "before <what>"`, which saves one either way.
+  sees. A script whose code only reads, selects, moves the view or switches the page gets none. The user can
+  turn this off in the plugin's settings: then the answer has no `checkpoint:` line. Before a risky bulk edit
+  add `--checkpoint "before <what>"`, which saves one either way.
 - **`figaro undo -T …`** undoes the last script in the file that changed something: one that changed nothing
   is skipped, so check whose script and how long ago in the answer. It refuses when the file changed after
   that script, or when the script was another agent's (a script without `-A` counts as anyone's) — then tell

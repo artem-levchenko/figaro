@@ -9,7 +9,7 @@ figma.showUI(__html__, { width: UI_WIDTH, height: 70, title: "Figaro Relay", the
 // disk and asks for a re-Run when they differ, because a running plugin keeps
 // the code it started with. Bump it on every change to plugin/ —
 // tests/test_plugin_version.py fails until you do.
-const PLUGIN_VERSION = "2026-11-26.4";
+const PLUGIN_VERSION = "2026-11-28.1";
 
 // What this build can do beyond a plain exec, so the bridge knows which
 // requests it may send (an older build gets `figaro reload` first).
@@ -143,6 +143,11 @@ function stopped(e) {
   return !!e && typeof e.message === "string" && e.message.indexOf("aborted: ") === 0;
 }
 
+// A library call that did not answer within --import-timeout (makeGate): no answer from Figma either.
+function unanswered(e) {
+  return !!e && e.libraryTimeout === true;
+}
+
 async function resolveVar(varOrId, fig) {
   if (varOrId == null) return null;
   if (typeof varOrId !== "string") return varOrId;
@@ -168,7 +173,7 @@ async function resolveVar(varOrId, fig) {
   try {
     return await fig.variables.importVariableByKeyAsync(varOrId);
   } catch (e) {
-    if (stopped(e)) throw e;  // the deadline, not a key Figma refused
+    if (stopped(e) || unanswered(e)) throw e;  // the deadline or the library limit, not a key Figma refused
     return null;
   }
 }
@@ -467,13 +472,27 @@ const GATES = new Map();  // exec id -> fail()
 // script stopped at --timeout is told where its time went (`spent`): 68 imports
 // by key of a few seconds each used up three minutes, and the one running at
 // the deadline was not a call that hung.
-function makeGate(id, deadline) {
+//
+// A library call (import by key, figma.teamLibrary) has a shorter limit of its
+// own, `importMs` (--import-timeout, IMPORT_LIMIT_MS by default): on 2026-11-28
+// importComponentByKeyAsync went 25 to 420 s without an answer in two files, for
+// a component the file already used, and 40 minutes later took 89 ms. At the
+// limit the call fails with an error the script can catch and go on without the
+// import; uncaught, the reply names the call and how long it waited, and the
+// change report says what the script had done before it.
+const LIBRARY_CALL = /^(?:import\w*ByKeyAsync|variables\.importVariableByKeyAsync|teamLibrary\.\w+)$/;
+const IMPORT_LIMIT_MS = 20000;
+function seconds(ms) {
+  return (ms < 10000 ? Math.round(ms / 100) / 10 : Math.round(ms / 1000)) + " s";
+}
+function makeGate(id, deadline, importMs) {
   let fail;
   const lost = new Promise((_, reject) => { fail = reject; });
   lost.catch(() => {});  // a script that awaited nothing never looks at it
   const started = Date.now();
   const timer = deadline === Infinity ? null : setTimeout(() => fail("timeout"), Math.max(0, deadline - started));
   const calls = new Map();  // name -> { n, ms, open: the calls not answered yet, each { t0 } }
+  const limits = new Set();  // the library limits' timers still running
   GATES.set(id, fail);
   return {
     race(p, name) {
@@ -486,16 +505,35 @@ function makeGate(id, deadline) {
       tally.n++;
       const call = { t0 };  // its own object: two calls can start in the same millisecond
       tally.open.add(call);
-      const done = () => { tally.ms += Date.now() - t0; tally.open.delete(call); };
+      let limit = null;  // the library limit's timer
+      const done = () => {
+        tally.ms += Date.now() - t0;
+        tally.open.delete(call);
+        if (limit !== null) { clearTimeout(limit); limits.delete(limit); }
+      };
       Promise.resolve(p).then(done, done);
-      return Promise.race([p, lost.then(null, (why) => {
+      const racers = [p];
+      if (importMs > 0 && importMs !== Infinity && LIBRARY_CALL.test(name)) {
+        const slow = new Error("figma." + name + "() did not answer in " + seconds(importMs) +
+          ", the limit for library requests (--import-timeout)");
+        slow.libraryTimeout = true;
+        racers.push(new Promise((_, reject) => {
+          limit = setTimeout(() => {
+            limits.delete(limit);
+            limit = null;
+            reject(slow);
+          }, importMs);
+          limits.add(limit);
+        }));
+      }
+      return Promise.race(racers.concat(lost.then(null, (why) => {
         // Many calls that each answered used the time up, not this one.
         if (why === "timeout" && tally.n > 1 && Date.now() - t0 < (Date.now() - started) / 2) {
           hung.message = "aborted: --timeout ran out while the script waited for figma." + name + "() — " +
             "the script was stopped";
         }
         throw hung;
-      })]);
+      })));
     },
     // { text: "of the 181 s it ran, its calls to Figma took 178 s: figma.importComponentByKeyAsync() ×41,
     // 150 s; …", mostly: whether they took half of it or more }, or null when they took under a second.
@@ -506,13 +544,18 @@ function makeGate(id, deadline) {
       })).sort((a, b) => b.ms - a.ms);
       const total = rows.reduce((s, r) => s + r.ms, 0);
       if (total < 1000) return null;
-      const sec = (ms) => (ms < 10000 ? Math.round(ms / 100) / 10 : Math.round(ms / 1000)) + " s";
+      const sec = seconds;
       const text = "of the " + sec(now - started) + " it ran, its calls to Figma took " + sec(total) + ": " +
         rows.slice(0, 3).filter((r) => r.ms >= 100).map((r) => "figma." + r.name + "() ×" + r.n + ", " + sec(r.ms))
           .join("; ") + (rows.length > 3 ? "; …" : "");
       return { text, mostly: total * 2 >= now - started };
     },
-    close() { if (timer !== null) clearTimeout(timer); GATES.delete(id); },
+    close() {
+      if (timer !== null) clearTimeout(timer);
+      for (const t of limits) clearTimeout(t);
+      limits.clear();
+      GATES.delete(id);
+    },
   };
 }
 
@@ -709,7 +752,10 @@ figma.ui.onmessage = async (msg) => {
     await afterRead(id, budget);
     if (ABORTED.has(id)) {  // the bridge's abort (Stop) came while it waited: the script never starts
       ABORTED.delete(id);
-      figma.ui.postMessage({ type: "error", id, text: ABORTED_TEXT, stack: null });
+      const stop = { type: "error", id, text: ABORTED_TEXT, stack: null };
+      // no version was saved: the bridge doesn't count the hour as used
+      if (msg.checkpoint) stop.checkpoint = { skipped: "the script never started", title: String(msg.checkpoint) };
+      figma.ui.postMessage(stop);
       return;
     }
     // A --parallel read ended while it waited, or reads kept the window open
@@ -764,13 +810,15 @@ figma.ui.onmessage = async (msg) => {
   // the CLI's own readers, which change nothing — skips all that.
   const run = writes ? startRun(id, { agent: msg.agent, readOnly: msg.readOnly === true, writes, shared }) : null;
   if (run) figma.commitUndo();  // whatever came before is not this run's step
-  const checkpoint = run && msg.checkpoint ? await saveCheckpoint(msg.checkpoint) : null;
+  const checkpoint = run && msg.checkpoint ? await checkpointFor(msg, writes) : null;
 
   CURRENT_PRINT = print;
   let ok = false;
   let result, error, shifts = null;
   const libErrors = { missing: [] };
-  const gate = makeGate(id, deadline);
+  const importMs = typeof msg.importTimeout === "number" && msg.importTimeout > 0
+    ? msg.importTimeout * 1000 : IMPORT_LIMIT_MS;
+  const gate = makeGate(id, deadline, importMs);
   try {
     const fig = scriptFigma(h.aborted, print, gate);
     h[SCRIPT_FIGMA] = fig;  // a helper's import by key ends at the deadline too
@@ -2006,6 +2054,23 @@ function scriptFigma(isAborted, print, gate) {
     // Lazy — reading figma.teamLibrary needs the manifest's permission
     get teamLibrary() { return library || (library = forward(figma.teamLibrary, {}, guard, "teamLibrary.")); },
   }, guard, "");
+}
+
+// The checkpoint before a script. One the bridge sends on its own
+// (`checkpointAuto`: the first writer in a file, then hourly) is saved only when
+// the script's code may change the document: a script that only reads, selects,
+// moves the view or switches the page saved a version «before changes» in a
+// shared library, though nothing changed. The version has to be saved before
+// the first change — one saved after it would hold that change, and Figma
+// reports changes only after they are made — so the code decides, read as for
+// -R and undo (writesOf), where whatever is unclear counts as a write. A label
+// (`--checkpoint`) always saves. `skipped` tells the bridge that no version was
+// saved, so its hourly timer isn't used up.
+async function checkpointFor(msg, writes) {
+  if (msg.checkpointAuto === true && !writes.any) {
+    return { skipped: "the script's code changes nothing in the document", title: String(msg.checkpoint) };
+  }
+  return await saveCheckpoint(msg.checkpoint);
 }
 
 async function saveCheckpoint(title) {

@@ -411,9 +411,25 @@ async def guard(request: web.Request, handler):
 FROZEN_HINT = ("node.fills, node.strokes, node.effects and their paints are frozen: copy the array "
                "(JSON.parse(JSON.stringify(node.fills))), change the copy and assign it whole, "
                "or use h.solid(), h.bF(), h.bS()")
+# Import by key and figma.teamLibrary went 25 to 420 s without an answer on
+# 2026-11-28, and the same call took 89 ms 40 minutes later, with no restart.
+LIBRARY_HINT = ("library requests do not answer right now. This is usually temporary: run `figaro "
+                "doctor`, retry in a few minutes, or reload the file in Figma. What the file already "
+                "uses can be taken by id: `figaro inspect` of a layer that uses it prints the id. A "
+                "script can catch the error and go on without the import")
 ERROR_HINTS = [
     # The errors agents hit most come first, so they win over the broader
     # matches below.
+    ("type to be one of the following: SOLID",
+     "a PATTERN paint cannot be written through the Plugin API, so a script that copies fills with one "
+     "fails here: keep the layer that has it (move or resize it) or clone that layer "
+     "(node.clone() or `figaro clone`) instead of rebuilding its fills"),
+    ("cannot convert symbol",
+     "a property was figma.mixed (a symbol), for example fontSize of a text with several sizes: "
+     "test `=== figma.mixed` before comparing or doing arithmetic with it"),
+    ("h.hex: expected #RGB or #RRGGBB, got {\"r\":",
+     "this is already a colour object: pass it as the paint's colour, "
+     "{type: 'SOLID', color: value}, instead of h.hex(value)"),
     ("took back a step that was not the script's",
      "only the user can bring that step back: tell them at once to press Cmd+Shift+Z in Figma, "
      "before anyone changes the file. Don't run undo or the script again before they have"),
@@ -423,11 +439,11 @@ ERROR_HINTS = [
      "each answers with what it did), or give the script a longer --timeout. An import by key takes "
      "seconds: import each component, style or variable once, and take what the file already has "
      "by id"),
+    ("the limit for library requests",  # a library call past --import-timeout (plugin/code.js makeGate)
+     LIBRARY_HINT),
     ("did not answer before --timeout ran out",
-     "Figma never answered this call: the script was stopped and the file is free. A retry is "
-     "unlikely to help. Import by key and figma.teamLibrary sometimes never answer at all: take "
-     "components, styles and variables the file already has by id — `figaro inspect` of a layer "
-     "that uses them prints it"),
+     "Figma never answered this call: the script was stopped and the file is free. If it was an "
+     "import by key or figma.teamLibrary: " + LIBRARY_HINT),
     ("was still running when --timeout ran out",
      "this loop never ended: check its condition, and that what it tests changes each time round. "
      "The script was stopped and the file is free; what it changed before that stays (figaro undo "
@@ -812,6 +828,11 @@ def resolve_target(target):
     if len(subs) == 1:
         return subs[0]
 
+    if re.search(r"\s--?[A-Za-z][\w-]*(?:\s|$)", target):  # `-T "KEY -A name"`: a shell variable that was not split
+        return None, (f"the -T value carries other flags: {target.strip()!r}. Your shell passed "
+                      f"`-T KEY -A name` as one argument (zsh does not split a variable). Write the "
+                      f"flags out, or use ${{=VAR}}, an array, or a shell function: "
+                      f"f() {{ figaro \"$@\" -T KEY -A name; }}")
     names = ", ".join(repr(i.get("name") or f"({c[:8]})") for c, i in live)
     if len(subs) > 1:
         return None, f"target {target!r} matches multiple files: {names}"
@@ -1370,7 +1391,8 @@ async def root_handler(request: web.Request) -> web.Response:
         "version": VERSION,
         "endpoints": {
             "POST /exec": ("{code, target?, agent?, timeout?, queue_timeout?, parallel?, force?, "
-                           "read_only?, checkpoint?, quick?, libs?, images?, probe?, value_only?, stream?} -> "
+                           "read_only?, checkpoint?, quick?, libs?, images?, probe?, value_only?, stream?, "
+                           "import_timeout?} -> "
                            "{ok, result, value, logs, elapsed_ms}; value_only:true leaves `result` "
                            "out when it only repeats `value` as text; stream:true turns the reply "
                            "into NDJSON once the script prints: {logs} lines as they come, then the "
