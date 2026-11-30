@@ -755,3 +755,26 @@ def test_ipv6_survives_a_restart_in_place():
     server.close()
     time.sleep(0.1)
     assert bridge._bind_hosts("127.0.0.1", port) == ["127.0.0.1", "::1"]
+
+
+@pytest.mark.parametrize("error_text,expected", [
+    ('in set_fills: Property "fills" failed validation: Expected [1].type to be one of the following: '
+     'SOLID, SHADER, GRADIENT_LINEAR', "PATTERN paint cannot be written"),
+    ('in findAll: "findAll" callback crashed: TypeError: cannot convert symbol to number',
+     "figma.mixed"),
+    ('h.hex: expected #RGB or #RRGGBB, got {"r":0.01,"g":0.02,"b":0.02}', "already a colour object"),
+])
+def test_hints_from_the_collected_errors(error_text, expected):
+    assert expected in bridge.find_hint(error_text)
+
+
+def test_resolve_target_names_flags_glued_into_the_target(monkeypatch):
+    # F="-T KEY -A name" in zsh is one argument: argparse takes " KEY -A name" for the target
+    monkeypatch.setattr(bridge, "_open_plugins", lambda: [("c1", {"name": "Sandbox", "fileKey": "K" * 22})])
+    conn, reason = bridge.resolve_target(" KEY -A name")
+    assert conn is None
+    assert "the -T value carries other flags" in reason
+    assert "zsh does not split" in reason and "${=VAR}" in reason
+    # any other miss keeps its message, a name with " - " in it included
+    assert bridge.resolve_target("Nope - v2")[1].startswith("no connected file matches 'Nope - v2'")
+    assert bridge.resolve_target("Nope")[1].startswith("no connected file matches 'Nope'")

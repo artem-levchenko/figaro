@@ -9,6 +9,22 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Flags in one shell variable work.** `F="-T KEY -A name"; figaro tree 1:2 $F` reaches Figaro as one argument in
+  zsh, and made up 110 of 188 errors in the collected sessions. An argument that begins with a known flag and
+  holds only flags and their values is split; script code and text are never split. When the `-T` value still
+  carries flags, the bridge says so and names the fix (`${=VAR}`, an array, a shell function).
+- **Flags before the subcommand work:** `figaro -T KEY -A name find …` (also `--timeout`, `--raw`, `-R`).
+- **`figaro exec <<'JS' … JS` reads the heredoc** without `--stdin`; an empty stdin says "stdin was empty".
+- **`figaro shot` of an empty picture exits with code 3** and prints `no picture: <reason>` before the path;
+  `exec --shot` ends with code 3 and the `⚠ --shot` line.
+- **`--raw` prints a JSON `result` parsed**, and keeps the string under `result_text`.
+- **The "Figaro N is released" notice comes once per agent name per day** (a stamp file next to the token);
+  `status`, `doctor` and `targets` always show it.
+- **Three more hints:** a `PATTERN` paint cannot be written (keep or clone the layer), `figma.mixed` is a
+  symbol, and an `h.hex` error for a colour object.
+
 ## [1.14.0] — 2026-11-26
 
 ### Changed

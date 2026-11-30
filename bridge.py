@@ -414,6 +414,16 @@ FROZEN_HINT = ("node.fills, node.strokes, node.effects and their paints are froz
 ERROR_HINTS = [
     # The errors agents hit most come first, so they win over the broader
     # matches below.
+    ("type to be one of the following: SOLID",
+     "a PATTERN paint cannot be written through the Plugin API, so a script that copies fills with one "
+     "fails here: keep the layer that has it (move or resize it) or clone that layer "
+     "(node.clone() or `figaro clone`) instead of rebuilding its fills"),
+    ("cannot convert symbol",
+     "a property was figma.mixed (a symbol), for example fontSize of a text with several sizes: "
+     "test `=== figma.mixed` before comparing or doing arithmetic with it"),
+    ("h.hex: expected #RGB or #RRGGBB, got {\"r\":",
+     "this is already a colour object: pass it as the paint's colour, "
+     "{type: 'SOLID', color: value}, instead of h.hex(value)"),
     ("took back a step that was not the script's",
      "only the user can bring that step back: tell them at once to press Cmd+Shift+Z in Figma, "
      "before anyone changes the file. Don't run undo or the script again before they have"),
@@ -812,6 +822,11 @@ def resolve_target(target):
     if len(subs) == 1:
         return subs[0]
 
+    if re.search(r"\s--?[A-Za-z][\w-]*(?:\s|$)", target):  # `-T "KEY -A name"`: a shell variable that was not split
+        return None, (f"the -T value carries other flags: {target.strip()!r}. Your shell passed "
+                      f"`-T KEY -A name` as one argument (zsh does not split a variable). Write the "
+                      f"flags out, or use ${{=VAR}}, an array, or a shell function: "
+                      f"f() {{ figaro \"$@\" -T KEY -A name; }}")
     names = ", ".join(repr(i.get("name") or f"({c[:8]})") for c, i in live)
     if len(subs) > 1:
         return None, f"target {target!r} matches multiple files: {names}"

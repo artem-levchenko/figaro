@@ -528,13 +528,14 @@ def cmd_shot(args):
     if args.raw or not resp.get("ok"):
         return CLI._emit(resp, raw=args.raw)
     report(resp)
+    empties = []
     try:
-        lines = save_shots(resp.get("value") or [], args.out, args.tile)
+        lines = save_shots(resp.get("value") or [], args.out, args.tile, empties)
     except OSError as e:
         sys.exit(f"figaro: can't save the pictures in {e.filename or args.out}: {e.strerror or e}")
     for line in lines:
         print(line)
-    return 0
+    return 3 if empties else 0  # 3: the picture was made and shows nothing
 
 
 def shot_after(args, resp):
@@ -549,8 +550,12 @@ def shot_after(args, resp):
     if not shot.get("ok"):
         say(f"  ⚠ --shot {target}: {shot.get('error')}")
         return 1
-    for line in save_shots(shot.get("value") or [], None, TILE):
+    empties = []
+    for line in save_shots(shot.get("value") or [], None, TILE, empties):
         print(line)
+    if empties:  # the script has run; the picture shows nothing
+        say(f"  ⚠ --shot {target}: {empties[0]}")
+        return 3
     return 0
 
 
@@ -574,14 +579,16 @@ def made_by(resp):
     return None
 
 
-def save_shots(shots, out_dir=None, tile=TILE):
-    """Write each shot to a file, a tall one in parts; lines to print."""
+def save_shots(shots, out_dir=None, tile=TILE, empties=None):
+    """Write each shot to a file, a tall one in parts; lines to print. A picture that shows nothing
+    gets `no picture: <reason>` before its path, and its reason goes into `empties`."""
     lines = []
     for s in shots:
         data = base64.b64decode(s["data"])
         folder = Path(out_dir).expanduser() if out_dir else SHOTS / _safe(s.get("fileKey") or s.get("file") or "file")
         folder.mkdir(parents=True, exist_ok=True)
         stem, ext = _safe(s["id"]), EXT.get(s.get("format"), "png")
+        first = len(lines)
         # What an earlier shot of this layer left, a picture or its parts, and
         # nothing else: with -o the folder is the caller's own.
         ours = re.compile(re.escape(stem) + r"(?:-p\d+)?\.(?:png|jpg|svg|pdf)")
@@ -606,7 +613,9 @@ def save_shots(shots, out_dir=None, tile=TILE):
             lines.append(f"  ⚠ {why}")
         empty = empty_shot(s, parts[0][1])
         if empty:
-            lines.append(f"  ⚠ {empty}")
+            lines.insert(first, f"no picture: {empty.replace('the picture is empty: ', '', 1)}")
+            if empties is not None:
+                empties.append(empty)
     return lines
 
 

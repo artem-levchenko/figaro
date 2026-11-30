@@ -71,6 +71,8 @@ Helpers available inside exec'd code (as `h.*`):
 import argparse
 import json
 import os
+import re
+import shlex
 import socket
 import sys
 import time
@@ -261,15 +263,65 @@ def _log_line(line):
     print(f"  log: {line}", file=sys.stderr, flush=True)
 
 
+NOTICE_ALWAYS = False  # status, doctor and targets show the "is released" notice every time
+
+
+def _notice_to_print(notice):
+    """The bridge's notice, with the "Figaro N is released" part dropped when this agent was told
+    today already: the skill says "tell the user once", and it came with every call. One stamp
+    file per agent name (one shared when none is given) next to the token file."""
+    if not notice:
+        return notice
+    parts = [p for p in notice.split("; ") if p]
+    keep = [p for p in parts if " is released (this is " not in p]
+    if len(keep) == len(parts) or NOTICE_ALWAYS:
+        return notice
+    today = time.strftime("%Y-%m-%d")
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", AGENT or "") or "shared"
+    stamp = figaro_token.token_path(PORT).parent / f"update-notice-{name}"
+    try:
+        seen = stamp.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        seen = ""
+    if seen == today:
+        return "; ".join(keep) or None
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(today, encoding="utf-8")
+    except OSError:
+        pass
+    return notice
+
+
+def _parsed_result(resp):
+    """--raw: a `result` string that is JSON becomes the value itself, so a consumer parses once;
+    the string stays under `result_text`."""
+    text = resp.get("result")
+    if not isinstance(text, str):
+        return resp
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return resp
+    out = {}
+    for k, v in resp.items():
+        out[k] = value if k == "result" else v
+        if k == "result":
+            out["result_text"] = text
+    return out
+
+
 def _emit(resp, raw=False):
     if raw:
+        resp = _parsed_result(resp)
         print(json.dumps(resp, indent=2, ensure_ascii=False))
         return 0 if resp.get("ok") else 1
 
     for line in resp.get("logs") or []:
         _log_line(line)
-    if resp.get("notice"):
-        print(f"   ⚠ {resp['notice']}", file=sys.stderr)
+    notice = _notice_to_print(resp.get("notice"))
+    if notice:
+        print(f"   ⚠ {notice}", file=sys.stderr)
     for line in _change_lines(resp):
         print(line, file=sys.stderr)
 
@@ -672,6 +724,27 @@ def cmd_doctor(args):
     return 1 if stale else 0
 
 
+def _piped_script():
+    """`figaro exec <<'JS' … JS` without --stdin: the script on a piped stdin. None when stdin is
+    a terminal or cannot be read (then there is nothing to wait for)."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return None
+        try:
+            fd = sys.stdin.fileno()
+        except (OSError, ValueError, AttributeError):
+            return read_stdin()  # a stand-in stream with no descriptor: nothing to wait for
+        if os.name == "nt":
+            return None  # no heredoc there, and a pipe cannot be asked whether it has data
+        import select
+        ready, _, _ = select.select([fd], [], [], 0.5)
+        if not ready:
+            return None  # an open pipe that sends nothing (an agent's harness): do not wait for it
+        return read_stdin()
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def cmd_exec(args):
     if args.file:
         try:
@@ -688,8 +761,14 @@ def cmd_exec(args):
     elif args.code:
         code = args.code
     else:
-        print("figaro: provide code (positional, --file, or --stdin)", file=sys.stderr)
-        return 2
+        code = _piped_script()
+        if code is None:
+            print("figaro: provide code (positional, --file, or --stdin)", file=sys.stderr)
+            return 2
+        if not code.strip():
+            print("figaro: stdin was empty: no script came through the pipe or heredoc "
+                  "(positional code, --file or --stdin also work)", file=sys.stderr)
+            return 2
     libs = cli_extras.read_libs(args.lib)
     images = cli_extras.read_images(args.image)
     # --raw prints the whole reply, `result` and `logs` included: the bridge sends it at the end.
@@ -909,6 +988,90 @@ def unknown_flags(parser, tokens):
     return out
 
 
+def _flag_table(ap):
+    """{flag: takes a value} of every command's flags: what `normalize_argv` may split or move."""
+    table = {}
+    for action in ap._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sp in action.choices.values():
+                for flag, a in sp._option_string_actions.items():
+                    if flag not in ("-h", "--help"):
+                        table[flag] = a.nargs != 0
+    return table
+
+
+def _known_flag(token, table):
+    """The flag a token is (`-T`, `--target=x`, or `-Tx`), or None."""
+    flag = token.split("=", 1)[0] if token.startswith("--") else token
+    if flag in table:
+        return flag
+    if not token.startswith("--") and len(token) > 2 and token[:2] in table and table[token[:2]]:
+        return token[:2]
+    return None
+
+
+def _split_glued(token, table):
+    """`-T KEY -A name` as one argument (a shell variable zsh does not split) → its pieces; None
+    when the item is anything else. Only an item that begins with a known flag, and whose every
+    other piece is a value of a flag before it: script code and the text of `figaro text` stay whole."""
+    if not token.startswith("-") or not re.search(r"\s", token):
+        return None
+    try:
+        pieces = shlex.split(token)
+    except ValueError:
+        return None
+    if len(pieces) < 2 or _known_flag(pieces[0], table) is None:
+        return None
+    wants_value = False
+    for piece in pieces:
+        flag = _known_flag(piece, table) if piece.startswith("-") else None
+        if piece.startswith("-") and flag is None and not wants_value:
+            return None
+        if flag is not None and not wants_value:
+            wants_value = table[flag] and "=" not in piece and piece == flag
+        elif wants_value:
+            wants_value = False
+        else:
+            return None  # a word no flag asked for: it is text, not flags
+    return pieces
+
+
+LEADING_FLAGS = ("-T", "--target", "-A", "--agent", "--timeout", "-t", "--raw", "-R", "--read-only")
+
+
+def normalize_argv(argv, ap):
+    """Two repairs of what agents send, before argparse sees it:
+    - one argument that holds several flags (`"-T KEY -A name"`) becomes separate arguments;
+    - `-T/-A/--timeout/--raw/-R` before the subcommand move behind it
+      (`figaro -T KEY -A name find …`). `--host` and `--port` stay where they are."""
+    table = _flag_table(ap)
+    out = []
+    for token in argv:
+        pieces = _split_glued(token, table)
+        out.extend(pieces if pieces else [token])
+    kept, moved, i = [], [], 0
+    while i < len(out):
+        token = out[i]
+        flag = _known_flag(token, table) if token.startswith("-") else None
+        if token.split("=", 1)[0] in ("--host", "--port"):
+            kept.append(token)
+            if "=" not in token and i + 1 < len(out):
+                kept.append(out[i + 1])
+                i += 1
+        elif flag in LEADING_FLAGS:
+            moved.append(token)
+            if table[flag] and "=" not in token and token == flag and i + 1 < len(out):
+                moved.append(out[i + 1])
+                i += 1
+        else:
+            break
+        i += 1
+    rest = out[i:]
+    if not moved or not rest or rest[0].startswith("-"):
+        return out  # no subcommand after the flags: leave it all to argparse
+    return kept + [rest[0]] + moved + rest[1:]
+
+
 def build_parser():
     ap = Parser(prog="figaro", description=__doc__.splitlines()[0],
                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1058,13 +1221,18 @@ def main():
         sys.argv.insert(1, "exec")
 
     ap = build_parser()
+    sys.argv[1:] = normalize_argv(sys.argv[1:], ap)
+    # `figaro -T KEY "<js>"`: the flags moved behind the script, so the script is the command now
+    if len(sys.argv) >= 2 and sys.argv[1] not in DISPATCH and not sys.argv[1].startswith("-"):
+        sys.argv.insert(1, "exec")
     args = ap.parse_args()
 
     if args.cmd is None:
         ap.print_help()
         sys.exit(2)
 
-    global HOST, PORT, TARGET, PARALLEL, AGENT, QUEUE_TIMEOUT, READ_ONLY, CHECKPOINT
+    global HOST, PORT, TARGET, PARALLEL, AGENT, QUEUE_TIMEOUT, READ_ONLY, CHECKPOINT, NOTICE_ALWAYS
+    NOTICE_ALWAYS = args.cmd in ("status", "doctor", "targets")
     HOST = args.host
     PORT = args.port
     if args.cmd == "exec":

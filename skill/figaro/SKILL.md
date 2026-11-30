@@ -38,6 +38,8 @@ The references next to this file — read each one when you reach its step:
   asks (then `bash start-bridge.sh --stop` in the Figaro folder).
 - Name yourself: `-A <name>` in every call, a short role such as `-A designer`. The user sees it in the
   plugin's window, other agents in the file's queue, and `undo` won't undo another agent's script.
+- Don't keep flags in a string variable (`F="-T KEY -A name"`: zsh passes it as one argument). Use a shell
+  function: `f() { figaro "$@" -T KEY -A name; }`.
 
 ## 2. The loop: look → change → look
 
