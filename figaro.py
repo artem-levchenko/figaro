@@ -35,8 +35,11 @@ undo step and the ~150 ms wait for Figma's change report. Any other script
 whose code only reads skips the wait too: the plugin reads the code, and the
 script answers when it ends. Only a script that may write waits for the report.
 A writing script gets a checkpoint (a version in File → Version history) before
-the first one in a file and then hourly; --checkpoint LABEL forces one,
---no-checkpoint skips it. Every reply says what the script changed.
+the first one in a file and then hourly; a script whose code only reads, selects,
+moves the view or switches the page gets none. --checkpoint LABEL forces one,
+--no-checkpoint skips it. Every reply says what the script changed. An import by
+key or a figma.teamLibrary call that doesn't answer in 20 s (--import-timeout;
+icomp: 30 s) fails with an error the script can catch.
 
 Anywhere a node id is taken, `page` (current page) and `sel` (first selected
 node) work too, and so does a Figma link (Copy link to selection): its file
@@ -108,6 +111,8 @@ AGENT = os.environ.get("FIGARO_AGENT") or None  # who is calling, shown in the f
 QUEUE_TIMEOUT = None  # max seconds to wait for a busy file; bridge default = --timeout
 READ_ONLY = False  # the plugin rolls back whatever the script changed
 CHECKPOINT = None  # a label forces a checkpoint, False skips it, None = hourly rule
+IMPORT_TIMEOUT = None  # seconds for a library call in the script; None = the plugin's 20 s
+LIBRARY_PROBE = 10  # doctor's library probe gives up after this many seconds
 
 # An agent's sandbox that keeps commands off the network (Codex, Cursor) blocks
 # 127.0.0.1 too: the call fails with "Operation not permitted", not "refused".
@@ -202,7 +207,7 @@ def _answer(body, status):
 
 
 def _exec(code, timeout=60, read_only=False, quick=False, libs=None, probe=False, images=None,
-          print_result=False, live=False):
+          print_result=False, live=False, import_timeout=None):
     """POST /exec. `live`: print the script's print() lines as it prints them, and leave them
     out of the reply's `logs` (an older bridge sends them all at the end, and _emit prints them)."""
     payload = {"code": code, "timeout": timeout}
@@ -216,6 +221,9 @@ def _exec(code, timeout=60, read_only=False, quick=False, libs=None, probe=False
         payload["read_only"] = True
     if CHECKPOINT is not None:
         payload["checkpoint"] = CHECKPOINT
+    import_timeout = import_timeout or IMPORT_TIMEOUT
+    if import_timeout:  # an older bridge ignores it, and the plugin keeps its own 20 s
+        payload["import_timeout"] = import_timeout
     if quick:  # a built-in reader — no undo step, change list or wait for Figma's events
         payload["quick"] = True
     if probe:  # doctor's check of the connection: the plugin's window doesn't show it
@@ -712,6 +720,8 @@ def cmd_doctor(args):
         return 1
     ok(f"round trip works ({r.get('elapsed_ms', '?')}ms)")
 
+    _library_probe(ok)
+
     status, r = _exec(
         "return {file: figma.root.name, page: figma.currentPage.name, "
         "pages: figma.root.children.length};", 10, quick=True, probe=True)
@@ -743,6 +753,24 @@ def _piped_script():
         return read_stdin()
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def _library_probe(ok):
+    """One read-only library request, LIBRARY_PROBE seconds at most: import by key
+    and figma.teamLibrary go minutes without an answer at times (2026-11-28),
+    while the rest of Figma answers. A line either way; never a failure of doctor."""
+    code = ("const t0 = Date.now();"
+            "await figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync();"
+            "return Date.now() - t0;")
+    status, r = _exec(code, LIBRARY_PROBE, quick=True, probe=True, import_timeout=LIBRARY_PROBE)
+    if r.get("ok"):
+        ms = r.get("value")
+        ok(f"library: answers ({ms} ms)" if isinstance(ms, (int, float)) else "library: answers")
+    elif status in (0, 504) or "did not answer" in str(r.get("error", "")):
+        print(f"  !  library: no answer in {LIBRARY_PROBE} s — imports by key will hang; "
+              "retry later or reload the file")
+    else:
+        print(f"  !  library: {r.get('error', 'no answer')}")
 
 
 def cmd_exec(args):
@@ -953,6 +981,12 @@ def _add_common_flags(p):
                     help="skip the hourly checkpoint for this script")
 
 
+def _add_import_timeout(p, default, said):
+    p.add_argument("--import-timeout", type=cli_extras.above_zero, default=default, metavar="SECONDS",
+                   help=f"how long an import by key or a figma.teamLibrary call may take ({said}): "
+                        "then it fails with an error the script can catch, and the script goes on")
+
+
 class Parser(argparse.ArgumentParser):
     """argparse's parser, but a command's error names the flag it doesn't know. `exec -o out.json
     --stdin` took `out.json` for the script and said "argument --stdin: not allowed with argument
@@ -1097,6 +1131,7 @@ def build_parser():
 
     p_exec = sub.add_parser("exec", help="run a JS script in the file: the Plugin API plus h.* helpers")
     _add_common_flags(p_exec)
+    _add_import_timeout(p_exec, None, "default 20")
     g = p_exec.add_mutually_exclusive_group()
     g.add_argument("code", nargs="?", help="the script, inline")
     g.add_argument("--file", "-f", help="read the script from a file")
@@ -1148,6 +1183,7 @@ def build_parser():
         p = sub.add_parser(name, help="an instance of a published library component, by key"
                            if name == "import-component" else "short for import-component")
         _add_common_flags(p)
+        _add_import_timeout(p, 30, "default 30")
         p.add_argument("key")
         p.add_argument("--focus", action="store_true", help="scroll Figma's view to the instance")
 
@@ -1231,7 +1267,7 @@ def main():
         ap.print_help()
         sys.exit(2)
 
-    global HOST, PORT, TARGET, PARALLEL, AGENT, QUEUE_TIMEOUT, READ_ONLY, CHECKPOINT, NOTICE_ALWAYS
+    global HOST, PORT, TARGET, PARALLEL, AGENT, QUEUE_TIMEOUT, READ_ONLY, CHECKPOINT, NOTICE_ALWAYS, IMPORT_TIMEOUT
     NOTICE_ALWAYS = args.cmd in ("status", "doctor", "targets")
     HOST = args.host
     PORT = args.port
@@ -1244,6 +1280,7 @@ def main():
     READ_ONLY = getattr(args, "read_only", False)
     CHECKPOINT = (False if getattr(args, "no_checkpoint", False)
                   else getattr(args, "checkpoint", None))
+    IMPORT_TIMEOUT = getattr(args, "import_timeout", None)
 
     try:
         rc = DISPATCH[args.cmd](args)

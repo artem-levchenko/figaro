@@ -109,12 +109,15 @@ def test_exec_options():
     assert bridge_exec.exec_options({"value_only": True}) == Options(False, None, False, [], (), True)
     assert bridge_exec.exec_options({}).stream is False
     assert bridge_exec.exec_options({"stream": True}).stream is True
+    assert bridge_exec.exec_options({}).import_timeout is None
+    assert bridge_exec.exec_options({"import_timeout": 5}).import_timeout == 5.0
     libs = [{"name": "grid.js", "code": "const a = 1"}, {"code": "const b = 2"}]
     assert bridge_exec.exec_options({"libs": libs}).libs == \
         [{"name": "grid.js", "code": "const a = 1"}, {"name": "lib2", "code": "const b = 2"}]
     for bad in ({"read_only": "yes"}, {"read_only": 1}, {"checkpoint": True},
                 {"checkpoint": 5}, {"checkpoint": ["x"]}, {"quick": "yes"},
                 {"value_only": "yes"}, {"value_only": 1}, {"stream": "yes"}, {"stream": 1},
+                {"import_timeout": "20"}, {"import_timeout": 0}, {"import_timeout": True},
                 {"libs": "const a = 1"}, {"libs": [{"name": "x"}]}, {"libs": ["const a"]},
                 {"libs": [{"code": "x" * (bridge_exec.LIBS_SIZE + 1)}]}):
         with pytest.raises(ValueError):
@@ -131,6 +134,8 @@ def test_malformed_options_are_a_400():
             assert r.status == 400 and "checkpoint" in (await r.json())["error"]
             r = await post(c, value_only="yes")
             assert r.status == 400 and "value_only" in (await r.json())["error"]
+            r = await post(c, import_timeout=-1)
+            assert r.status == 400 and "import_timeout" in (await r.json())["error"]
             assert p.of("exec") == []
         await c.close()
     run(go())
@@ -144,6 +149,7 @@ def test_first_writer_in_a_file_gets_a_checkpoint_then_none_within_the_hour():
                 assert (await post(c, agent="anna")).status == 200
             first, second = p.of("exec")
             assert first["checkpoint"] == "Figaro · before changes by anna"
+            assert first["checkpointAuto"] is True  # the plugin may skip it for a script that changes nothing
             assert first["readOnly"] is False and first["agent"] == "anna"
             assert "checkpoint" not in second
         await c.close()
@@ -178,6 +184,8 @@ def test_a_label_forces_a_checkpoint_and_false_skips_one():
             assert due["checkpoint"] == "Figaro · before changes by an agent"
             assert forced["checkpoint"] == "Figaro · before the grid"
             assert forced_read["checkpoint"] == "Figaro · just looking"
+            # a label always saves: the plugin is not asked whether the script changes anything
+            assert "checkpointAuto" not in forced and "checkpointAuto" not in forced_read
         await c.close()
     run(go())
 
@@ -221,6 +229,64 @@ def test_a_failed_checkpoint_is_retried_by_the_next_writer():
     run(go())
 
 
+def skips_checkpoints(m):
+    """The plugin's answer to a script whose code changes nothing in the document
+    (it only selects, say): no version saved, and it says so."""
+    out = {"value": 1}
+    if m.get("checkpointAuto"):
+        out["checkpoint"] = {"skipped": "the script's code changes nothing in the document",
+                             "title": m["checkpoint"]}
+    elif m.get("checkpoint"):
+        out["checkpoint"] = {"id": "v1", "title": m["checkpoint"], "ms": 5}
+    return out
+
+
+def test_a_script_that_saved_no_version_leaves_the_first_checkpoint_due():
+    async def go():
+        c = await make_client()
+        async with FakePlugin(c, reply=skips_checkpoints) as p:
+            body = await (await post(c, agent="lead")).json()
+            assert body["ok"] is True and "checkpoint" not in body  # nothing to report
+            assert "file:KEY1" not in bridge_exec.CHECKPOINTS
+            await post(c, agent="lead")
+            first, second = p.of("exec")
+            assert first["checkpointAuto"] is True and second["checkpointAuto"] is True
+        await c.close()
+    run(go())
+
+
+def test_a_script_that_saved_no_version_does_not_use_up_the_hour():
+    async def go():
+        c = await make_client()
+        async with FakePlugin(c, reply=skips_checkpoints) as p:
+            an_hour_ago = time.time() - 3700
+            bridge_exec._checkpoints()["file:KEY1"] = an_hour_ago
+            await post(c)
+            assert "checkpoint" in p.of("exec")[0]
+            assert bridge_exec.CHECKPOINTS["file:KEY1"] == an_hour_ago  # as before, not now
+            assert json.loads(bridge_exec.CHECKPOINTS_FILE.read_text())["file:KEY1"] == an_hour_ago
+            await post(c)
+            assert "checkpoint" in p.of("exec")[1]  # still due
+        await c.close()
+    run(go())
+
+
+def test_a_saved_checkpoint_is_reported_and_uses_up_the_hour():
+    async def go():
+        c = await make_client()
+        async with FakePlugin(c, reply=lambda m: {"value": 1, "checkpoint": {
+                "id": "v1", "title": m["checkpoint"], "ms": 5}} if m.get("checkpoint") else {"value": 1}) as p:
+            body = await (await post(c, agent="lead")).json()
+            assert body["checkpoint"]["title"] == "Figaro · before changes by lead"
+            assert time.time() - bridge_exec.CHECKPOINTS["file:KEY1"] < 5
+            await post(c, agent="lead")
+            assert "checkpoint" not in p.of("exec")[1]
+            await post(c, agent="lead", checkpoint="by hand")  # a label still saves
+            assert p.of("exec")[2]["checkpoint"] == "Figaro · by hand"
+        await c.close()
+    run(go())
+
+
 def test_queued_writers_on_a_new_file_make_one_checkpoint():
     async def go():
         c = await make_client()
@@ -251,14 +317,17 @@ def test_the_plugin_window_passes_every_exec_field_on(monkeypatch):
     one, so a field the bridge sends but the window does not list never
     arrives — quick and libs did not, at first."""
     monkeypatch.setitem(bridge.PLUGINS, "conn", {"docSig": "D1"})
-    fields = set(bridge_exec.exec_fields("conn", "anna", Options(True, "label", False, [LIB])))
+    # the first writer's automatic checkpoint, and the library limit
+    fields = set(bridge_exec.exec_fields("conn", "anna", Options(False, None, False, [], (), False, False, 5)))
+    fields |= set(bridge_exec.exec_fields("conn", "anna", Options(True, "label", False, [LIB])))
     fields |= set(bridge_exec.exec_fields("conn", "anna", Options(True, None, True, [LIB], [IMAGE])))
     # value_only shapes the reply: it is not one of the plugin's fields
     fields |= set(bridge_exec.exec_fields("conn", "anna", Options(True, None, True, [LIB], [IMAGE], True)))
-    assert fields == {"readOnly", "quick", "agent", "checkpoint", "libs", "images"}
+    every = {"readOnly", "quick", "agent", "checkpoint", "checkpointAuto", "importTimeout", "libs", "images"}
+    assert fields == every
     monkeypatch.setitem(bridge_settings.SETTINGS, "reviewer", False)  # the switch adds no field
     fields |= set(bridge_exec.exec_fields("conn", "anna", Options(True, None, False, [LIB])))
-    assert fields == {"readOnly", "quick", "agent", "checkpoint", "libs", "images"}
+    assert fields == every
     html = (bridge.PLUGIN_CODE.parent / "ui.html").read_text(encoding="utf-8")
     forwarded = re.search(r'toSandbox\(\{\s*type: "exec",(.*?)\}\);', html, re.S).group(1)
     for key in fields:
@@ -513,7 +582,7 @@ def test_value_only_never_reaches_the_plugin():
             await post(c, value_only=True, parallel=True)
             plain, lean, lean_parallel = p.of("exec")
             assert "value_only" not in lean and "valueOnly" not in lean
-            fields = lambda m: set(m) - {"checkpoint", "id"}  # noqa: E731  the first writer's checkpoint
+            fields = lambda m: set(m) - {"checkpoint", "checkpointAuto", "id"}  # noqa: E731  the first writer's checkpoint
             assert fields(lean) == fields(plain) == fields(lean_parallel)
         await c.close()
     run(go())
@@ -651,7 +720,8 @@ def test_stream_never_reaches_the_plugin_and_is_checked():
             await post(c, stream=True)
             plain, live = p.of("exec")
             assert "stream" not in live
-            assert set(live) - {"checkpoint", "id"} == set(plain) - {"checkpoint", "id"}
+            first = {"checkpoint", "checkpointAuto", "id"}  # the first writer's checkpoint
+            assert set(live) - first == set(plain) - first
             r = await post(c, stream="yes")
             assert r.status == 400 and "stream" in (await r.json())["error"]
         await c.close()

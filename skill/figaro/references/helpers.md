@@ -10,7 +10,10 @@ A `figaro exec` script runs as the body of an async function with the parameters
 - **`--timeout`** (60 s) — the script's deadline. Calls to `figma.*Async`, also under `figma.variables` and
   `figma.teamLibrary`, check it themselves: after the deadline a new call throws, and a call Figma never
   answered ends with the error "did not answer before --timeout ran out". So does an import by key in
-  `h.importComp`, `h.importVar`, `h.var_`, `h.bF`, `h.bS` and `h.bN`. When many calls that each answered used
+  `h.importComp`, `h.importVar`, `h.var_`, `h.bF`, `h.bS` and `h.bN`. A library call — import by key or
+  `figma.teamLibrary` — has a shorter limit, **`--import-timeout`** (20 s; `icomp`: 30 s): then it throws
+  "did not answer in 20 s, the limit for library requests", which the script can catch to go on without
+  the import (`try { … } catch (e) { … }`). When many calls that each answered used
   the time up, the error says "--timeout ran out while the script waited for figma.…()" (or "the loop on line N
   waited for Figma most of its time") and where the time went: `of the 181 s it ran, its calls to Figma took 178 s: figma.importComponentByKeyAsync() ×41, 150 s`.
   A `while`, `do … while` or `for (;;)` loop ends at the deadline too: "the loop on line N was still running when --timeout ran out". Node methods
@@ -225,12 +228,13 @@ const set = await figma.importComponentSetByKeyAsync(SET_KEY);
 const v = await figma.variables.importVariableByKeyAsync(VAR_KEY);
 ```
 
-Import by key takes only what is published in an enabled library, and sometimes Figma never answers it at
-all: give the script `--timeout 20`.
+Import by key takes only what is published in an enabled library, and at times Figma doesn't answer it for
+minutes, then does again: the call fails at `--import-timeout` (20 s). `figaro doctor` says whether library
+requests answer right now.
 
 **The variables of the enabled libraries** (the collections list holds variables only; components can't be
-listed this way). Give it `--timeout 20`: when Figma doesn't answer `teamLibrary`, take the variables' keys
-from `figaro inspect` of the layers that already use them.
+listed this way). When Figma doesn't answer `teamLibrary` (the call fails at `--import-timeout`), take the
+variables' keys from `figaro inspect` of the layers that already use them.
 
 ```js
 const cols = await figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync();

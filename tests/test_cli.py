@@ -496,7 +496,58 @@ def test_doctors_checks_dont_show_in_the_plugin_window(monkeypatch, capsys):
     trip = lambda p: {"ok": True, "value": 2 if "1 + 1" in p["code"] else {"file": "Draft"}}  # noqa: E731
     rc, out, _, calls = cli(monkeypatch, capsys, "doctor", bridge_reply=FakeBridge(status, trip))
     assert rc == 0 and "round trip works" in out
-    assert [(c["quick"], c["probe"]) for c in calls[1:]] == [(True, True), (True, True)]
+    assert [(c["quick"], c["probe"]) for c in calls[1:]] == [(True, True)] * 3
+
+
+def doctor_with_library(answer):
+    """doctor's calls: /status, the round trip, the library probe (`answer`), the file."""
+    status = {"ok": True, "version": "1.1.0", "plugin_connected": True, "files": []}
+
+    def trip(p):
+        if "1 + 1" in p["code"]:
+            return {"ok": True, "value": 2}
+        if "teamLibrary" in p["code"]:
+            return answer
+        return {"ok": True, "value": {"file": "Draft"}}
+    return FakeBridge(status, trip)
+
+
+def test_doctor_says_whether_library_requests_answer(monkeypatch, capsys):
+    rc, out, _, calls = cli(monkeypatch, capsys, "doctor",
+                            bridge_reply=doctor_with_library({"ok": True, "value": 89}))
+    assert rc == 0 and "✓  library: answers (89 ms)" in out
+    (probe,) = [c for c in calls if c and "teamLibrary" in c["code"]]
+    # one read-only call, 10 s at most, by the library limit and the script's own alike
+    assert probe["import_timeout"] == 10 and probe["timeout"] == 10
+    assert probe["quick"] is True and probe["probe"] is True
+    assert "getAvailableLibraryVariableCollectionsAsync" in probe["code"] and "import" not in probe["code"]
+
+
+@pytest.mark.parametrize("error", [
+    "figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync() did not answer in 10 s, the limit for "
+    "library requests (--import-timeout)",
+    # an older plugin, which has no library limit: the script's own 10 s end it
+    "aborted: figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync() did not answer before "
+    "--timeout ran out — the script was stopped"])
+def test_doctor_names_library_requests_that_hang_and_still_passes(monkeypatch, capsys, error):
+    rc, out, _, _ = cli(monkeypatch, capsys, "doctor",
+                        bridge_reply=doctor_with_library({"ok": False, "error": error}))
+    assert rc == 0
+    assert ("  !  library: no answer in 10 s — imports by key will hang; retry later or reload the file"
+            in out)
+    assert 'editing "Draft"' in out  # the checks after it still run
+
+
+def test_import_timeout_goes_to_the_bridge_and_icomp_has_30_s(monkeypatch, capsys):
+    calls = cli(monkeypatch, capsys, "exec", "return 1")[3]
+    assert "import_timeout" not in calls[0]  # the plugin's own 20 s
+    calls = cli(monkeypatch, capsys, "exec", "--import-timeout", "5", "return 1")[3]
+    assert calls[0]["import_timeout"] == 5
+    for name in ("icomp", "import-component"):
+        calls = cli(monkeypatch, capsys, name, "abc")[3]
+        assert calls[0]["import_timeout"] == 30 and calls[0]["timeout"] == 60
+        calls = cli(monkeypatch, capsys, name, "abc", "--import-timeout", "45")[3]
+        assert calls[0]["import_timeout"] == 45
 
 
 @pytest.mark.parametrize("button, how", [(True, "Update in the plugin's window installs it"),

@@ -868,6 +868,34 @@ function check(label, actual, expected) {
     check("a key Figma refuses is still null, not an error", [refused.type, refused.value], ["result", null]);
     check("no gate outlives a helper's script either", env.api.GATES.size, 0);
 
+    // A library call has a shorter limit of its own (--import-timeout): the script can catch it and go on.
+    const limited = await within(exec(env, 'figma.edit("~1:1 Card fills");\n' +
+      'return await figma.importComponentByKeyAsync("k");', { importTimeout: 0.05 }));
+    check("a library call past --import-timeout fails long before --timeout, naming the call and its limit",
+      [limited.type, limited.text, limited.line],
+      ["error", "figma.importComponentByKeyAsync() did not answer in 0.1 s, the limit for library requests (--import-timeout)", 2]);
+    check("…and the report says what the script changed before it", limited.changes && limited.changes.changed, 1);
+    const goesOn = await within(exec(env, "let got = null;\n" +
+      'try { got = await figma.importComponentByKeyAsync("k"); } catch (e) { return ["went on", e.message.indexOf("(--import-timeout)") > 0]; }',
+      { importTimeout: 0.05 }));
+    check("…with an error the script can catch, and go on", goesOn.value, ["went on", true]);
+    const libs = await within(exec(env, "const out = [];\n" +
+      "for (const call of [() => figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync(),\n" +
+      '  () => figma.variables.importVariableByKeyAsync("k"), () => h.importComp("k"), () => h.var_("k")]) {\n' +
+      "  try { await call(); out.push('answered'); } catch (e) { out.push(/^figma\\.(\\S+)\\(\\) did not answer in/.exec(e.message)[1]); }\n" +
+      "}\nreturn out;", { importTimeout: 0.05 }));
+    check("…for figma.teamLibrary, an imported variable and the helpers that import by key too",
+      libs.value, ["teamLibrary.getAvailableLibraryVariableCollectionsAsync", "variables.importVariableByKeyAsync",
+        "importComponentByKeyAsync", "variables.importVariableByKeyAsync"]);
+    const answered = await exec(env, 'return (await figma.importStyleByKeyAsync("k")).name;', { importTimeout: 1 });
+    check("a library call that answers within the limit is untouched", answered.value, "Style");
+    const notLibrary = await within(exec(env, "await new Promise((r) => setTimeout(r, 100));\n" +
+      'return (await figma.getNodeByIdAsync("1:1")).name;', { importTimeout: 0.05 }));
+    check("…and other calls have no such limit", notLibrary.value, "Card");
+    const limitSrc = /const IMPORT_LIMIT_MS = (\d+);/.exec(src);
+    check("the limit is 20 s when the bridge sends none", limitSrc && limitSrc[1], "20000");
+    check("no library limit's timer outlives its script", env.api.GATES.size, 0);
+
     for (let i = 0; i < 150; i++) env.api.markAborted("x" + i);
     check("aborted ids are bounded", [env.api.ABORTED.size, env.api.ABORTED.has("x0"), env.api.ABORTED.has("x149")],
       [100, false, true]);
@@ -883,6 +911,39 @@ function check(label, actual, expected) {
     const f = await exec(env, "return 2;", { checkpoint: "Figaro · again" });
     check("a failed checkpoint is reported, the script still runs",
       [f.value, f.checkpoint.error], [2, "no edit access"]);
+  }
+  {
+    // The bridge's own checkpoint (checkpointAuto): saved only for a script that may change the document.
+    const env = load();
+    const auto = { checkpoint: "Figaro · before changes by lead", checkpointAuto: true };
+    env.figma.viewport = { scrollAndZoomIntoView() {} };
+    const select = await exec(env, 'const n = await figma.getNodeByIdAsync("1:1");\n' +
+      "figma.currentPage.selection = [n];\nfigma.viewport.scrollAndZoomIntoView([n]);\nreturn n.name;", auto);
+    check("a script that only selects saves no version, and says it skipped one",
+      [select.value, env.saved, select.checkpoint && select.checkpoint.skipped], ["Card", [], "the script's code changes nothing in the document"]);
+    const page = await exec(env, 'await figma.setCurrentPageAsync(figma.root.children[0]); return 1;', auto);
+    check("…nor one that switches the page", [env.saved, !!page.checkpoint.skipped], [[], true]);
+    const writes = await exec(env, 'figma.edit("~1:1 Card fills"); return 1;', auto);
+    check("a writing script still gets its version", [env.saved, writes.checkpoint.title, writes.checkpoint.id],
+      [["Figaro · before changes by lead"], "Figaro · before changes by lead", "v1"]);
+    // The safety net must hold for every usual way a script writes (the lead's review, 2026-11-28).
+    const usual = {
+      "a property": 'const n = await figma.getNodeByIdAsync("1:1"); n.name = "X"; return 1;',
+      "remove()": 'const n = await figma.getNodeByIdAsync("1:1"); try { n.remove(); } catch (e) {} return 1;',
+      "a helper": 'try { await h.setText(await h.node("1:1"), "x"); } catch (e) {} return 1;',
+      "figma.create…": "try { figma.createFrame(); } catch (e) {} return 1;",
+      "resize()": 'const n = await figma.getNodeByIdAsync("1:1"); try { n.resize(10, 10); } catch (e) {} return 1;',
+      "a computed key": 'const n = await figma.getNodeByIdAsync("1:1"); const k = "name"; n[k] = "Y"; return 1;',
+    };
+    for (const [how, code] of Object.entries(usual)) {
+      const e2 = load();
+      let reply = null;
+      try { reply = await exec(e2, code, auto); } catch (err) { reply = { thrown: String(err) }; }
+      check("a script that writes through " + how + " still gets its automatic version", e2.saved.length, 1);
+    }
+    const label = await exec(env, 'figma.currentPage.selection = []; return 1;', { checkpoint: "Figaro · by hand" });
+    check("a label (--checkpoint) saves one even for a script that only selects",
+      [env.saved.slice(-1)[0], label.checkpoint.id], ["Figaro · by hand", "v2"]);
   }
 
   // ─── hot reload ─────────────────────────────────────────────────────────
