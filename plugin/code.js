@@ -223,9 +223,11 @@ function copyPaints(node, prop, who) {
 
 // A paint bound to a colour variable takes the colour's alpha as its opacity
 // once it is on the layer: a fill at 10% bound to an opaque colour comes out at
-// 100% (#11). An opacity set on the bound paint afterwards holds only until the
-// variable's value changes, when Figma takes the alpha again (checked live), so
-// the helpers don't keep it: they say what changed and what holds instead.
+// 100% (#11). An opacity written on the bound paint afterwards holds only until
+// Figma takes the alpha again: when the variable's value changes (checked
+// live), at a copy and paste, in an instance (ownOpacity). So the helpers
+// don't keep it: they say what changed, that putting it back won't last, and
+// what holds instead.
 function opacityNote(who, node, prop, idx, had) {
   const paint = Array.isArray(node[prop]) ? node[prop][idx] : null;
   const now = paint && typeof paint.opacity === "number" ? paint.opacity : 1;
@@ -233,9 +235,11 @@ function opacityNote(who, node, prop, idx, had) {
   const pct = (x) => Math.round(x * 100) + "%";
   const what = prop === "fills" ? "fill" : "stroke";
   CURRENT_PRINT("⚠ " + who + ": the " + what + " of \"" + node.name + "\" was at " + pct(had) + ", now " + pct(now) +
-    ": a " + what + " bound to a colour variable takes the colour's alpha. For " + pct(had) + ", bind a " +
-    "variable whose colour has that alpha (the layer's opacity would fade all of the layer, not only its " +
-    what + ")");
+    ": a " + what + " bound to a colour variable takes the colour's alpha. Don't put " + pct(had) + " back on " +
+    "the paint: Figma takes the alpha again at the next copy and paste. For " + pct(had) + ", bind a variable " +
+    "that is this colour at " + pct(had) + " (its value has that alpha, or it is a composed colour: an alias " +
+    "and an opacity), or give the opacity to a layer that holds only this " + what + " (a layer's opacity " +
+    "fades all of it)");
 }
 
 function opacityOf(paint) {
@@ -864,8 +868,8 @@ figma.ui.onmessage = async (msg) => {
     CURRENT_PRINT = () => {};
     gate.close();
   }
-  ABORTED.delete(id);
   const outcome = run ? await finishRun(run) : { fields: {}, error: null };
+  ABORTED.delete(id);
   if (libErrors.missing.length) outcome.fields.libMissing = libErrors.missing;
   if (checkpoint) outcome.fields.checkpoint = checkpoint;
   flushLogs();
@@ -1741,6 +1745,7 @@ function startRun(id, opts) {
     created: new Set(), createdNodes: new Map(), dropped: new Set(), deleted: new Set(), changed: new Set(),
     propsOf: new Map(),  // id -> { property: times } for every layer changed, to take a layer's back
     styles: 0, props: {}, items: new Map(), itemsTotal: 0, remote: 0,
+    painted: new Set(),  // layers whose paints it changed, for ownOpacity
     overlap: RUNS.size > 0 || opts.shared === true, settled: null, late: false,
     picksAtStart: PICKS.count,
   };
@@ -1830,6 +1835,10 @@ function record(run, c) {
     note(run, c, "-");
   } else if (t === "PROPERTY_CHANGE") {
     if (run.created.has(c.id)) return;  // a new node's first properties are part of creating it
+    // for ownOpacity, the layers of a new instance too: a script may paint one
+    if (run.painted.size < OWN_OPACITY_LOOK && (c.properties || []).some((p) => OWN_PAINT_PROPS.has(p))) {
+      run.painted.add(c.id);
+    }
     if (underCreated(run, c.id)) return;  // …and so are those of the layers in a new instance
     run.changed.add(c.id);
     let own = run.propsOf.get(c.id);
@@ -1928,7 +1937,7 @@ function disown(run) {
 function releaseOwn(run, n) {
   const names = Array.from(new Set(Array.from(run.items.values()).map((i) => i.name).filter(Boolean)));
   run.created.clear(); run.createdNodes.clear(); run.deleted.clear(); run.changed.clear();
-  run.propsOf.clear();
+  run.propsOf.clear(); run.painted.clear();
   run.styles = 0; run.props = {}; run.items.clear(); run.itemsTotal = 0; run.touched = false;
   const shown = names.slice(0, 3).join(", ") + (n > Math.min(names.length, 3) ? ", …" : "");
   return names.length ? " (" + shown + ")" : "";
@@ -2246,6 +2255,95 @@ function afterRead(id, budget) {
   });
 }
 
+// A paint bound to a colour variable, or taken from a paint style, has the
+// colour's alpha as its opacity, and Figma's UI offers no other. A script can
+// still give it one of its own (the bound paint written again, so that it
+// holds) and Figma draws it, but only until it takes the colour's alpha again:
+// at the next copy and paste, in an instance, when the variable changes. The
+// designer's tint turns solid then, long after the script. So after a script
+// that may write, the layers it made or repainted are looked at, and such a
+// paint is told in the reply's notice while the agent is still at work.
+const OWN_PAINT_PROPS = new Set(["fills", "strokes", "fillStyleId", "strokeStyleId"]);
+const OWN_OPACITY_LOOK = 500;  // layers looked at, at most
+const OWN_OPACITY_MS = 500;    // the whole look, Figma giving the variables and styles too, at most
+const OWN_OPACITY_SHOWN = 3;   // paints named in the notice
+
+// The alpha of a variable's resolved value, or null when the value isn't a
+// colour: a composed colour that came back as it is ({ color, opacity }) tells
+// nothing, and nothing is better than a false warning.
+function colourAlpha(value) {
+  if (!value || typeof value.r !== "number") return null;
+  return typeof value.a === "number" ? value.a : 1;
+}
+
+async function ownOpacity(run) {
+  let timer = null;
+  try {
+    // never past the script's time: the bridge waits for the reply only a little longer
+    const until = Math.min(Date.now() + OWN_OPACITY_MS, typeof run.deadline === "number" ? run.deadline : Infinity);
+    const over = () => ABORTED.has(run.id) || Date.now() >= until;
+    if (over()) return null;
+    const ids = Array.from(new Set(Array.from(run.created).concat(Array.from(run.painted))))
+      .slice(0, OWN_OPACITY_LOOK);
+    const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), until - Date.now()); });
+    const asked = new Map();  // a variable or style is asked for once
+    const ask = (key, call) => {
+      if (!asked.has(key)) asked.set(key, Promise.race([Promise.resolve().then(call), late]).catch(() => null));
+      return asked.get(key);
+    };
+    const found = [];
+    for (const id of ids) {
+      if (over()) break;
+      const node = nodeHere(id);
+      if (!node || node.removed) continue;
+      for (const prop of ["fills", "strokes"]) {
+        let paints, styleId;
+        try {
+          paints = node[prop];
+          styleId = node[prop === "fills" ? "fillStyleId" : "strokeStyleId"];
+        } catch (e) { continue; }
+        if (!Array.isArray(paints)) continue;  // none, or mixed in a text
+        for (let i = 0; i < paints.length; i++) {
+          const p = paints[i];
+          if (!p || p.type !== "SOLID" || p.visible === false) continue;
+          const own = typeof p.opacity === "number" ? p.opacity : 1;
+          const bound = p.boundVariables && p.boundVariables.color;
+          let token, alpha;
+          if (bound && bound.id) {
+            const v = await ask("v" + bound.id, () => figma.variables.getVariableByIdAsync(bound.id));
+            if (!v) continue;
+            try { alpha = colourAlpha(v.resolveForConsumer(node).value); } catch (e) { continue; }
+            token = v.name;
+          } else if (typeof styleId === "string" && styleId) {
+            const s = await ask("s" + styleId, () => figma.getStyleByIdAsync(styleId));
+            const sp = s && Array.isArray(s.paints) ? s.paints[i] : null;
+            if (!sp) continue;
+            alpha = typeof sp.opacity === "number" ? sp.opacity : 1;
+            token = s.name;
+          } else continue;
+          if (alpha === null || Math.abs(own - alpha) < 0.005) continue;
+          found.push({ id, name: node.name, what: prop === "fills" ? "fill" : "stroke", token, own, alpha });
+        }
+      }
+    }
+    if (!found.length) return null;
+    const pct = (x) => Math.round(x * 100) + "%";
+    const named = found.slice(0, OWN_OPACITY_SHOWN).map((f) => "the " + f.what + " of \"" + f.name + "\" (" +
+      f.id + ") is at " + pct(f.own) + " on " + f.token + ", whose alpha is " + pct(f.alpha));
+    const more = found.length > OWN_OPACITY_SHOWN ? " and " + (found.length - OWN_OPACITY_SHOWN) + " more" : "";
+    const tint = found.every((f) => pct(f.own) === pct(found[0].own)) ? pct(found[0].own) : "that opacity";
+    return named.join(", ") + more + ": Figma's UI can't give a colour token's paint an opacity of its own, and " +
+      "Figma takes the token's alpha again at the next copy and paste, in an instance, or when the token changes. " +
+      "For a tint use a variable that is this colour at " + tint + " (its value has that alpha, or it is a " +
+      "composed colour: an alias and an opacity), or the opacity of a layer that holds only that colour (its " +
+      "paint at 100%), or a colour with no token";
+  } catch (e) {
+    return null;  // the check never fails a script
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 async function finishRun(run) {
   if (!run.readOnly) figma.commitUndo();  // the whole script is one Cmd+Z step
   if (run.mayWrite) await settle(run);
@@ -2328,6 +2426,12 @@ async function finishRun(run) {
       outsideAtEnd: OUTSIDE.local, picksAtEnd: PICKS.count, trace: traceOf(run),
     });
     if (HISTORY.length > HISTORY_MAX) HISTORY.shift();
+  }
+  // Last, with the run closed: it waits for Figma, and what Figma reports meanwhile (the
+  // designer's edits) is not this script's, nor part of what `undo` takes back.
+  if (run.mayWrite && !run.readOnly && own > 0) {
+    const odd = await ownOpacity(run);
+    if (odd) out.fields.notice = out.fields.notice ? out.fields.notice + "; " + odd : odd;
   }
   return out;
 }

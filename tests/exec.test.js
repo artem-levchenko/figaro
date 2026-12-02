@@ -1624,6 +1624,193 @@ function check(label, actual, expected) {
     check("…and stops when the script's time is up", [late.type, /^aborted:/.test(late.text)], ["error", true]);
   }
 
+  // ─── an opacity of its own on a colour token ────────────────────────────
+  // A paint bound to a colour variable, or from a paint style, has the colour's alpha as its
+  // opacity. One a script gave another opacity is drawn so until Figma takes the alpha again —
+  // at a copy and paste, in an instance — so the reply's notice tells it.
+  {
+    const env = load();
+    const vars = {
+      "VariableID:9:1": { name: "Color/Green/500", a: 1 },
+      "VariableID:9:2": { name: "Color/Scrim", a: 0.12 },
+    };
+    env.figma.variables.getVariableByIdAsync = async (id) => {
+      if (id === "VariableID:9:9") return new Promise(() => {});  // Figma never answers
+      const v = vars[id];
+      return v ? { name: v.name, resolveForConsumer: () => ({ value: { r: 0, g: 0, b: 0, a: v.a } }) } : null;
+    };
+    env.figma.getStyleByIdAsync = async (id) => id === "S:1"
+      ? { name: "Blue 500", paints: [{ type: "SOLID", opacity: 1 }] } : null;
+    const paint = (opacity, varId, extra) => Object.assign({ type: "SOLID", color: { r: 0, g: 0, b: 0 }, opacity },
+      varId ? { boundVariables: { color: { type: "VARIABLE_ALIAS", id: varId } } } : {}, extra);
+    const layer = (id, name, fills, more) => env.nodes.set(id, Object.assign({ id, name, type: "FRAME", fills,
+      strokes: [], fillStyleId: "", strokeStyleId: "" }, more));
+
+    layer("1:1", "Tile", [paint(0.12, "VariableID:9:1")]);
+    const r = await exec(env, 'figma.edit("~1:1 Tile fills"); return 1;');
+    check("a token's paint at an opacity of its own is told",
+      [r.type, (r.notice || "").split(":")[0] + ":" + (r.notice || "").split(":")[1].split(",")[0]],
+      ["result", "the fill of \"Tile\" (1:1) is at 12% on Color/Green/500"]);
+    check("…with its alpha, and why it won't last", [/whose alpha is 100%: Figma's UI can't give a colour token/.test(
+      r.notice), /at the next copy and paste, in an instance/.test(r.notice)], [true, true]);
+
+    layer("1:1", "Tile", [paint(1, "VariableID:9:1"), paint(0.12, "VariableID:9:2")]);
+    const fine = await exec(env, 'figma.edit("~1:1 Tile fills"); return 1;');
+    check("a token's paint at the token's own alpha is fine", fine.notice, undefined);
+
+    layer("1:1", "Tile", [paint(0.3, null), paint(0.5, "VariableID:9:1", { visible: false })]);
+    const raw = await exec(env, 'figma.edit("~1:1 Tile fills"); return 1;');
+    check("…and so are a colour with no token and a hidden paint", raw.notice, undefined);
+
+    layer("1:1", "Card", [paint(0.5, null)], { fillStyleId: "S:1" });
+    const styled = await exec(env, 'figma.edit("~1:1 Card fills"); return 1;');
+    check("a paint style's paint at an opacity of its own is told",
+      /^the fill of "Card" \(1:1\) is at 50% on Blue 500, whose alpha is 100%/.test(styled.notice || ""), true);
+
+    const dot = JSON.stringify(paint(0.4, "VariableID:9:1"));
+    const made = await exec(env, 'figma.edit("+5:1 Dot"); const n = figma.getNodeById("5:1");\n' +
+      `n.fills = []; n.strokes = [${dot}]; return 1;`);
+    check("a new layer is looked at too, its strokes as well",
+      /^the stroke of "Dot" \(5:1\) is at 40%/.test(made.notice || ""), true);
+
+    for (let i = 0; i < 5; i++) layer("6:" + i, "Sq" + i, [paint(0.05, "VariableID:9:1")]);
+    const many = await exec(env, 'figma.edit("~6:0 Sq0 fills", "~6:1 Sq1 fills", "~6:2 Sq2 fills", ' +
+      '"~6:3 Sq3 fills", "~6:4 Sq4 fills"); return 1;');
+    check("three are named, the rest counted", [(many.notice.match(/the fill of/g) || []).length,
+      / and 2 more: /.test(many.notice)], [3, true]);
+
+    layer("1:1", "Tile", [paint(0.12, "VariableID:9:1")]);
+    const moved = await exec(env, 'figma.edit("~1:1 Tile x"); return 1;');
+    check("a layer the script moved, not repainted, is not looked at", moved.notice, undefined);
+    const read = await exec(env, "return figma.root.name;");
+    check("…nor anything after a script that only reads", read.notice, undefined);
+
+    layer("1:1", "Tile", [paint(0.12, "VariableID:9:9")]);
+    const t0 = Date.now();
+    const slow = await exec(env, 'figma.edit("~1:1 Tile fills"); return 1;');
+    check("a variable Figma never gives holds the answer half a second at most, and tells nothing",
+      [slow.type, slow.notice, Date.now() - t0 < 1500], ["result", undefined, true]);
+  }
+
+  // …when the look runs, what it looks at, and what it lets be
+  {
+    const env = load();
+    let asked = 0;
+    const alias = { type: "VARIABLE_ALIAS", id: "VariableID:9:1" };
+    // What each variable resolves to. 9:4 is a composed colour (a colour and an opacity of 60%) that
+    // comes back as it was written, 9:5 the same one resolved to a colour.
+    const values = {
+      "VariableID:9:1": { r: 0, g: 0, b: 0 },
+      "VariableID:9:2": { r: 0, g: 0, b: 0, a: Math.fround(0.12) },
+      "VariableID:9:4": { color: alias, opacity: 60 },
+      "VariableID:9:5": { r: 0, g: 0, b: 0, a: Math.fround(0.6) },
+    };
+    env.figma.variables.getVariableByIdAsync = async (id) => {
+      asked++;
+      if (id === "VariableID:9:9") return new Promise(() => {});  // Figma never answers
+      return values[id] ? { name: "Tok/" + id.slice(-1), resolveForConsumer: () => ({ value: values[id] }) } : null;
+    };
+    const paint = (opacity, varId) => ({ type: "SOLID", color: { r: 0, g: 0, b: 0 }, opacity,
+      boundVariables: { color: { type: "VARIABLE_ALIAS", id: varId } } });
+    const layer = (id, name, fills, more) => env.nodes.set(id, Object.assign({ id, name, type: "FRAME", fills,
+      strokes: [], fillStyleId: "", strokeStyleId: "" }, more));
+    const odd = () => layer("1:1", "Tile", [paint(0.12, "VariableID:9:1")]);
+    const paintIt = 'figma.edit("~1:1 Tile fills"); ';
+
+    layer("1:1", "Tile", [paint(0.12, "VariableID:9:2")]);
+    const float = await exec(env, paintIt + "return 1;");
+    check("a variable's own alpha, as Figma's floats have it, is fine", [float.notice, asked], [undefined, 1]);
+    layer("1:1", "Tile", [paint(0.6, "VariableID:9:4"), paint(0.6, "VariableID:9:5")]);
+    const composed = await exec(env, paintIt + "return 1;");
+    check("a composed colour variable is not warned of, resolved or not", composed.notice, undefined);
+    layer("1:1", "Tile", [paint(0.12, "VariableID:9:5")]);
+    const over = await exec(env, paintIt + "return 1;");
+    check("…but an opacity that is not its own is", /is at 12% on Tok\/5, whose alpha is 60%/.test(over.notice || ""), true);
+    check("…with a variable of this colour at that opacity named first",
+      / For a tint use a variable that is this colour at 12% \(.*composed colour.*, or the opacity of a layer/.test(over.notice), true);
+
+    asked = 0;
+    odd();
+    const rolled = await exec(env, paintIt + "return 1;", { readOnly: true });
+    check("-R: nothing is looked at, the change is rolled back", [rolled.rolledBack, rolled.notice, asked], [true, undefined, 0]);
+    odd();
+    const quick = await exec(env, paintIt + "return 1;", { quick: true });
+    check("…nor after a quick read", [quick.notice, asked], [undefined, 0]);
+    odd();
+    const late = await exec(env, paintIt + "while (true) {}", { timeout: 0.05 });
+    check("…nor after a script stopped at --timeout", [late.type, /^aborted/.test(late.text), late.notice, asked],
+      ["error", true, undefined, 0]);
+    odd();
+    const running = env.figma.ui.onmessage({ type: "exec", id: "o-stop", timeout: 10,
+      code: paintIt + 'await figma.importComponentByKeyAsync("k"); return 1;' });
+    await sleep(40);
+    await env.figma.ui.onmessage({ type: "abort", id: "o-stop" });
+    await running;
+    check("…nor after the bridge's abort", [env.posted.find((m) => m.id === "o-stop").notice, asked,
+      env.api.ABORTED.has("o-stop")], [undefined, 0, false]);
+    odd();
+    const ending = env.figma.ui.onmessage({ type: "exec", id: "o-late", timeout: 10, code: paintIt + "return 1;" });
+    env.figma.ui.onmessage({ type: "abort", id: "o-late" });  // as the script ends
+    await ending;
+    check("…or one that comes as the script ends", [env.posted.find((m) => m.id === "o-late").notice, asked],
+      [undefined, 0]);
+
+    odd();
+    const threw = await exec(env, paintIt + 'throw new Error("boom");');
+    check("a script that failed for another reason is still told", [threw.type, /is at 12%/.test(threw.notice || "")],
+      ["error", true]);
+
+    // the layers of an instance, of a new one too
+    layer("I8:1;2:2", "Dot", [paint(0.3, "VariableID:9:1")]);
+    layer("8:1", "Inst", []);
+    const inNew = await exec(env, 'figma.edit("+8:1 Inst", "~I8:1;2:2 Dot fills"); return 1;');
+    check("a layer painted inside a new instance is looked at",
+      /the fill of "Dot" \(I8:1;2:2\) is at 30%/.test(inNew.notice || ""), true);
+    check("…and stays out of the report's changes", [inNew.changes.created, inNew.changes.changed], [1, 0]);
+    const inOld = await exec(env, 'figma.edit("~I8:1;2:2 Dot fills"); return 1;');
+    check("…and one inside an instance that was there", /\(I8:1;2:2\) is at 30%/.test(inOld.notice || ""), true);
+
+    // what must not break it
+    layer("1:1", "Text", Symbol("figma.mixed"), { strokes: [paint(0.12, "VariableID:9:1")], fillStyleId: Symbol("mixed") });
+    const mixed = await exec(env, 'figma.edit("~1:1 Text fills strokes"); return 1;');
+    check("mixed fills are passed over, the strokes still looked at",
+      [mixed.type, /^the stroke of "Text" \(1:1\) is at 12%/.test(mixed.notice || "")], ["result", true]);
+    layer("1:1", "Sky", [{ type: "GRADIENT_LINEAR", opacity: 0.5, gradientStops: [] }, { type: "IMAGE", opacity: 0.5 }],
+      { fillStyleId: "S:1" });
+    env.figma.getStyleByIdAsync = async () => ({ name: "Sky", paints: [{ type: "GRADIENT_LINEAR" }] });
+    const gradient = await exec(env, 'figma.edit("~1:1 Sky fills"); return 1;');
+    check("…and gradient and image paints", [gradient.type, gradient.notice], ["result", undefined]);
+    layer("3:1", "Gone", [paint(0.12, "VariableID:9:1")], { removed: true });
+    const gone = await exec(env, 'figma.edit("~3:1 Gone fills", "~2:2 Old fills", "-2:2"); return 1;');
+    check("…and layers the script removed", [gone.type, gone.notice], ["result", undefined]);
+
+    // one notice, with the others: here, variables Figma did not list in time
+    odd();
+    env.hangVariableList();
+    const both = await exec(env, paintIt + "figma.variables.setValueForMode; return 1;", { timeout: 1 });
+    check("the notice joins another, once",
+      [/so the variables it changed are not named; the fill of "Tile" \(1:1\) is at 12% on Tok\/1/.test(both.notice || ""),
+       (both.notice.match(/is at 12%/g) || []).length], [true, 1]);
+  }
+  {
+    const env = load();
+    env.figma.variables.getVariableByIdAsync = () => new Promise(() => {});
+    env.nodes.set("1:1", { id: "1:1", name: "Tile", type: "FRAME", strokes: [], fillStyleId: "", fills: [
+      { type: "SOLID", opacity: 0.12, boundVariables: { color: { id: "VariableID:9:9" } } }] });
+    const running = exec(env, 'figma.edit("~1:1 Tile fills"); return 1;');
+    await sleep(200);  // Figma has reported the script, the look waits for the variable
+    const open = env.api.RUNS.size;
+    env.userEdit("~2:1 Other x");
+    await running;
+    await sleep(50);
+    check("the run is closed before the look: the designer's edit meanwhile is not the script's",
+      [open, env.api.OUTSIDE.local, env.api.HISTORY[0].own], [0, 1, 1]);
+    const t0 = Date.now();
+    const near = await exec(env, 'await new Promise((r) => setTimeout(r, 1700)); figma.edit("~1:1 Tile fills"); return 1;',
+      { timeout: 2 });
+    check("the look never goes past the script's time", [near.type, Date.now() - t0 < 2200], ["result", true]);
+  }
+
   await sleep(50);
   console.log(failed ? `\n${failed} FAILED` : "\nall exec checks passed");
   process.exit(failed ? 1 : 0);
