@@ -428,6 +428,12 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   layers took back someone else's step: the answer asks for Cmd+Shift+Z.
 - **`documentchange` doesn't see variables:** `-R` can't roll their changes back, and `undo` refuses after a
   script that may have changed them.
+- **A paint bound to a colour variable has the colour's alpha as its opacity.** `setBoundVariableForPaint`
+  and the layer give it that, and Figma's UI has no other. A bound paint written again with an opacity of its
+  own is drawn so, but only until Figma takes the alpha again: when the variable's value changes (checked
+  live, #11), at a copy and paste (seen by a designer), in an instance (seen by an agent). The tint turns
+  solid long after the script, so `finishRun` looks at the paints of the layers a script that may write made
+  or repainted (`ownOpacity`, a paint style's paint too) and puts what it finds in the reply's `notice`.
 - **`documentchange` does report annotations**, as a `PROPERTY_CHANGE` with `annotations` in `properties`,
   though the Plugin API typings don't list that property: `-R` and `undo` work for them (checked live). Groups,
   sections and boolean layers have no `annotations`, and a script's write there does nothing, silently.

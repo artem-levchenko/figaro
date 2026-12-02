@@ -224,11 +224,13 @@ check("sel maps selection", h.sel(), [
     box.fills[0].boundVariables.color.id], [[1, 1], 0.5, "VariableID:1:1"]);
   check("…and a changed opacity is told, once per paint that changed", printed, [
     "⚠ h.bF: the fill of \"Box\" was at 10%, now 100%: a fill bound to a colour variable takes the colour's alpha. " +
-      "For 10%, bind a variable whose colour has that alpha (the layer's opacity would fade all of the layer, " +
-      "not only its fill)",
+      "Don't put 10% back on the paint: Figma takes the alpha again at the next copy and paste. For 10%, bind a " +
+      "variable whose colour has that alpha, or give the opacity to a layer that holds only this fill (a layer's " +
+      "opacity fades all of it)",
     "⚠ h.bS: the stroke of \"Box\" was at 25%, now 50%: a stroke bound to a colour variable takes the colour's " +
-      "alpha. For 25%, bind a variable whose colour has that alpha (the layer's opacity would fade all of the " +
-      "layer, not only its stroke)",
+      "alpha. Don't put 25% back on the paint: Figma takes the alpha again at the next copy and paste. For 25%, " +
+      "bind a variable whose colour has that alpha, or give the opacity to a layer that holds only this stroke " +
+      "(a layer's opacity fades all of it)",
   ]);
   console.log(failed ? `\n${failed} FAILED` : "\nall helper checks passed");
   process.exit(failed ? 1 : 0);

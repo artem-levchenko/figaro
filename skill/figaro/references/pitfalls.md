@@ -111,13 +111,18 @@ order. If you write it by hand:
   them are frozen: copy the array (`JSON.parse(JSON.stringify(node.fills))`), change it and assign it whole.
   To bind — `h.bF`/`h.bS`.
 - **`setBoundVariableForPaint` returns a new paint** — it has to be assigned; `h.bF` does that itself.
-  On the layer, a paint bound to a colour variable takes the colour's alpha as its opacity: a fill at 10%
-  bound to an opaque colour is at 100% (`h.bF` and `h.bS` print a `⚠` line when that happens). An opacity
-  set on the bound paint afterwards holds only until the variable's value changes. For a fill at 10%, bind a
-  variable whose colour has that alpha; the layer's `opacity` would fade the whole layer, not only the fill.
+- **A colour token's paint has the token's opacity, and no other.** On the layer, a paint bound to a colour
+  variable takes the colour's alpha as its opacity: a fill at 10% bound to an opaque colour is at 100%
+  (`h.bF` and `h.bS` print a `⚠` line when that happens). A paint style's paint has the style's opacity.
+  Figma's own UI can't give such a paint an opacity of its own. Don't give it one either
+  (`{ ...bound, opacity: 0.1 }`, written twice so that it holds): Figma draws it for now, then takes the
+  token's alpha again at the next copy and paste, in an instance, or when the variable changes, and the
+  designer's tint turns solid. After a script that leaves one, `exec` says so (`⚠`). For a fill at 10%:
+  a variable or style whose colour has that alpha; else the opacity on a layer that holds only that colour
+  (`node.opacity`, the paint at 100%): a rectangle, an empty frame, or a rectangle behind a frame's
+  content; else a colour with no token (`h.solid("#1a2b3c", 0.1)`), and say which token is missing.
 - **Empty `fills`** — nothing to bind: first `node.fills = h.solid("#000")`, then `h.bF(node, 0, v)`.
-- **A fill's opacity** lives in `paint.opacity`, not in the variable's colour: don't lose it when you
-  overwrite the fill.
+- **A fill with no token keeps its opacity in `paint.opacity`**: don't lose it when you overwrite the fill.
 - **What the file already has — by id, not by key.** The components, styles and variables (its own and its
   libraries') that the file's layers use, `figaro inspect` prints with their ids:
   `(await h.node(id)).createInstance()`, `setFillStyleIdAsync(id)`, `h.bF(node, 0, id)`. Import by key takes

@@ -9,6 +9,18 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A colour token's paint no longer keeps an opacity of its own that Figma drops later.** A paint bound to a
+  colour variable takes the colour's alpha as its opacity, and Figma's UI offers no other. An agent that wanted
+  a token at 12% could still write the bound paint again with `opacity: 0.12`, and Figma drew it so, until it
+  took the token's alpha again: at the next copy and paste, in an instance, or when the variable changed. The
+  designer's tint then turned solid, long after the agent was gone. Now `figaro exec` warns after a script
+  that leaves such a paint, a colour variable's or a paint style's: `⚠ the fill of "Tile" (1:2) is at 12% on
+  Color/Green/500, whose alpha is 100%`, with what holds instead: a token with that alpha, the opacity of a
+  layer that holds only that colour, or a colour with no token. `h.bF` and `h.bS` say not to put the old
+  opacity back, and the skill says why.
+
 ## [1.14.0] — 2026-11-26
 
 ### Changed

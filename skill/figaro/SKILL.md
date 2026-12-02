@@ -204,7 +204,8 @@ The recipes that keep them are in `references/craft.md`.
 2. Variants only for real differences: style, size, state. The rest are properties: BOOLEAN (show an icon),
    TEXT (a label), INSTANCE_SWAP (which icon), nested instances.
 3. Bind colours, spacing and radii to variables and styles as you build. A hex only where there is no
-   token — not "hard-code first, bind later".
+   token — not "hard-code first, bind later". A colour from a token keeps the token's opacity: never give
+   its paint one of its own (`references/pitfalls.md`, "Fills, variables, styles").
 4. Text as in the source: text styles, with bold, italic, code and links inside the line.
 5. An even grid, neighbours of one size, real text instead of "TBC". A text, an icon or a state you don't
    know — ask, don't invent it.

@@ -103,7 +103,7 @@ A component the file already has (its own or a library's; `inspect` prints its i
 |---|---|
 | `await h.var_(idOrKey)` | a variable by id (`VariableID:…`; also a library variable the file already uses — `inspect` prints its id) or by key (imports it) |
 | `await h.importVar(key)` | a variable of an enabled library, by key; Figma imports only published ones |
-| `await h.bF(node, i, v)` · `await h.bS(node, i, v)` | bind fill or stroke number `i` to a variable (an id, a key or the variable itself). A paint bound to a colour takes the colour's alpha as its opacity: a fill at 10% bound to an opaque colour is at 100%, and the helper prints a `⚠` line when the opacity changed |
+| `await h.bF(node, i, v)` · `await h.bS(node, i, v)` | bind fill or stroke number `i` to a variable (an id, a key or the variable itself). A paint bound to a colour takes the colour's alpha as its opacity: a fill at 10% bound to an opaque colour is at 100%, and the helper prints a `⚠` line when the opacity changed. Don't put the old opacity back on the paint: it won't last (`pitfalls.md`) |
 | `await h.bN(node, prop, v)` | bind a number: `itemSpacing`, `counterAxisSpacing`, `paddingTop`…, `topLeftRadius`…, `width`, `height`, `minWidth`…, `strokeWeight`, `opacity` |
 
 A text's font to a variable: `text.setBoundVariable("fontSize", v)` — and the same for `fontFamily`,
