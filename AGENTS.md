@@ -457,7 +457,9 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
 - **`documentchange` doesn't see variables:** `-R` can't roll their changes back, and `undo` refuses after a
   script that may have changed them. For code that names a variable edit (`VARIABLE_ONLY`) the plugin reads
   the local variables before and after (`variableSnapshot`, `compareVariables`; ≤ 4000 of them, and a
-  list that takes over `VARIABLES_LIMIT_MS` is skipped with a notice, never waited for) and the
+  list that takes over `VARIABLES_LIMIT_MS` is skipped with a notice, never waited for: the first read gets at most a quarter of the script's time,
+  the last one what is left to the deadline plus `VARIABLES_GRACE_MS`; a bracket write, Object.assign or
+  `.name =` in code that touches the variables API counts as an edit) and the
   report gets `variables` (count, names), and `repainted` (layers whose only changes are paint),
   `ownChanged`, `ownProps` — `changed` and `props` stay as they were. The layers of an instance have ids
   `I<instance>;<layer>`: those of an instance the script made are part of making it, and are dropped with
