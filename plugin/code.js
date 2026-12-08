@@ -1988,8 +1988,6 @@ function loadFont(font) {
   return p;
 }
 
-// The node, null when this file has no such id, or undefined when there is no
-// sync lookup (dynamic-page) and only Figma's async one can answer.
 // What every "no such node" text adds: a layer made a moment ago elsewhere (Figma's MCP
 // changes the file in Figma's cloud; another person's edit) reaches Figma Desktop by sync.
 const NOT_YET_HERE = " If it was just made elsewhere (Figma's MCP, another person), Figma Desktop may " +
@@ -2016,6 +2014,8 @@ function warnNoPage(n) {
   CURRENT_PRINT("⚠ " + n.id + " \"" + n.name + "\" " + NO_PAGE_TEXT);
 }
 
+// The node, null when this file has no such id, or undefined when there is no
+// sync lookup (dynamic-page) and only Figma's async one can answer.
 function nodeHere(id) {
   try {
     return figma.getNodeById(String(id));

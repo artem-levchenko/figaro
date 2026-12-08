@@ -689,7 +689,9 @@ def test_find_file_asks_every_page(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("argv", [["tree", "file"], ["inspect", "file"], ["shot", "file"],
-                                  ["text", "file", "x"], ["rm", "file"]])
+                                  ["text", "file", "x"], ["rm", "file"], ["link", "file"],
+                                  ["variant", "file", "Size=L"], ["clone", "file"],
+                                  ["shot", "1:2", "file"]])
 def test_file_is_for_find_only(monkeypatch, capsys, argv):
     rc, out, err, calls = cli(monkeypatch, capsys, *argv, bridge_reply={"ok": True, "value": []})
     assert "`file` (every page) is for `find` only" in str(rc)  # sys.exit(message)

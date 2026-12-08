@@ -455,22 +455,26 @@ const kit = () => ({
   {
     const env = makeFigma();
     const btn = (id, name) => ({ id, name, type: "COMPONENT", width: 10, height: 10, children: [] });
-    const p1 = env.build({ type: "PAGE", id: "0:1", name: "Cover", children: [btn("1:1", "Hero")] });
+    const p1 = env.build({ type: "PAGE", id: "0:1", name: "Cover", children: [btn("1:1", "Hero"), btn("1:2", "Button/Cover")] });
     const p2 = env.build({ type: "PAGE", id: "0:2", name: "Buttons", children: [btn("2:1", "Button/Primary"), btn("2:2", "Button/Ghost")] });
     const p3 = env.build({ type: "PAGE", id: "0:3", name: "Forms", children: [btn("3:1", "Input"), btn("3:2", "Button/Form")] });
     env.figma.root.children.push(p1, p2, p3);
     let r = await exec(env, "return h.find(await h.resolve('file'), {nameHas: 'Button'})");
     check("find file searches every page and names each result's page",
       r.value.map((x) => [x.id, x.page, x.pageId]),
-      [["2:1", "Buttons", "0:2"], ["2:2", "Buttons", "0:2"], ["3:2", "Forms", "0:3"]]);
+      [["1:2", "Cover", "0:1"], ["2:1", "Buttons", "0:2"], ["2:2", "Buttons", "0:2"], ["3:2", "Forms", "0:3"]]);
     env.figma.currentPage = p1;  // the designer has the Cover page open
-    r = await exec(env, "return h.find(await h.resolve('page'), {nameHas: 'Button'}).length");
-    check("page is still only the page the designer has open", [r.type, r.value], ["result", 0]);
+    r = await exec(env, "return h.find(await h.resolve('page'), {nameHas: 'Button'}).map((x) => x.id)");
+    check("page is still only the page the designer has open: its match, none from the other pages",
+      [r.type, r.value], ["result", ["1:2"]]);
     // the deadline: a slow page, a one-second run, a second page that never gets its turn
+    let later = 0;
     p1.loadAsync = () => new Promise((res) => setTimeout(res, 1300));
+    p2.loadAsync = p3.loadAsync = async () => { later++; };
     r = await exec(env, "return h.find(await h.resolve('file'), {nameHas: 'Button'})", { timeout: 1 });
-    check("find file stops at the script's deadline (h.ck between pages)", r.type, "error");
-    delete p1.loadAsync;
+    check("find file stops at the script's deadline (h.ck between pages): its own error, no later page loaded",
+      [r.type, /^aborted: past this exec's timeout/.test(r.text), later], ["error", true, 0]);
+    delete p1.loadAsync; delete p2.loadAsync; delete p3.loadAsync;
     // the cap
     const many = [];
     for (let i = 0; i < 520; i++) many.push(btn("5:" + i, "Item " + i));

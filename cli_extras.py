@@ -500,6 +500,7 @@ def cmd_inspect(args):
 def each_layer(ids, value):
     """JS that returns `value` (an expression of `n`) for each layer: an id, a
     link or `sel`, the selected layers."""
+    CLI.refuse_file(ids)  # shared by shot and link
     return ("const out = [];"
             f"for (const id of {json.dumps(ids)}) {{"
             "  const nodes = id === 'sel' ? figma.currentPage.selection : [await h.resolve(id)];"
@@ -613,7 +614,6 @@ def shot_opts(args):
 
 
 def cmd_shot(args):
-    CLI.refuse_file(args.node_ids)
     bg = getattr(args, "bg", None)
     if bg is not None and args.raw:
         sys.exit("figaro: --bg paints the saved picture; --raw prints Figma's export as it is")
