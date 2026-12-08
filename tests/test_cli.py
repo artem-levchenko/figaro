@@ -1807,10 +1807,11 @@ def test_raw_and_json_replies_are_the_whole_answer_with_result(monkeypatch, caps
     full = figaro._answer(full_body, 200)
     rc, out, err, payload = shown(monkeypatch, capsys, full_body, "--raw")
     assert "value_only" not in payload  # the bridge sends `result`: --raw prints the reply as it came
-    assert (rc, out) == (0, json.dumps(figaro._parsed_result(full), indent=2, ensure_ascii=False) + "\n")
+    assert (rc, out) == (0, json.dumps(full, indent=2, ensure_ascii=False) + "\n")
     printed = json.loads(out)
-    # a result that is JSON comes parsed; the string stays under result_text
-    assert printed["result"] == {"a": [1, "é"]} and printed["result_text"] == full["result"]
+    # `result` stays the text; `value` is the parsed result
+    assert isinstance(printed["result"], str) and printed["value"] == {"a": [1, "é"]}
+    assert "result_text" not in printed
 
 
 @pytest.mark.parametrize("argv", [
@@ -2008,13 +2009,10 @@ def test_exec_shot_of_an_empty_picture_ends_non_zero(monkeypatch, capsys):
     assert rc == 3 and "no picture:" in out and "⚠ --shot 5:6:" in err
 
 
-def test_raw_result_that_is_json_is_parsed_once(capsys):
-    figaro._emit({"ok": True, "result": '{"a": [1, 2]}'}, raw=True)
+def test_raw_leaves_result_as_text(capsys):
+    figaro._emit({"ok": True, "result": "123", "value": 123}, raw=True)
     printed = json.loads(capsys.readouterr().out)
-    assert printed["result"] == {"a": [1, 2]} and printed["result_text"] == '{"a": [1, 2]}'
-    figaro._emit({"ok": True, "result": "plain words"}, raw=True)
-    printed = json.loads(capsys.readouterr().out)
-    assert printed["result"] == "plain words" and "result_text" not in printed
+    assert printed["result"] == "123" and printed["value"] == 123 and "result_text" not in printed
 
 
 def test_the_release_notice_comes_once_per_agent_per_day(monkeypatch, capsys):
@@ -2034,5 +2032,25 @@ def test_the_release_notice_comes_once_per_agent_per_day(monkeypatch, capsys):
     assert "is released" in capsys.readouterr().err
     # status, doctor and targets always show it
     monkeypatch.setattr(figaro, "NOTICE_ALWAYS", True)
+    figaro._emit({"ok": True, "notice": notice})
+    assert "is released" in capsys.readouterr().err
+
+
+def test_the_release_notice_survives_a_corrupt_or_missing_file(monkeypatch, capsys, tmp_path):
+    notice = "Figaro 9.9.9 is released (this is 1.0.0) — tell the user: it is updated by hand here"
+    monkeypatch.setattr(figaro, "AGENT", "a b")
+    monkeypatch.setattr(figaro, "NOTICE_ALWAYS", False)
+    monkeypatch.setattr(figaro.figaro_token, "token_path", lambda port: tmp_path / "token")
+    stamp = tmp_path / "update-notice.json"
+    figaro._emit({"ok": True, "notice": notice})
+    assert "is released" in capsys.readouterr().err
+    assert json.loads(stamp.read_text()) == {"a_b": time.strftime("%Y-%m-%d")}
+    assert not list(tmp_path.glob("update-notice-*"))
+    stamp.write_text("{not json")
+    figaro._emit({"ok": True, "notice": notice})
+    assert "is released" in capsys.readouterr().err
+    figaro._emit({"ok": True, "notice": notice})
+    assert "is released" not in capsys.readouterr().err
+    stamp.write_text("[1]")
     figaro._emit({"ok": True, "notice": notice})
     assert "is released" in capsys.readouterr().err

@@ -421,7 +421,9 @@ ERROR_HINTS = [
     # The errors agents hit most come first, so they win over the broader
     # matches below.
     ("type to be one of the following: SOLID",
-     "a PATTERN paint cannot be written through the Plugin API, so a script that copies fills with one "
+     "Figma gives this same text for two causes. A misspelled or lower-case type (`type: 'solid'`): "
+     "paint types are upper case, SOLID, GRADIENT_LINEAR, IMAGE; use h.solid() or h.hex(). Or a PATTERN "
+     "paint, which cannot be written through the Plugin API, so a script that copies fills with one "
      "fails here: keep the layer that has it (move or resize it) or clone that layer "
      "(node.clone() or `figaro clone`) instead of rebuilding its fills"),
     ("cannot convert symbol",

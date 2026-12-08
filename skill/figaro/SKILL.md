@@ -94,7 +94,7 @@ so do `comment --reply`, `--react` and `--delete`, by `-T`.
 `<layer>` is an id (`12:34` or `12-34`), a layer link, `sel` (the first selected layer; `shot`, `link` and `rm`
 take every selected one) or `page` (the current page). Quote ids with a `;` (`I12:3;4:5`). Every command but
 `targets` and `status` takes `-T` and `-A`; those that run a script (`exec`, the readers and the writers below,
-not `doctor`) also take `--timeout` (seconds) and `--raw` (the whole JSON answer).
+not `doctor`) also take `--timeout` (seconds) and `--raw` (the whole JSON answer; with `--raw` read `value`, the script's returned value, not `result`, which is text).
 
 The readers `inspect`, `shot`, `tree`, `find`, `sel`, `link` and `doctor` change nothing and answer within
 milliseconds. `text`, `variant`, `clone`, `image`, `icomp` and `rm` write to the file, as `exec` does. Without `figaro`

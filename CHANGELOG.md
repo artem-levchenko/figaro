@@ -43,8 +43,7 @@ file; the release notes say when it has to be imported again.
 - **`figaro exec <<'JS' … JS` reads the heredoc** without `--stdin`; an empty stdin says "stdin was empty".
 - **`figaro shot` of an empty picture exits with code 3** and prints `no picture: <reason>` before the path;
   `exec --shot` ends with code 3 and the `⚠ --shot` line.
-- **`--raw` prints a JSON `result` parsed**, and keeps the string under `result_text`.
-- **The "Figaro N is released" notice comes once per agent name per day** (a stamp file next to the token);
+- **The "Figaro N is released" notice comes once per agent name per day** (one `update-notice.json` next to the token);
   `status`, `doctor` and `targets` always show it.
 - **Three more hints:** a `PATTERN` paint cannot be written (keep or clone the layer), `figma.mixed` is a
   symbol, and an `h.hex` error for a colour object.

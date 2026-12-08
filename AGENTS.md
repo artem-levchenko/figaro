@@ -151,7 +151,7 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   checkpoint, a label still saves one), Sign agents' comments (`sign`; off: `figaro comment` posts the text as it is). And what the settings show about the version: what is new (the newest
   release's notes from GitHub, else this version's from `CHANGELOG.md`, each item's first clause), the folder,
   when GitHub last answered (`bridge.CHECKED`; ↻ is `bridge.look_now`).
-- `bridge_exec.py` — the bridge's side of exec: the fields it sends (`readOnly`, `checkpoint`, `quick`,
+- `bridge_exec.py` — the bridge's side of exec: the fields it sends (`readOnly`, `checkpoint`, `checkpointAuto`, `importTimeout`, `quick`,
   `libs` — a library's code goes once, then its hash; `images` — base64 of the files `h.image` fills a layer
   with, in the body and the socket, never in an argument), when checkpoints are due, links as targets,
   `POST /undo`, `POST /reload`. `value_only` is the request's own and never goes to the plugin: the reply
@@ -413,7 +413,9 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   and the bridge waits `GATE_GRACE` (1 s) more, so the agent gets that error rather than a 504 and the file
   isn't blocked. The helpers that import by key (`h.importComp`, `h.importVar`, and `h.var_`, `h.bF`, `h.bS`,
   `h.bN` with a key) call through it too (`figmaOf`); node methods (`getMainComponentAsync`) and the other
-  helpers aren't covered. `figma.teamLibrary` and import by key are the usual culprits; in a draft, import by
+  helpers aren't covered. A library call (import by key, `figma.teamLibrary`) has its own, shorter limit:
+  `--import-timeout`, `IMPORT_LIMIT_MS` = 20 s in `plugin/code.js` (30 s for `icomp`'s default, `figaro.py`).
+  `figma.teamLibrary` and import by key are the usual culprits; in a draft, import by
   key may fail even for what the file already uses.
 - **`documentchange` doesn't say who made a change**, only `origin` LOCAL or REMOTE: Figma's own updates
   (instances on a page that a script loads for the first time in a large file) and the user's edits during

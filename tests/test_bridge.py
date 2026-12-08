@@ -761,7 +761,9 @@ def test_ipv6_survives_a_restart_in_place():
 
 @pytest.mark.parametrize("error_text,expected", [
     ('in set_fills: Property "fills" failed validation: Expected [1].type to be one of the following: '
-     'SOLID, SHADER, GRADIENT_LINEAR', "PATTERN paint cannot be written"),
+     'SOLID, SHADER, GRADIENT_LINEAR', "PATTERN paint, which cannot be written"),
+    ('in set_fills: Property "fills" failed validation: Expected [0].type to be one of the following: '
+     'SOLID, SHADER, GRADIENT_LINEAR', "misspelled or lower-case type"),
     ('in findAll: "findAll" callback crashed: TypeError: cannot convert symbol to number',
      "figma.mixed"),
     ('h.hex: expected #RGB or #RRGGBB, got {"r":0.01,"g":0.02,"b":0.02}', "already a colour object"),

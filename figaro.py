@@ -276,8 +276,8 @@ NOTICE_ALWAYS = False  # status, doctor and targets show the "is released" notic
 
 def _notice_to_print(notice):
     """The bridge's notice, with the "Figaro N is released" part dropped when this agent was told
-    today already: the skill says "tell the user once", and it came with every call. One stamp
-    file per agent name (one shared when none is given) next to the token file."""
+    today already: the skill says "tell the user once", and it came with every call. One JSON file
+    (`update-notice.json`, agent name -> date; "shared" when no name is given) next to the token file."""
     if not notice:
         return notice
     parts = [p for p in notice.split("; ") if p]
@@ -286,42 +286,26 @@ def _notice_to_print(notice):
         return notice
     today = time.strftime("%Y-%m-%d")
     name = re.sub(r"[^A-Za-z0-9._-]+", "_", AGENT or "") or "shared"
-    stamp = figaro_token.token_path(PORT).parent / f"update-notice-{name}"
+    stamp = figaro_token.token_path(PORT).parent / "update-notice.json"
     try:
-        seen = stamp.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        seen = ""
-    if seen == today:
+        seen = json.loads(stamp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # missing, unreadable or corrupt: told again, then rewritten
+        seen = {}
+    if not isinstance(seen, dict):
+        seen = {}
+    if seen.get(name) == today:
         return "; ".join(keep) or None
+    seen[name] = today
     try:
         stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(today, encoding="utf-8")
+        stamp.write_text(json.dumps(seen), encoding="utf-8")
     except OSError:
         pass
     return notice
 
 
-def _parsed_result(resp):
-    """--raw: a `result` string that is JSON becomes the value itself, so a consumer parses once;
-    the string stays under `result_text`."""
-    text = resp.get("result")
-    if not isinstance(text, str):
-        return resp
-    try:
-        value = json.loads(text)
-    except ValueError:
-        return resp
-    out = {}
-    for k, v in resp.items():
-        out[k] = value if k == "result" else v
-        if k == "result":
-            out["result_text"] = text
-    return out
-
-
 def _emit(resp, raw=False):
     if raw:
-        resp = _parsed_result(resp)
         print(json.dumps(resp, indent=2, ensure_ascii=False))
         return 0 if resp.get("ok") else 1
 
