@@ -531,6 +531,8 @@ def cmd_wait(args):
         status, resp = _request("GET", "/status", timeout=10)
         state = _file_state(status, resp, target)
         if state.get("ready"):
+            for line in _ended_lines(state.get("ended")):
+                print(line)
             print(f"ready: connected, nothing stuck in \"{state['name']}\"")
             return 0
         if state.get("fail"):  # waiting won't help
@@ -587,7 +589,33 @@ def _file_state(status, resp, target):
         return {"why": f"a script that ran out of time may still be running in \"{name}\" "
                        f"(it began {late[0].get('age_s')} s ago)",
                 "tell": RELOAD.format(name)}
-    return {"ready": True, "name": name}
+    ended = next((f["ended"] for f in picked if isinstance(f.get("ended"), dict)), None)
+    return {"ready": True, "name": name, "ended": ended}
+
+
+def _ended_lines(ended):
+    """How the script that ran out of time ended, from the file's `ended` in /status (a bridge
+    before 1.15.0 has none): finished or failed, after how long, its error, what it changed."""
+    if not ended:
+        return []
+    who = ended.get("agent") or "an agent without -A"
+    ago = ended.get("ago_s")
+    when = f", {ago} s ago" if isinstance(ago, int) else ""
+    if ended.get("ok"):
+        out = [f"the script of {who} that ran out of time has ended: finished after {ended.get('ran_s')} s{when}"]
+    else:
+        out = [f"the script of {who} that ran out of time has ended: failed after {ended.get('ran_s')} s{when}",
+               f"  error: {ended.get('error')}"]
+        if ended.get("line"):
+            out.append(f"  line {ended['line']}: {ended.get('source', '')}")
+        if ended.get("hint"):
+            out.append(f"  hint: {ended['hint']}")
+    if ended.get("rolled_back"):
+        out.append("  its changes were rolled back")
+    out += _change_lines({"changes": ended.get("changes")})
+    if not ended.get("changes"):
+        out.append("  changed: nothing it reported (Figma may not have sent the report)")
+    return out
 
 
 def _pick_file(files, target):

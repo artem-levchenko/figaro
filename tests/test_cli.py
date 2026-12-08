@@ -2261,3 +2261,27 @@ def test_exec_shot_bg_refusals_send_nothing(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "PIL", None)
     rc, out, err, calls = cli(monkeypatch, capsys, "exec", "return 1", "--shot", "--shot-bg", "#fff")
     assert rc == 2 and "needs Pillow" in err and not calls
+
+
+def test_wait_prints_how_the_late_script_ended(monkeypatch, capsys, quick_wait):
+    done = {"ok": True, "agent": "writer", "ran_s": 412, "ago_s": 9, "rid": "r1",
+            "changes": {"created": 40, "changed": 3, "top": [{"name": "Card", "url": "https://x/1"}]}}
+    rc, out, err, _ = cli(monkeypatch, capsys, "wait", "-T", URL, bridge_reply=status_of(window(ended=done)))
+    assert rc == 0
+    lines = out.splitlines()
+    assert lines[0] == "the script of writer that ran out of time has ended: finished after 412 s, 9 s ago"
+    assert "changed: +40 ~3" in err + out and lines[-1].startswith("ready:")
+    failed = {"ok": False, "agent": None, "ran_s": 300, "ago_s": 2, "error": "in an unloaded font",
+              "hint": "load it first"}
+    rc, out, _, _ = cli(monkeypatch, capsys, "wait", "-T", URL, bridge_reply=status_of(window(ended=failed)))
+    assert rc == 0
+    assert "an agent without -A that ran out of time has ended: failed after 300 s, 2 s ago" in out
+    assert "  error: in an unloaded font" in out and "  hint: load it first" in out
+    assert "changed: nothing it reported" in out
+    # an older bridge sends no `ended`: as before
+    rc, out, _, _ = cli(monkeypatch, capsys, "wait", "-T", URL, bridge_reply=status_of(window()))
+    assert rc == 0 and out.strip() == 'ready: connected, nothing stuck in "Sandbox 5$"'
+    # still running: waiting goes on
+    late = status_of(window(), abandoned=[{"rid": "r1", "conn": "c0ffee01", "age_s": 70}])
+    rc, out, _, _ = cli(monkeypatch, capsys, "wait", "-T", URL, "-t", "1", bridge_reply=late)
+    assert rc == 1 and "ended" not in out

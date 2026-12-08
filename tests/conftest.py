@@ -53,7 +53,7 @@ def clean_state(tmp_path, tmp_path_factory, monkeypatch):
     monkeypatch.setattr(bridge_exec, "CHECKPOINTS_FILE", tmp_path / "state" / "checkpoints.json")
 
     def reset():
-        for registry in (bridge.PENDING, bridge.PLUGINS, bridge.LOCKS, bridge.ABANDONED,
+        for registry in (bridge.PENDING, bridge.PLUGINS, bridge.LOCKS, bridge.ABANDONED, bridge.ENDED,
                          bridge.QUEUE, bridge_exec.CHECKPOINTS, bridge_board.FILES,
                          bridge_board.LOST, bridge_update.FAILED, bridge_settings.SETTINGS,
                          bridge_settings.NOTES):

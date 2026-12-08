@@ -56,6 +56,9 @@ PLUGINS: dict = {}        # conn_id -> {"ws", "fileKey", "name", "docSig"}
 SLOT_PROBE_TIMEOUT = 1.0  # how long an incumbent connection has to answer a ping
 LOCKS: dict = {}          # conn_id -> asyncio.Lock — one exec at a time per file
 ABANDONED: dict = {}      # rid -> {"conn", "doc", "t0", "timeout", "at", "agent"} — timed out, may still be running
+ENDED: dict = {}          # doc key -> how the latest script that ran out of time ended (see _remember_late)
+ENDED_KEEP = 3600         # seconds an account of such a script stays on offer
+ENDED_ITEMS = 20          # layers of its change report kept
 QUEUE: dict = {}          # conn_id -> {"waiting": [{agent, since}], "running": {agent, since} | None}
 DISCONNECTED = "plugin disconnected mid-request"
 
@@ -442,7 +445,10 @@ ERROR_HINTS = [
      "seconds: import each component, style or variable once, and take what the file already has "
      "by id"),
     ("the limit for library requests",  # a library call past --import-timeout (plugin/code.js makeGate)
-     LIBRARY_HINT),
+     LIBRARY_HINT + ". Measured in a draft: when imports hang, a retry a minute or more later hangs "
+     "too, and the import is not seen to finish in the background, so do not retry in a loop. Keep "
+     "imports in a short script of their own before a large edit, so a hung one does not hold the "
+     "file's queue in the middle of the work"),
     ("did not answer before --timeout ran out",
      "Figma never answered this call: the script was stopped and the file is free. If it was an "
      "import by key or figma.teamLibrary: " + LIBRARY_HINT),
@@ -712,6 +718,7 @@ async def plugin_ws_handler(request: web.Request):
                     late = time.time() - orphan["t0"]
                     print(f"[orphan] {rid[:8]} finished after {late:.0f}s "
                           f"({mtype}) — client already received a 504")
+                    _remember_late(orphan, m, mtype)
                     bridge_board.changed()  # the file answers again
             entry = PENDING.get(rid)
             if not entry:
@@ -1042,6 +1049,73 @@ async def _send_abort(target_ws, rid):
         pass
 
 
+def _remember_late(orphan, m, mtype):
+    """Keep how a script that ran out of time ended, once its answer comes: the client got
+    a 504 long ago, and `figaro wait` and the agent's next call tell it from this. The latest
+    one per file, trimmed (the error, the change report's layers)."""
+    key = orphan.get("doc") or orphan.get("conn")
+    ok = mtype == "result"
+    rec = {"rid": orphan.get("rid"), "agent": orphan.get("agent"), "ok": ok,
+           "ran_s": max(0, int(time.time() - orphan["t0"])), "at": time.time(), "told": False}
+    if not ok:
+        text = str(m.get("text") or "unknown error")
+        rec["error"] = text if len(text) <= 1000 else text[:1000] + "…"
+        rec["hint"] = find_hint(text)
+        for k in ("line", "source"):
+            if m.get(k) is not None:
+                rec[k] = m[k]
+    changes = m.get("changes")
+    if isinstance(changes, dict):
+        changes = dict(changes)
+        bridge_exec._link_items(changes, PLUGINS.get(orphan.get("conn")) or {})
+        items = changes.get("items")
+        if isinstance(items, list) and len(items) > ENDED_ITEMS:
+            changes["items"] = items[:ENDED_ITEMS]
+            changes["itemsMore"] = len(items) - ENDED_ITEMS
+        top = changes.get("top")
+        if isinstance(top, list) and len(top) > 10:
+            changes["top"] = top[:10]
+            changes["topMore"] = (changes.get("topMore") or 0) + len(top) - 10
+        rec["changes"] = changes
+    if m.get("rolledBack"):
+        rec["rolled_back"] = True
+    ENDED[key] = rec
+
+
+def _ended(doc):
+    """The account of the file's latest late script, while it is on offer."""
+    rec = ENDED.get(doc)
+    if rec and time.time() - rec["at"] > ENDED_KEEP:
+        ENDED.pop(doc, None)
+        return None
+    return rec
+
+
+def _ended_public(rec):
+    out = {k: v for k, v in rec.items() if k not in ("told", "at", "rid")}
+    out["rid"] = (rec.get("rid") or "")[:8] or None
+    out["ago_s"] = int(time.time() - rec["at"])
+    return out
+
+
+def _ended_notice(entry):
+    """One line for the agent whose script ran out of time, in its next call on the file, once."""
+    if not entry.get("board", True):
+        return None
+    rec = _ended(entry.get("doc") or _doc_key(entry.get("conn")))
+    if not rec or rec["told"] or rec.get("agent") != entry.get("agent"):
+        return None
+    rec["told"] = True
+    how = f"finished after {rec['ran_s']} s" if rec["ok"] else f"failed after {rec['ran_s']} s: {rec.get('error')}"
+    c = rec.get("changes")
+    parts = []
+    if isinstance(c, dict):
+        parts = [f"{sign}{c[k]}" for sign, k in (("+", "created"), ("−", "deleted"), ("~", "changed")) if c.get(k)]
+    done = ("changed " + " ".join(parts)) if parts else "changed nothing it reported"
+    return (f"your earlier script in this file, the one that ran out of time, has ended: {how}, {done}"
+            f" — `figaro wait` prints the full account")
+
+
 def _abandon(rid, conn_id, timeout, target_ws):
     """Mark a request as abandoned-but-possibly-still-running.
 
@@ -1058,6 +1132,7 @@ def _abandon(rid, conn_id, timeout, target_ws):
     # "doc": the interlock covers the document, like the lock — the next caller
     # may be routed through another tab on the same file.
     ABANDONED[rid] = {"conn": conn_id,
+                      "rid": rid,
                       "doc": _doc_key(conn_id),
                       "t0": entry.get("t0", time.time()),
                       "timeout": timeout,
@@ -1161,7 +1236,9 @@ async def _dispatch(target_ws, conn_id, code, timeout, force, meta=None,
                 "error": f"timeout after {timeout:.0f}s",
                 "warning": ("the script was NOT cancelled — it may still be running and "
                             "mutating the document, and anything it already applied is "
-                            "not rolled back. Re-read the nodes before trusting them."),
+                            "not rolled back. Re-read the nodes before trusting them. When it "
+                            "ends, `figaro wait` says how: finished or failed, after how long, "
+                            "its error and what it changed."),
                 "rid": rid[:8],
                 "logs": list(entry.get("logs", [])),
             }, 504)
@@ -1218,6 +1295,9 @@ def _reply_body(entry, result, meta=None):
 
     # Agents read responses, not the plugin bar — so say it here too.
     notice = _version_notice(PLUGINS.get(entry.get("conn")) or {})
+    late = _ended_notice(entry)
+    if late:
+        notice = f"{late}; {notice}" if notice else late
     if notice:
         body["notice"] = notice
     bridge_exec.decorate(body, result, entry)  # changes, line, checkpoint, …
@@ -1335,6 +1415,9 @@ def _files_payload():
                          "for_s": int(time.time() - running["since"])} if running else None),
             "waiting": [w["agent"] or "?" for w in q.get("waiting", [])],
         }
+        ended = _ended(_doc_key(cid))  # a script that ran out of time has ended there
+        if ended:
+            entry["ended"] = _ended_public(ended)
         late = bridge_board.stuck(_doc_key(cid))  # Figma isn't answering there
         if late:
             entry["stuck"] = {"agent": late["agent"], "for_s": int(time.time() - late["since"])}

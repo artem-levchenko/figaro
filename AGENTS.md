@@ -125,6 +125,10 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   checks, the API token and the plugin socket's User-Agent (`_guard`; `figaro_token.py` is the path and the
   reader both sides share), the release check and the release the user skipped (the window's Skip,
   kept in `skipped-release` next to the token), `ERROR_HINTS`.
+  A script that ran out of time and answers later is not dropped: `_remember_late` keeps its answer (`ENDED`, the
+  latest per file, trimmed, `ENDED_KEEP` an hour), `/status` has it as the file's `ended`, `figaro wait` prints it
+  once the script is over, and the same agent's next reply carries one `notice` line (`_ended_notice`). An older
+  bridge sends no `ended`, and `figaro wait` then behaves as before.
 - `bridge_board.py` — what every plugin window shows (the `board`: each file's agents — at work from their
   first script until five quiet minutes or `figaro done`, its note, a failed last script, the user's Stop —
   and recent changes; a read leaves a done or a Stop on show, and `figaro doctor`'s checks (`probe`) stay

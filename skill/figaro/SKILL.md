@@ -88,7 +88,7 @@ The references next to this file — read each one when you reach its step:
 | `figaro reload` | restart the plugin in a file with the code on disk, after an update |
 | `figaro done "<what to check>"` | you are done in this file, for now. The plugin's window shows you at work from your first script, and done, with the note, from this command until your next script there that can change the file: the readers and `-R` scripts leave it. It doesn't wait for an answer: ask in the chat too, then end your turn |
 | `figaro notes -A <you> [--wait]` | the designer's answer to the reviewer's notes on what you changed. The Reviewer is a built-in agent in the Figaro window: when the designer has switched it on for the file, `figaro done` makes it check the layers you changed since your last `done`, and it says so in its reply. Its notes go to the designer, not to you; the designer ticks the ones you should fix and sends them. After a `done` that says the reviewer is on, run `figaro notes -A <you> --wait`: it holds until they answer, up to 10 minutes, and prints what they sent, with layer names, ids and links (a note that sums up several lines prints the summary, then each line with its own layers). Fix exactly those, then run `figaro done` again. A note the designer did not send is on purpose: leave it alone and don't redo it. Notes, or single layers of a note, they marked as on purpose are listed apart: leave them too; the reviewer won't raise them on those layers again. "All fine" means nothing to fix. After 10 minutes with no answer it says so: finish your work, and run `figaro notes` again later if you want to know whether they sent notes. Without `--wait` it answers at once. It prints each answer once. A `done` that says nothing about the reviewer needs no `notes` |
-| `figaro wait` | waits until the file is ready: connected, and no script that ran out of time still runs in it. Other agents' scripts within their time don't count: the file's queue runs yours after them. Up to 90 s (`--timeout`); not ready by then, it fails with a line to pass on to the user. Use it instead of retries in a loop |
+| `figaro wait` | waits until the file is ready: connected, and no script that ran out of time still runs in it; when one has ended, it first prints how (finished or failed, after N s, its error, what it changed). Other agents' scripts within their time don't count: the file's queue runs yours after them. Up to 90 s (`--timeout`); not ready by then, it fails with a line to pass on to the user. Use it instead of retries in a loop |
 | `figaro targets` · `doctor` · `status` | the connected files · a connection check with advice · the bridge's raw state |
 | `figaro clear` | unblock a file after a 504 (`pitfalls.md`) |
 
@@ -196,7 +196,10 @@ JS
   between your scripts, it refuses your next one with the same 409, and nothing runs. Either way, don't run
   it again: ask the user what to do.
 - **504** — the script ran out of time and may still be running and writing. Say so to the user in the
-  first line of your answer. `figaro wait -T …` returns once it has ended; then look at the file before you
+  first line of your answer. `figaro wait -T …` returns once it has ended and prints how it ended: finished or
+  failed, after how many seconds, its error, what it changed. Your next call in that file says the same in
+  one `⚠` line, once. A script stuck where Figma can't answer (a layer method, a long `for … of` without
+  `h.ck()`) ends only when Figma gets to it: until then there is nothing to read. Look at the file before you
   run anything again (`pitfalls.md`).
 - **"Figma isn't answering"** (from `figaro wait`; the file is red in the plugin's window): a script there
   runs on long past its time, or the window closed while one ran. Tell the user in the first line of your
