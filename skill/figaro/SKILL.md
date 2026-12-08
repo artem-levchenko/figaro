@@ -148,7 +148,9 @@ JS
   layout (`height`, `y`, `width`, `x`, `relativeTransform`) on frames in auto layout, with no layout written
   by the code, is Figma laying them out again: nothing is rolled back and a notice says so.
   A `-R` script that may write is not rolled back either when the designer was working in the file while it
-  ran (the selection or the page changed, or a layer it changed is selected): the call fails with `…the
+  ran (the designer picked a layer that was not selected before, or switched the page; or a layer it changed
+  is selected — unless the code reads the selection itself: a script that works on the selection owns the
+  selected layers' changes, and a wrong write to them is rolled back): the call fails with `…the
   designer was working in it, so nothing was rolled back` — check the listed layers, and run `figaro undo`
   only if they are the script's.
 - `--shot` — a picture right after the script, in the same call, so you don't spend a step on `figaro shot`:

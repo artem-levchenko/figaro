@@ -449,12 +449,15 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   run that may write and whose changes are all `x`, `y`, `width`, `height`, `relativeTransform` on layers in
   auto layout, with no layout in the code (`figmaRelayout`, `writesLayout`), is Figma's: a notice, no
   rollback. Before any rollback `designerActive` looks for the designer: `selectionchange` or
-  `currentpagechange` fired during the run (listeners per run, `watchDesigner`; the code doesn't set the
-  selection or the page) or a changed layer in the selection; then nothing is rolled back, the edits become
+  `currentpagechange` fired during the run (listeners per run, started right before the code runs, after the
+  checkpoint and the variable snapshot; `selectionchange` counts only when the selection holds a layer that was
+  not selected at the start; the code doesn't set the selection or the page) or a changed layer in the
+  selection when the code never reads it (`READS_SELECTION`); then nothing is rolled back, the edits become
   a step of their own and the run is kept in HISTORY for `figaro undo`.
 - **`documentchange` doesn't see variables:** `-R` can't roll their changes back, and `undo` refuses after a
   script that may have changed them. For code that names a variable edit (`VARIABLE_ONLY`) the plugin reads
-  the local variables before and after (`variableSnapshot`, `compareVariables`; ≤ 4000 of them) and the
+  the local variables before and after (`variableSnapshot`, `compareVariables`; ≤ 4000 of them, and a
+  list that takes over `VARIABLES_LIMIT_MS` is skipped with a notice, never waited for) and the
   report gets `variables` (count, names), and `repainted` (layers whose only changes are paint),
   `ownChanged`, `ownProps` — `changed` and `props` stay as they were. The layers of an instance have ids
   `I<instance>;<layer>`: those of an instance the script made are part of making it, and are dropped with

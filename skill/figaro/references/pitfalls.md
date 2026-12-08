@@ -272,8 +272,9 @@ order. If you write it by hand:
   code may write, but every change Figma reported is a layout one on a frame in auto layout and the code
   writes no layout (no `resize`, `x =`, `layoutMode =`, padding, `h.frame` …): Figma laid them out again.
 - **`read-only: N changed … the designer was working in it … nothing was rolled back`** — the selection or the
-  page changed while the script ran (and the script didn't do it), or a layer it changed is selected, so an
-  undo could take the designer's step. The changes are in the file and in the report; look at those layers,
+  page changed while the script ran (the designer picked a layer that was not selected before; the script
+  didn't do it), or a layer it changed is selected and the code never reads the selection, so an undo could
+  take the designer's step. The changes are in the file and in the report; look at those layers,
   and run `figaro undo` only if they are the script's.
 - **`variables changed: N (…)` and `repainted by variable changes: M layers`** — a script that edits variables
   repaints every layer bound to them; those layers are counted apart, not as the script's own changes. The
