@@ -1973,6 +1973,7 @@ def test_exec_does_not_wait_for_an_open_pipe_that_sends_nothing(monkeypatch, cap
         t0 = time.time()
         rc, out, err, calls = cli(monkeypatch, capsys, "exec")
         assert rc == 2 and "provide code" in err and not calls
+        assert "add --stdin to wait for it" in err
         assert time.time() - t0 < 3
     finally:
         os.close(w)

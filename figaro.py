@@ -113,6 +113,7 @@ READ_ONLY = False  # the plugin rolls back whatever the script changed
 CHECKPOINT = None  # a label forces a checkpoint, False skips it, None = hourly rule
 IMPORT_TIMEOUT = None  # seconds for a library call in the script; None = the plugin's 20 s
 LIBRARY_PROBE = 10  # doctor's library probe gives up after this many seconds
+PIPE_WAIT = 0.5  # exec with no code waits this long for a piped script (a heredoc is there at once)
 
 # An agent's sandbox that keeps commands off the network (Codex, Cursor) blocks
 # 127.0.0.1 too: the call fails with "Operation not permitted", not "refused".
@@ -719,24 +720,26 @@ def cmd_doctor(args):
 
 
 def _piped_script():
-    """`figaro exec <<'JS' … JS` without --stdin: the script on a piped stdin. None when stdin is
-    a terminal or cannot be read (then there is nothing to wait for)."""
+    """`figaro exec <<'JS' … JS` without --stdin: the script on a piped stdin. Gives (code, note):
+    code is None when stdin is a terminal or cannot be read (then there is nothing to wait for),
+    and note then says why a pipe gave no script."""
     try:
         if sys.stdin is None or sys.stdin.isatty():
-            return None
+            return None, ""
         try:
             fd = sys.stdin.fileno()
         except (OSError, ValueError, AttributeError):
-            return read_stdin()  # a stand-in stream with no descriptor: nothing to wait for
-        if os.name == "nt":
-            return None  # no heredoc there, and a pipe cannot be asked whether it has data
+            return read_stdin(), ""  # a stand-in stream with no descriptor: nothing to wait for
+        if os.name == "nt":  # no heredoc there, and a pipe cannot be asked whether it has data
+            return None, "; on Windows figaro reads a pipe only with --stdin"
         import select
-        ready, _, _ = select.select([fd], [], [], 0.5)
-        if not ready:
-            return None  # an open pipe that sends nothing (an agent's harness): do not wait for it
-        return read_stdin()
+        ready, _, _ = select.select([fd], [], [], PIPE_WAIT)
+        if not ready:  # an open pipe that sends nothing (an agent's harness): do not wait for it
+            return None, (f"; stdin is a pipe that sent nothing in {PIPE_WAIT:g} s: if a program is "
+                          "still writing the script there, add --stdin to wait for it")
+        return read_stdin(), ""
     except (OSError, ValueError, AttributeError):
-        return None
+        return None, ""
 
 
 def _library_probe(ok):
@@ -773,9 +776,9 @@ def cmd_exec(args):
     elif args.code:
         code = args.code
     else:
-        code = _piped_script()
+        code, note = _piped_script()
         if code is None:
-            print("figaro: provide code (positional, --file, or --stdin)", file=sys.stderr)
+            print("figaro: provide code (positional, --file, or --stdin)" + note, file=sys.stderr)
             return 2
         if not code.strip():
             print("figaro: stdin was empty: no script came through the pipe or heredoc "

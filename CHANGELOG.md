@@ -41,6 +41,7 @@ file; the release notes say when it has to be imported again.
   carries flags, the bridge says so and names the fix (`${=VAR}`, an array, a shell function).
 - **Flags before the subcommand work:** `figaro -T KEY -A name find …` (also `--timeout`, `--raw`, `-R`).
 - **`figaro exec <<'JS' … JS` reads the heredoc** without `--stdin`; an empty stdin says "stdin was empty".
+  A pipe that sends nothing in 0.5 s, and any pipe on Windows, gets no wait: the error then asks for `--stdin`.
 - **`figaro shot` of an empty picture exits with code 3** and prints `no picture: <reason>` before the path;
   `exec --shot` ends with code 3 and the `⚠ --shot` line.
 - **The "Figaro N is released" notice comes once per agent name per day** (one `update-notice.json` next to the token);
