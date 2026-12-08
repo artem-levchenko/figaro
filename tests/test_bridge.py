@@ -638,7 +638,7 @@ def test_two_documents_sharing_a_name_stay_ambiguous():
     ("aborted: figma.importComponentByKeyAsync() did not answer before --timeout ran out — the script "
      "was stopped", "library requests do not answer right now"),
     ("figma.importComponentByKeyAsync() did not answer in 20 s, the limit for library requests "
-     "(--import-timeout)", "run `figaro doctor`, retry in a few minutes, or reload the file in Figma"),
+     "(--import-timeout)", "getMainComponentAsync()).createInstance()"),
     ("aborted: --timeout ran out while the script waited for figma.importStyleByKeyAsync() — the script "
      "was stopped; of the 181 s it ran, its calls to Figma took 178 s", "Split the work into several"),
     ("aborted: the loop on line 3 waited for Figma most of its time, and --timeout ran out — the script "

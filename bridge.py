@@ -416,10 +416,21 @@ FROZEN_HINT = ("node.fills, node.strokes, node.effects and their paints are froz
                "or use h.solid(), h.bF(), h.bS()")
 # Import by key and figma.teamLibrary went 25 to 420 s without an answer on
 # 2026-11-28, and the same call took 89 ms 40 minutes later, with no restart.
-LIBRARY_HINT = ("library requests do not answer right now. This is usually temporary: run `figaro "
-                "doctor`, retry in a few minutes, or reload the file in Figma. What the file already "
-                "uses can be taken by id: `figaro inspect` of a layer that uses it prints the id. A "
-                "script can catch the error and go on without the import")
+# On 2026-12-08 the same component imported in 40 ms in one file and hung in
+# another in the same minute, its library enabled in both; and of two keys no
+# enabled library had, one failed at once and the other hung. In a file where
+# every import hung, they answered again right after the designer inserted a
+# component from the Assets panel.
+LIBRARY_HINT = ("library requests do not answer right now. It can last minutes, and it can be this "
+                "file's: the same import may answer in another file meanwhile. A key that none of the "
+                "file's libraries publishes can hang too, instead of failing with \"Could not find a "
+                "published component\". Retry in a few minutes, not in a loop. If it still hangs, ask the "
+                "user to insert any library component from Figma's Assets panel (and delete it) or to "
+                "reload the file: in a file where every import hung, imports answered again right after "
+                "such an insert. What the file already uses needs no import: take a component from one of its "
+                "instances, (await inst.getMainComponentAsync()).createInstance(), and a style or a "
+                "variable by id (`figaro inspect` of a layer that uses it prints the id). A script can "
+                "catch the error and go on without the import")
 ERROR_HINTS = [
     # The errors agents hit most come first, so they win over the broader
     # matches below.
@@ -445,10 +456,9 @@ ERROR_HINTS = [
      "seconds: import each component, style or variable once, and take what the file already has "
      "by id"),
     ("the limit for library requests",  # a library call past --import-timeout (plugin/code.js makeGate)
-     LIBRARY_HINT + ". Measured in a draft: when imports hang, a retry a minute or more later hangs "
-     "too, and the import is not seen to finish in the background, so do not retry in a loop. Keep "
-     "imports in a short script of their own before a large edit, so a hung one does not hold the "
-     "file's queue in the middle of the work"),
+     LIBRARY_HINT + ". `figaro doctor`'s library line checks the list of libraries, which kept "
+     "answering while imports hung. Keep imports in a short script of their own before a large edit, "
+     "so a hung one does not hold the file's queue in the middle of the work"),
     ("did not answer before --timeout ran out",
      "Figma never answered this call: the script was stopped and the file is free. If it was an "
      "import by key or figma.teamLibrary: " + LIBRARY_HINT),
