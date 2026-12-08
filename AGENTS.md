@@ -431,6 +431,11 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   `--import-timeout`, `IMPORT_LIMIT_MS` = 20 s in `plugin/code.js` (30 s for `icomp`'s default, `figaro.py`).
   `figma.teamLibrary` and import by key are the usual culprits; in a draft, import by
   key may fail even for what the file already uses.
+- **An import by key can hang in one file only.** On 2026-12-08 the same component imported in 40 ms in one
+  file and hung in another in the same minute, its library enabled in both; a key that none of the file's
+  libraries publishes sometimes failed with "Could not find a published component" and sometimes hung; and in
+  a file where every import hung, imports answered again right after the designer inserted a component from
+  the Assets panel. `figaro doctor`'s library line reads the list of libraries, which kept answering meanwhile.
 - **`documentchange` doesn't say who made a change**, only `origin` LOCAL or REMOTE: Figma's own updates
   (instances on a page that a script loads for the first time in a large file) and the user's edits during
   a script come as the script's, though they aren't its undo step — and the Plugin API has no redo. So the
