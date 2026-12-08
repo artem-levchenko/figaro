@@ -21,7 +21,7 @@ function makeFigma(opts) {
   const missingFonts = new Set(opts.missingFonts || []);
   const figma = {
     mixed: MIXED,
-    root: { name: opts.fileName || "Sandbox 5$", children: [] },
+    root: { type: "DOCUMENT", name: opts.fileName || "Sandbox 5$", children: [] },
     fileKey: KEY,
     skipInvisibleInstanceChildren: false,
     showUI() {},
@@ -68,8 +68,12 @@ function makeFigma(opts) {
     }
     return out;
   }
+  // A top-level layer sits on a page, as in Figma, unless the spec says `orphan: true`
+  // (a deleted layer Figma still keeps) or is a page itself (a child of the document).
+  const home = { type: "PAGE", id: "0:0", name: "Page 1", parent: figma.root, children: [] };
   function build(spec, parent) {
-    const n = Object.assign(Object.create(proto), { visible: true, removed: false }, spec, { parent: parent || null });
+    const top = spec.type === "PAGE" ? figma.root : spec.orphan ? null : home;
+    const n = Object.assign(Object.create(proto), { visible: true, removed: false }, spec, { parent: parent || top });
     if (spec.children) n.children = spec.children.map((c) => build(c, n));
     nodes.set(n.id, n);
     return n;
@@ -418,6 +422,63 @@ const kit = () => ({
     r = await exec(env, "return h.dumpTree(await h.node('1:1'), {maxDepth: 1})");
     check("tree: a text of two lines stays on its layer's line", r.value.split("\n")[1],
       '  Title [TEXT] 1:2 288×24 "Hello\\nworld"');
+  }
+
+  // ─── a layer on no page ─────────────────────────────────────────────────
+  {
+    const env = makeFigma();
+    card(env);
+    env.build({ id: "7:1", name: "Old Set", type: "COMPONENT_SET", orphan: true, children: [
+      { id: "7:2", name: "Size=M", type: "COMPONENT", children: [] }] });
+    const warns = (r) => r.logs.filter((l) => /is on no page/.test(l));
+    let r = await exec(env, "const a = await h.node('7:1'); const b = await h.node('7:1'); return [a.id, b.id]");
+    check("h.node returns a layer on no page, and warns once", [r.value, warns(r).length], [["7:1", "7:1"], 1]);
+    check("…the warning names the id and what to expect", /7:1 "Old Set" is on no page.*remove\(\) is refused/.test(warns(r)[0]), true);
+    r = await exec(env, "await h.resolve('7:1'); await figma.getNodeByIdAsync('7:1'); await figma.getNodeByIdAsync('7:2'); return 1");
+    check("resolve and getNodeByIdAsync warn too, once per id", warns(r).map((l) => l.split(" ")[1]), ["7:1", "7:2"]);
+    r = await exec(env, "await h.node('1:1'); await h.resolve('1:2'); await figma.getNodeByIdAsync('1:1'); return 1");
+    check("a layer on a page makes no warning", warns(r).length, 0);
+    r = await exec(env, "await h.node('7:1'); return 1");
+    check("the next run warns again", warns(r).length, 1);
+    r = await exec(env, "return await h.inspect('7:1')");
+    check("inspect --json gets noPage: true", r.value.noPage, true);
+    r = await exec(env, "return await h.inspect('1:1')");
+    check("…and nothing for a layer on a page", [r.value.noPage, "node" in r.value], [undefined, true]);
+    r = await exec(env, "return await h.node('8:8')");
+    check("no such node: says Figma may not have it yet",
+      [r.type, /Figma's MCP, another person/.test(r.text), /wait a few seconds/.test(r.text)], ["error", true, true]);
+    r = await exec(env, "return await figma.getNodeByIdAsync('8:8')");
+    check("the getNodeByIdAsync line says it too", r.logs.filter((l) => /wait a few seconds/.test(l)).length, 1);
+  }
+
+  // ─── find file ──────────────────────────────────────────────────────────
+  {
+    const env = makeFigma();
+    const btn = (id, name) => ({ id, name, type: "COMPONENT", width: 10, height: 10, children: [] });
+    const p1 = env.build({ type: "PAGE", id: "0:1", name: "Cover", children: [btn("1:1", "Hero")] });
+    const p2 = env.build({ type: "PAGE", id: "0:2", name: "Buttons", children: [btn("2:1", "Button/Primary"), btn("2:2", "Button/Ghost")] });
+    const p3 = env.build({ type: "PAGE", id: "0:3", name: "Forms", children: [btn("3:1", "Input"), btn("3:2", "Button/Form")] });
+    env.figma.root.children.push(p1, p2, p3);
+    let r = await exec(env, "return h.find(await h.resolve('file'), {nameHas: 'Button'})");
+    check("find file searches every page and names each result's page",
+      r.value.map((x) => [x.id, x.page, x.pageId]),
+      [["2:1", "Buttons", "0:2"], ["2:2", "Buttons", "0:2"], ["3:2", "Forms", "0:3"]]);
+    env.figma.currentPage = p1;  // the designer has the Cover page open
+    r = await exec(env, "return h.find(await h.resolve('page'), {nameHas: 'Button'}).length");
+    check("page is still only the page the designer has open", [r.type, r.value], ["result", 0]);
+    // the deadline: a slow page, a one-second run, a second page that never gets its turn
+    p1.loadAsync = () => new Promise((res) => setTimeout(res, 1300));
+    r = await exec(env, "return h.find(await h.resolve('file'), {nameHas: 'Button'})", { timeout: 1 });
+    check("find file stops at the script's deadline (h.ck between pages)", r.type, "error");
+    delete p1.loadAsync;
+    // the cap
+    const many = [];
+    for (let i = 0; i < 520; i++) many.push(btn("5:" + i, "Item " + i));
+    const p4 = env.build({ type: "PAGE", id: "0:4", name: "Big", children: many });
+    env.figma.root.children.push(p4);
+    r = await exec(env, "return h.find(await h.resolve('file'), {nameHas: 'Item'})");
+    check("find file stops at 500 layers and says so",
+      [r.value.length, r.logs.filter((l) => /stopped at 500 layers/.test(l)).length], [500, 1]);
   }
 
   console.log(failed ? `\n${failed} FAILED` : "\nall command checks passed");

@@ -425,6 +425,9 @@ const HELPERS = {
       if (!s.length) throw new Error("nothing selected in Figma");
       return s[0];
     }
+    // The whole document: `figaro find file …` searches every page. Other readers
+    // refuse it in the CLI; a script that asks for it gets figma.root.
+    if (idOrAlias === "file") return figma.root;
     return await HELPERS.node(idOrAlias);  // fails at once for a missing id
   },
 
@@ -439,9 +442,11 @@ const HELPERS = {
     const found = nodeHere(id);
     if (found === null) {
       throw new Error("no node " + id + " in \"" + figma.root.name +
-        "\": it is from another file or was deleted — check -T and the id");
+        "\": it is from another file or was deleted — check -T and the id." + NOT_YET_HERE);
     }
-    return found || await figma.getNodeByIdAsync(id);
+    const n = found || await figma.getNodeByIdAsync(id);
+    warnNoPage(n);
+    return n;
   },
   async var_(idOrKey) { return await resolveVar(idOrKey, figmaOf(this)); },
   async importComp(key) { return await figmaOf(this).importComponentByKeyAsync(key); },
@@ -813,6 +818,7 @@ figma.ui.onmessage = async (msg) => {
   const checkpoint = run && msg.checkpoint ? await checkpointFor(msg, writes) : null;
 
   CURRENT_PRINT = print;
+  NO_PAGE_SEEN = new Set();
   let ok = false;
   let result, error, shifts = null;
   const libErrors = { missing: [] };
@@ -1984,6 +1990,32 @@ function loadFont(font) {
 
 // The node, null when this file has no such id, or undefined when there is no
 // sync lookup (dynamic-page) and only Figma's async one can answer.
+// What every "no such node" text adds: a layer made a moment ago elsewhere (Figma's MCP
+// changes the file in Figma's cloud; another person's edit) reaches Figma Desktop by sync.
+const NOT_YET_HERE = " If it was just made elsewhere (Figma's MCP, another person), Figma Desktop may " +
+  "not have it yet: wait a few seconds and try again.";
+
+// A layer whose parent chain does not reach a page: a deleted main component or
+// component set, which Figma keeps while instances use it and still returns by id.
+function onNoPage(n) {
+  if (!n || typeof n !== "object") return false;
+  let p = n;
+  for (let i = 0; p && i < 2000; i++) {
+    if (p.type === "PAGE" || p.type === "DOCUMENT") return false;
+    p = p.parent;
+  }
+  return true;
+}
+const NO_PAGE_TEXT = "is on no page: it was deleted, and Figma keeps it for the instances that use it. " +
+  "Reading it works, changes show nowhere and remove() is refused";
+// One printed warning per id per run (the set is renewed as a run starts).
+let NO_PAGE_SEEN = new Set();
+function warnNoPage(n) {
+  if (!onNoPage(n) || NO_PAGE_SEEN.has(n.id)) return;
+  NO_PAGE_SEEN.add(n.id);
+  CURRENT_PRINT("⚠ " + n.id + " \"" + n.name + "\" " + NO_PAGE_TEXT);
+}
+
 function nodeHere(id) {
   try {
     return figma.getNodeById(String(id));
@@ -2040,10 +2072,11 @@ function scriptFigma(isAborted, print, gate) {
         const found = nodeHere(id);  // as in h.node
         if (found === null) {
           print("figma.getNodeByIdAsync(" + JSON.stringify(id) + "): \"" + figma.root.name +
-            "\" has no such node — it is from another file or was deleted");
+            "\" has no such node — it is from another file or was deleted." + NOT_YET_HERE);
           return Promise.resolve(null);
         }
-        return found ? Promise.resolve(found) : figma.getNodeByIdAsync(id);
+        if (found) { warnNoPage(found); return Promise.resolve(found); }
+        return figma.getNodeByIdAsync(id).then((n) => { warnNoPage(n); return n; });
       }, "getNodeByIdAsync");
     },
     loadFontAsync(font) { return guard(() => loadFont(font), "loadFontAsync"); },
@@ -2290,6 +2323,7 @@ async function inspectTree(root, opts, ctx) {
     file: figma.root.name, fileKey: fileKey() || undefined, url: nodeLink(root.id),
     node: null, nodes: 0, components: {}, styles: {}, variables: {}, collections: {},
   };
+  if (onNoPage(root)) out.noPage = true;  // a new key; the others stay as they were
   const varNames = new Map();
   const styleNames = new Map();
   const collections = new Map();
@@ -3013,6 +3047,7 @@ Object.assign(HELPERS, {
   // faster) unless `hidden`; with a type it uses findAllWithCriteria.
   find(root, q) {
     q = q || {};
+    if (root && root.type === "DOCUMENT") return findInFile(this, q);  // `file`: every page
     if (!root || typeof root.findAll !== "function") throw new Error("h.find: " + nodeLabel(root) + " has no children");
     const type = q.type ? String(q.type).toUpperCase() : q.text != null || q.textHas != null ? "TEXT" : null;
     const text = (n) => (typeof n.characters === "string" ? n.characters : null);
@@ -3092,6 +3127,28 @@ Object.assign(HELPERS, {
     return out;
   },
 });
+
+// `find file …`: page by page, so a big file stops at the script's deadline (h.ck() between
+// pages) and at FIND_FILE_MAX results. Each result says its page.
+const FIND_FILE_MAX = 500;
+async function findInFile(h, q) {
+  const out = [];
+  let cut = false;
+  for (const page of figma.root.children) {
+    if (h && typeof h.ck === "function") h.ck();
+    if (typeof page.loadAsync === "function") await page.loadAsync();
+    for (const r of HELPERS.find(page, q)) {
+      if (out.length >= FIND_FILE_MAX) { cut = true; break; }
+      out.push(Object.assign(r, { page: page.name, pageId: page.id }));
+    }
+    if (cut) break;
+  }
+  if (cut) {
+    CURRENT_PRINT("⚠ find file: stopped at " + FIND_FILE_MAX + " layers, there are more: narrow the filter " +
+      "(a longer name~, a type=) or search one page");
+  }
+  return out;
+}
 
 // ─── h.audit: a check of one's own work ─────────────────────────────────
 // h.audit(root, opts) walks a layer (or a page) and returns notes: what looks

@@ -772,6 +772,27 @@ def test_hints_from_the_collected_errors(error_text, expected):
     assert expected in bridge.find_hint(error_text)
 
 
+@pytest.mark.parametrize("error_text,expected", [
+    ("in combineAsVariants: Grouped nodes must be in the same page as the parent",
+     "parent.appendChild(node)"),
+    ("in combineAsVariants: Grouped nodes must be in the same page as the parent",
+     "Don't switch the designer's page"),
+    ("in remove: Removing this node is not allowed", "is on no page"),
+    ("in remove: Removing this node is not allowed", "still use it"),
+    ("TypeError: figma.createAutoLayout is not a function", 'h.frame(parent, { layout: "V" })'),
+    ("TypeError: figma.createAutoLayout is not a function", "figma.createAutoLayout()"),
+])
+def test_hints_of_the_field_report(error_text, expected):
+    assert expected in bridge.find_hint(error_text)
+
+
+def test_the_page_hint_wins_over_the_broad_matches():
+    # "appendChild" and "not a function" are broader hints further down the list
+    hint = bridge.find_hint("TypeError: x.appendChild is not a function: Grouped nodes must be in the "
+                            "same page as the parent")
+    assert "page the designer has open" in hint
+
+
 def test_resolve_target_names_flags_glued_into_the_target(monkeypatch):
     # F="-T KEY -A name" in zsh is one argument: argparse takes " KEY -A name" for the target
     monkeypatch.setattr(bridge, "_open_plugins", lambda: [("c1", {"name": "Sandbox", "fileKey": "K" * 22})])

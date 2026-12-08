@@ -613,6 +613,7 @@ def shot_opts(args):
 
 
 def cmd_shot(args):
+    CLI.refuse_file(args.node_ids)
     bg = getattr(args, "bg", None)
     if bg is not None and args.raw:
         sys.exit("figaro: --bg paints the saved picture; --raw prints Figma's export as it is")

@@ -108,7 +108,9 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
 
 - `figaro.py` — the CLI: commands, how replies are printed, `exec` flags (`-R`, `--checkpoint`,
   `--no-checkpoint`, `--lib`, `--shot`), `figaro wait` (polls `/status`, so it works with older bridges;
-  `_pick_file` mirrors the bridge's `resolve_target`).
+  `_pick_file` mirrors the bridge's `resolve_target`). `find` takes `page` (the page the designer has open) or
+  `file` (every page: `h.find` of `figma.root` goes page by page, `h.ck()` between pages, 500 results, each with
+  its `page` and `pageId`); `node_expr` refuses `file` for every other command (`refuse_file` for `rm`, `shot`).
 - `cli_extras.py` — links in arguments, starting the bridge on demand, `inspect`, `shot`, `link`, `image`,
   `--lib`, `exec --shot`, `exec --image` (a file is checked here: format by its bytes, 4096 px, 30 MB), and
   `probe`: before the token goes anywhere, `GET /` must answer as the bridge (`"service": "figaro-bridge"`).
@@ -405,6 +407,13 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   comments and a template's text stay as they are, and no line moves); it throws at the script's deadline.
   `for … of` and `for … in` aren't guarded: a long one needs `h.ck()`. In a WASM build of QuickJS a guard
   costs ~25 ns a round (1e6 rounds of an empty loop: 73 ms, guarded 98 ms).
+- **A layer on no page.** Figma keeps a deleted main component or component set while instances use it and
+  returns it by id with `parent: null`. `h.node`, `h.resolve` and the script's `getNodeByIdAsync` print a
+  warning once per id per run (`warnNoPage`), `inspect` has `noPage: true`, and `remove()` fails with
+  `Removing this node is not allowed` (a hint). A new layer from `figma.create*()` lands on the page the
+  designer has open, so combining it into a parent on another page fails (a hint); the fix is
+  `parent.appendChild`, never switching the designer's page. A layer made a moment ago by Figma's MCP or
+  another person reaches Figma Desktop by sync: the "no such node" texts say to wait a few seconds.
 - **`getNodeByIdAsync` for a layer inside an instance** (`I2:1068;2:1041`) once hung for 10 s ("Unable to
   establish connection") while `figma.getNodeById` found it. So `h.node` and the script's
   `figma.getNodeByIdAsync` ask synchronously first (`nodeHere`).

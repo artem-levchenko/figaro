@@ -30,6 +30,19 @@ Read the `hint:` in the answer first: the bridge knows most of the cases below.
 
 - **`no node 12:34 in "…"`** — a layer from another file (check `-T`) or a deleted one. The id in a link is
   `node-id=12-34` → `12:34`; Figaro understands both.
+- **`no node` for a layer that was just made elsewhere.** Figma's MCP (`use_figma`) and other people change
+  the file in Figma's cloud, and Figma Desktop gets it by sync, like another person's edit: for a few seconds,
+  rarely minutes. Wait a few seconds and ask again.
+- **A layer on no page** (`"… is on no page"` in the script's log, `figaro inspect` says it, `--json` has
+  `noPage: true`) — a deleted component or component set that Figma keeps while instances use it, and returns
+  by id. Reading it works, changes show nowhere and `remove()` fails with `Removing this node is not
+  allowed`. Detach or delete the instances, or leave it.
+- **A new layer starts on the page the designer has open**, not on the page of the parent you have in mind:
+  `figma.create*()` puts it on `figma.currentPage`. `figma.combineAsVariants(comps, parent)` or `group` then
+  fails with `Grouped nodes must be in the same page as the parent`, and the new layers stay on their screen.
+  Append each one to its parent on the target page first (`parent.appendChild(node)`, or `h.frame(parent, …)`).
+  Don't switch the designer's page to fix it. What was left is in the reply's change report; `figaro undo`
+  takes the script back.
 - **Ids inside an instance** (`I12:3;4:5`) change when the instance is detached or gets another component.
   After `detachInstance()` or `swapComponent()` find layers again from a stable parent.
 - **Search by id, not by name**, when other people edit the file: a name may change between your calls.
@@ -165,7 +178,11 @@ order. If you write it by hand:
 - **Search inside a node, never `figma.root.findAll` or `figma.currentPage.findAll`** on a file you don't know
   the size of. In a large design file (hundreds of thousands of layers) one such call freezes Figma for tens
   of seconds. Start from the frame you work on (`(await h.node(id)).findAll(…)`, `h.find(root, {…})`,
-  `figaro find <layer> …`) and narrow by `type` (`findAllWithCriteria`).
+  `figaro find <layer> …`) and narrow by `type` (`findAllWithCriteria`). That advice is for scripts. To look
+  for a layer on any page of the file, `figaro find file name~…` (or `h.find(await h.resolve("file"), {…})`)
+  is the bounded way: it goes page by page, stops at the script's deadline and at 500 results, and each
+  result names its page. `page` is only the page the designer has open, so `figaro find page …` finds
+  nothing that is on another page.
 - **A big `return`** (thousands of nodes) is slow: return only what you need.
 - **An error in a `--lib` library** prints as `file.js, line N`; `libMissing` — the plugin restarted, and the
   CLI sends the library again by itself.

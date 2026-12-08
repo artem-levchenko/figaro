@@ -20,6 +20,9 @@ def header(value):
            + (" (cut)" if value.get("cut") else "")]
     if value.get("url"):
         out.append(value["url"])
+    if value.get("noPage"):
+        out.append("⚠ on no page: it was deleted, and Figma keeps it for the instances that use it. "
+                   "Reading it works, changes show nowhere and remove() is refused")
     return out
 
 

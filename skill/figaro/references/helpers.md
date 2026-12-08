@@ -36,9 +36,9 @@ A `figaro exec` script runs as the body of an async function with the parameters
 | Helper | What it does |
 |---|---|
 | `await h.node(id)` | a node by id, layer link or `1-11`. An id this file doesn't have fails at once: `no node … in "…"` |
-| `await h.resolve(x)` | the same, plus `"page"` (the current page) and `"sel"` (the first selected layer) |
+| `await h.resolve(x)` | the same, plus `"page"` (the page the designer has open, not the file's other pages), `"sel"` (the first selected layer) and `"file"` (the document: only for `h.find`) |
 | `h.sel()` | the selection: `[{id, name, type, w, h, chars, url}]` |
-| `h.find(root, {name, nameHas, type, text, textHas, hidden})` | a fast search; returns **records** `{id, name, type, w, h, chars}`, not nodes — get the node with `h.node(r.id)`. Skips layers hidden in instances unless `hidden: true` |
+| `h.find(root, {name, nameHas, type, text, textHas, hidden})` | a fast search; returns **records** `{id, name, type, w, h, chars}`, not nodes — get the node with `h.node(r.id)`. Skips layers hidden in instances unless `hidden: true`. `h.find(await h.resolve("file"), {…})` searches every page (async, page by page, at most 500 results, each record has `page` and `pageId`) |
 | `h.findByName(root, name)` · `h.findAllByName(root, name)` | the node, or the nodes, with this exact name |
 | `await h.annotations(scope)` | the Dev Mode annotations under a node, link or id; by default, or with `"sel"`, under every selected layer, else the page: `[{frame, node, name, visible, labels, properties?}]`, one per annotated layer. `labels` are the texts, `properties` the pinned ones (`width`, `fills`…); `visible` is false when the layer or a parent is hidden, and Dev Mode doesn't show it |
 | `h.dumpTree(node, {maxDepth, showSize, showText, showLayout})` | the tree as text, like `figaro tree` |

@@ -680,6 +680,34 @@ def test_find_asks_h_find(monkeypatch, capsys, flt, query):
     assert f"h.find(root, {json.dumps(dict(query, hidden=True))})" in calls[0]["code"]
 
 
+def test_find_file_asks_every_page(monkeypatch, capsys):
+    rc, out, err, calls = cli(monkeypatch, capsys, "find", "file", "name~Button",
+                              bridge_reply={"ok": True, "value": []})
+    assert rc == 0 and calls[0]["quick"] is True
+    assert 'await h.resolve("file")' in calls[0]["code"]
+    assert 'h.find(root, {"nameHas": "Button"})' in calls[0]["code"]
+
+
+@pytest.mark.parametrize("argv", [["tree", "file"], ["inspect", "file"], ["shot", "file"],
+                                  ["text", "file", "x"], ["rm", "file"]])
+def test_file_is_for_find_only(monkeypatch, capsys, argv):
+    rc, out, err, calls = cli(monkeypatch, capsys, *argv, bridge_reply={"ok": True, "value": []})
+    assert "`file` (every page) is for `find` only" in str(rc)  # sys.exit(message)
+    assert calls == []  # nothing was sent to the bridge
+
+
+def test_inspect_says_a_layer_is_on_no_page():
+    text = inspect_text.render(dict(INSPECT, noPage=True))
+    assert "on no page: it was deleted" in text and "remove() is refused" in text
+    assert "on no page" not in inspect_text.render(INSPECT)
+
+
+def test_inspect_json_keeps_no_page_key(monkeypatch, capsys):
+    rc, out, err, calls = cli(monkeypatch, capsys, "inspect", "1:11", "--json",
+                              bridge_reply={"ok": True, "value": dict(INSPECT, noPage=True)})
+    assert json.loads(out)["noPage"] is True
+
+
 def test_clone_and_icomp_move_the_view_only_with_focus(monkeypatch, capsys):
     for argv in (["clone", "1:2"], ["icomp", "abc"]):
         calls = cli(monkeypatch, capsys, *argv)[3]

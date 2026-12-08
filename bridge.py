@@ -458,6 +458,15 @@ ERROR_HINTS = [
      "Figma imports a variable by key only from an enabled library that published it. Take a "
      "variable a layer in this file already uses by id: `figaro inspect` of that layer prints "
      "\"id VariableID:…\" — await h.var_(id), h.bF(node, 0, id), h.bN(node, prop, id)"),
+    ("Grouped nodes must be in the same page as the parent",
+     "figma.create*() puts a new layer on the page the designer has open (figma.currentPage), not on the "
+     "page of the parent you mean to use. Append it to its parent on the target page first: "
+     "parent.appendChild(node), then group or combine. Don't switch the designer's page. Remove what "
+     "was left on their page: the reply's change report lists it, and `figaro undo` takes the script back"),
+    ("Removing this node is not allowed",
+     "this layer is on no page: it was deleted, and Figma keeps a deleted main component or component set "
+     "while instances still use it, and still returns it by id. Reading it works, changes show nowhere and "
+     "remove() is refused. Detach or delete those instances, or leave it"),
     ("Unable to establish connection to Figma",
      "Figma says this after ~10 s for an id this file does not have: a layer from another file "
      "(check -T) or a deleted one. h.node(id) and h.resolve(id) tell you at once"),
@@ -512,7 +521,8 @@ ERROR_HINTS = [
     ("not a function",
      "the method may be renamed, exist only as an async version (getNodeByIdAsync, "
      "getMainComponentAsync), or exist only in Figma's MCP server: figma.createAutoLayout(), "
-     "node.query(), node.set() and node.screenshot() are not in the Plugin API"),
+     "node.query(), node.set() and node.screenshot() are not in the Plugin API. Figaro's equivalent of "
+     "createAutoLayout is h.frame(parent, { layout: \"V\" }) (\"H\" for a row; see helpers.md)"),
 ]
 
 

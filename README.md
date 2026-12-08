@@ -305,7 +305,8 @@ Look
   figaro shot <layer>…            a PNG of each layer, tall ones in parts; --format svg; --absolute for the layer's exact size;
                                   --bg page (or --bg '#1e1e1e') paints a background under a PNG or JPG; needs Pillow
   figaro tree <layer>             the layer tree; --layout adds auto-layout
-  figaro find <layer> name~Card   search by name=, name~, type=, text= and text~
+  figaro find <layer> name~Card   search by name=, name~, type=, text= and text~; page is the page you have
+                                   open, file is every page (figaro find file name~Card)
   figaro sel                      what you have selected, with links
   figaro link <layer>…            links to layers
   figaro comments [<link>]        the file's open Figma comments, each with the layer it is pinned to (needs a Figma token, see Settings)

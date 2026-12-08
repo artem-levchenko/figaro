@@ -145,8 +145,20 @@ def read_stdin():
         return data.decode(locale.getpreferredencoding(False), errors="replace")
 
 
-def node_expr(id_or_alias):
-    """JS that resolves a node id, or the aliases `page` / `sel`."""
+FILE_ALIAS_REFUSED = ("figaro: `file` (every page) is for `find` only: other commands would read the "
+                      "whole document, which is far too big. Use a layer id, `page` or `sel`")
+
+
+def refuse_file(ids):
+    """The commands that take several layers (`rm`, `shot`) refuse the `file` alias too."""
+    if "file" in ids:
+        sys.exit(FILE_ALIAS_REFUSED)
+
+
+def node_expr(id_or_alias, file_ok=False):
+    """JS that resolves a node id, or the aliases `page` / `sel` (and `file`, where it is allowed)."""
+    if id_or_alias == "file" and not file_ok:
+        sys.exit(FILE_ALIAS_REFUSED)
     return f"await h.resolve({json.dumps(id_or_alias)})"
 
 
@@ -846,7 +858,7 @@ def cmd_find(args):
         query["hidden"] = True
 
     code = (
-        f"const root = {node_expr(args.node_id)};"
+        f"const root = {node_expr(args.node_id, file_ok=True)};"
         f"if (!root) throw new Error('node not found: ' + {json.dumps(args.node_id)});"
         f"return h.find(root, {json.dumps(query, ensure_ascii=False)});"
     )
@@ -912,6 +924,7 @@ def cmd_rm(args):
     # Every id is found first, so a typo removes nothing; a layer already
     # gone with its parent earlier in the list is skipped. `sel` is every
     # selected layer.
+    refuse_file(args.node_ids)
     code = (
         f"const ids = {json.dumps(args.node_ids)};"
         f"const nodes = [], missing = [];"
@@ -1137,9 +1150,10 @@ def build_parser():
     p_tree.add_argument("--layout", action="store_true",
                         help="show layoutMode, gap, padding and sizing modes")
 
-    p_find = sub.add_parser("find", help="find layers under a node by name, type or text")
+    p_find = sub.add_parser("find", help="find layers under a node by name, type or text; "
+                                         "`page` is the page the designer has open, `file` is every page")
     _add_common_flags(p_find)
-    p_find.add_argument("node_id")
+    p_find.add_argument("node_id", help="a layer id, `page` (the page open in Figma), `sel` or `file` (every page)")
     p_find.add_argument("filter", help="name=X | name~X | type=X | text=X | text~X")
     p_find.add_argument("--hidden", action="store_true",
                         help="search layers hidden inside instances too (slower)")
