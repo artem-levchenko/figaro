@@ -1452,6 +1452,7 @@ def _files_payload():
 async def status_handler(request: web.Request) -> web.Response:
     # `figaro wait` printed an account: `?ack=<rid>&agent=<name>` tells the bridge, so that the
     # agent's next reply doesn't say it again. An older bridge ignores both.
+    _expire_ended()
     ack = request.query.get("ack")
     if ack:
         who = request.query.get("agent") or None

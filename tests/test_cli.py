@@ -2273,8 +2273,16 @@ def test_wait_prints_how_the_late_script_ended(monkeypatch, capsys, quick_wait):
             self.paths.append(path)
             return super().__call__(method, path, payload, **kw)
     seen = Paths(status_of(window(ended=dict(done, agent="my agent", rid="ab12cd34"))))
-    rc, out, err, calls = cli(monkeypatch, capsys, "wait", "-T", URL, bridge_reply=seen)
+    monkeypatch.setattr(figaro, "AGENT", None)
+    rc, out, err, calls = cli(monkeypatch, capsys, "-A", "my agent", "wait", "-T", URL, bridge_reply=seen)
     assert rc == 0 and seen.paths == ["/status", "/status?ack=ab12cd34&agent=my%20agent"]
+    monkeypatch.setattr(figaro, "AGENT", None)
+    # another agent's wait prints the line but does not ack it: the writer has not seen it
+    other = Paths(status_of(window(ended=dict(done, agent="my agent", rid="ab12cd34"))))
+    Paths.paths = []
+    rc, out, err, calls = cli(monkeypatch, capsys, "-A", "someone else", "wait", "-T", URL, bridge_reply=other)
+    assert rc == 0 and "that ran out of time has ended" in out and Paths.paths == ["/status"]
+    monkeypatch.setattr(figaro, "AGENT", None)
     rc, out, err, calls = cli(monkeypatch, capsys, "wait", "-T", URL,
                               bridge_reply=status_of(window(ended=done)))
     assert rc == 0

@@ -187,8 +187,21 @@ def test_old_accounts_expire_with_their_files(monkeypatch):
             _, rid = await time_out(c, plugin)
             await answer(plugin, rid, value=1)
             assert await until(lambda: bridge.ENDED)
-            monkeypatch.setattr(bridge, "ENDED_KEEP", -1)
-            await c.get("/status")
-            assert bridge.ENDED == {}
+        # the window is gone: no file lists the record any more, only the sweep can drop it
+        assert await until(lambda: not bridge.PLUGINS)
+        assert (await (await c.get("/status")).json())["files"] == []
+        assert bridge.ENDED, "kept while it is young"
+        monkeypatch.setattr(bridge, "ENDED_KEEP", -1)
+        await c.get("/status")
+        assert bridge.ENDED == {}
         await c.close()
     run(go())
+
+
+def test_pct_round_trips_through_a_query():
+    from urllib.parse import parse_qs
+
+    import figaro
+    for name in ("a b", "x&y=z#%", "caf\u00e9 \U0001F3A8", "a+b", ""):
+        query = "ack=ab12cd34&agent=" + figaro._pct(name)
+        assert parse_qs(query, keep_blank_values=True)["agent"] == [name]

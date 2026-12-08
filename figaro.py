@@ -533,8 +533,10 @@ def cmd_wait(args):
         if state.get("ready"):
             for line in _ended_lines(state.get("ended")):
                 print(line)
-            if state.get("ended") and state["ended"].get("rid"):  # said: not again in the next reply
-                _request("GET", "/status?" + "ack=" + _pct(state["ended"]["rid"]) + "&agent=" + _pct(state["ended"].get("agent") or ""),
+            ended = state.get("ended")
+            # Said to this agent, so not again in its next reply; another agent's wait tells it nothing.
+            if ended and ended.get("rid") and (ended.get("agent") or None) == (AGENT or None):
+                _request("GET", "/status?ack=" + _pct(ended["rid"]) + "&agent=" + _pct(AGENT or ""),
                          timeout=10)
             print(f"ready: connected, nothing stuck in \"{state['name']}\"")
             return 0
