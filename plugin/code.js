@@ -817,10 +817,13 @@ figma.ui.onmessage = async (msg) => {
   if (run) figma.commitUndo();  // whatever came before is not this run's step
   const checkpoint = run && msg.checkpoint ? await checkpointFor(msg, writes) : null;
   if (run && run.varsMay) {  // to name the variables it edits
-    const before = await variableSnapshot(Math.min(VARIABLES_LIMIT_MS, budget));
+    // at most a quarter of the script's time, and none when that is too little to be of use
+    const share = Math.min(VARIABLES_LIMIT_MS, budget / 4);
+    const before = share >= VARIABLES_MIN_MS ? await variableSnapshot(share) : { skipped: "budget" };
     if (before.map) run.varsBefore = before.map;
     else run.varsSkipped = true;
   }
+  if (run) run.deadline = deadline;
   if (run && run.readOnly && run.mayWrite) watchDesigner(run);  // after the waits above: they are no activity
 
   CURRENT_PRINT = print;
@@ -904,6 +907,10 @@ const VARIABLE_ONLY = /\b(?:setValueForMode|createVariable|createVariableCollect
 // A property only a variable has (a node has no scopes), or a component or style's description too: either way
 // the code may be editing variables, which Figma doesn't report. `.name =` is left out: layers have one.
 const VARIABLE_PROPS = /\.\s*(?:scopes|description|hiddenFromPublishing)\s*(?:(?:[-+*/%&|^]|\*\*|<<|>>>?|&&|\|\||\?\?)?=(?![=>])|\+\+|--)/;
+// Code that touches the variables API, and writes to a member it can't pin to a layer or its own data
+// (a bracket write, Object.assign, a name, a destructuring): it may be editing variables, which Figma
+// doesn't report. Over-reporting is fine here; silence isn't.
+const VARIABLES_API = /\bfigma\s*\??\.\s*variables\b|\bgetLocalVariable\w*|\bgetVariableById\w*|\bimportVariableByKeyAsync\b|\bh\s*\??\.\s*(?:var_|importVar|bF|bS|bN)\b/;
 const VARIABLE_WRITES = /\b(setValueForMode|createVariable|createVariableCollection|addMode|removeMode|renameMode|setVariableCodeSyntax|removeVariableCodeSyntax)\b|\.\s*remove\s*(?:\?\.\s*)?\(\s*\)/;
 
 // Figma reports every local change made while a script runs without saying
@@ -948,10 +955,12 @@ function writesOf(code, libs) {
     if (text !== null) texts.push(text);
   }
   const srcs = texts.map(codeOnly);
-  const variables = srcs.some((src) => VARIABLE_WRITES.test(src) || VARIABLE_PROPS.test(src));
+  const unpinned = srcs.some((src) => VARIABLES_API.test(src)) &&
+    scanWrites(texts, new RegExp("\\.\\s*name\\s*" + ASSIGN_OP), () => false);
+  const variables = unpinned || srcs.some((src) => VARIABLE_WRITES.test(src) || VARIABLE_PROPS.test(src));
   const why = whyMayWrite(code, libs);
   // Variables the plugin can compare before and after: Figma reports none of their edits
-  const varsMay = srcs.some((src) => VARIABLE_ONLY.test(src) || VARIABLE_PROPS.test(src) ||
+  const varsMay = unpinned || srcs.some((src) => VARIABLE_ONLY.test(src) || VARIABLE_PROPS.test(src) ||
     (/\.\s*remove\s*\(/.test(src) && /\b(?:variables|getLocalVariables\w*|getVariableById\w*)\b/.test(src)));
   return { variables, varsMay, any: variables || !!why, why, sources: texts };
 }
@@ -2003,7 +2012,7 @@ function figmaRelayout(run) {
 
 // Code that looks at the selection: `selection`, h.sel, "sel" given to a helper, h.annotations (which
 // takes the selection when it has no scope). Read on the code as it is: "sel" is a string.
-const READS_SELECTION = /\bselection\b|\bh\s*\??\.\s*sel\b|["'`]sel["'`]|\bh\s*\??\.\s*annotations\s*\(\s*\)/;
+const READS_SELECTION = /\bselection\b|\bh\s*\??\.\s*sel\b|["'`]sel["'`]|\bh\s*\??\.\s*annotations\s*\(/;
 
 // Why this -R run's changes may be the designer's, if the signs say so: they picked a layer or
 // switched the page while the script ran and its code didn't do that, or a layer the script changed
@@ -2094,6 +2103,8 @@ const VARIABLES_NAMES = 8;
 // { map } with the variables, or { skipped: why } when the file has too many, Figma did not list them
 // within `limitMs` (a call that hangs must not hold the script's reply and the file's queue), or it failed.
 const VARIABLES_LIMIT_MS = 2000;
+const VARIABLES_MIN_MS = 250;
+const VARIABLES_GRACE_MS = 500;  // past the deadline the bridge still waits a second for the reply
 
 async function variableSnapshot(limitMs) {
   let timer = null;
@@ -2118,7 +2129,9 @@ async function variableSnapshot(limitMs) {
 async function compareVariables(run) {
   const before = run.varsBefore;
   run.varsBefore = null;
-  const snap = await variableSnapshot(VARIABLES_LIMIT_MS);
+  // not past what the bridge waits for: the script's deadline and a little more
+  const left = typeof run.deadline === "number" ? run.deadline - Date.now() + VARIABLES_GRACE_MS : VARIABLES_LIMIT_MS;
+  const snap = await variableSnapshot(Math.min(VARIABLES_LIMIT_MS, Math.max(0, left)));
   if (!snap.map) { run.varsSkipped = true; return; }
   const after = snap.map;
   const names = [];

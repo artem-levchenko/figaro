@@ -65,6 +65,7 @@ function makeFigma() {
   let failSave = false;
   let saveDelay = 0;
   let hangVariables = false;
+  let listCalls = 0, hangAfter = Infinity;
   // Figma batches its reports ~100 ms after an edit; 20 ms here.
   const emit = (changes) => {
     buffer.push(...changes);
@@ -86,7 +87,7 @@ function makeFigma() {
     variables: {
       setValueForMode() {},
       getVariableByIdAsync: () => Promise.resolve(null),
-      getLocalVariablesAsync: () => hangVariables ? new Promise(() => {}) : Promise.resolve(variableList),
+      getLocalVariablesAsync: () => (hangVariables || ++listCalls > hangAfter) ? new Promise(() => {}) : Promise.resolve(variableList),
       // An import by key that never settles, as in a draft; "gone" is a key Figma refuses.
       importVariableByKeyAsync: (key) => key === "gone"
         ? Promise.reject(new Error("could not find variable with key")) : new Promise(() => {}),
@@ -173,7 +174,7 @@ function makeFigma() {
   };
   const fire = (event) => { for (const fn of (others[event] || []).slice()) fn({}); };
   return { figma, handlers, posted, shown, saved, fontLoads, undo, userEdit, figmaEdit, nodes, keepAlive, others, fire,
-           failSaves() { failSave = true; }, slowSaves(ms) { saveDelay = ms; }, hangVariableList() { hangVariables = true; },
+           failSaves() { failSave = true; }, slowSaves(ms) { saveDelay = ms; }, hangVariableList() { hangVariables = true; }, hangListAfter(n) { hangAfter = n; },
            variableList };
 }
 
@@ -1316,6 +1317,46 @@ function check(label, actual, expected) {
       check("a hanging variable list: the script still answers, saying the variables are not named",
         [r.type, Date.now() - t0 < 5000, /not named/.test(r.notice)], ["result", true, true]);
     }
+    {
+      // the end snapshot stays within the script's deadline and a little more; the first within a quarter of it
+      const env = load();
+      env.hangListAfter(1);
+      const t0 = Date.now();
+      const late = await exec(env, 'figma.variables.setValueForMode; await new Promise((r) => setTimeout(r, 900)); return 1;', { timeout: 1 });
+      check("a script that ends near --timeout with a hanging end snapshot replies in time",
+        [late.type, Date.now() - t0 < 1800, /not named/.test(late.notice)], ["result", true, true]);
+      const env2 = load();
+      env2.hangVariableList();
+      const t1 = Date.now();
+      const short = await exec(env2, 'figma.variables.setValueForMode; const n = await figma.getNodeByIdAsync("1:1"); return n ? 1 : 0;', { timeout: 1 });
+      check("a hung list does not use the script's time before it starts",
+        [short.type, Date.now() - t1 < 1700], ["result", true]);
+    }
+    {
+      // variable writes the scanner can't pin to a layer: noticed under -R, the variable named
+      const forms = [
+        "v['scopes'] = ['ALL_FILLS'];",
+        "Object.assign(v, { scopes: ['ALL_FILLS'] });",
+        "v.name = 'Renamed';",
+      ];
+      for (const form of forms) {
+        const env = load();
+        const r = await exec(env, "const v = (await figma.variables.getLocalVariablesAsync())[0]; " + form + " return 1;", { readOnly: true });
+        check("variable write " + form, [r.type, /-R cannot roll it back/.test(r.notice || ""), r.changes && r.changes.variables && r.changes.variables.count],
+          ["result", true, 1]);
+      }
+    }
+    {
+      // h.annotations(undefined) reads the selection: its changed layers are the script's own
+      const env = load();
+      env.figma.currentPage.selection = [{ id: "1:1" }];
+      for (const call of ["h.annotations(undefined)", "h.annotations(null)"]) {
+        const r = await exec(env, "try { await " + call + "; } catch (e) {} figma.edit('~1:1 Card fills'); return 1;", { readOnly: true });
+        check("a script that reads the selection through " + call + ": rolled back", rollback(r), [true, true]);
+      }
+      env.figma.currentPage.selection = [];
+    }
+
     {
       const env = load();
       // paint the script itself wrote stays its own change
