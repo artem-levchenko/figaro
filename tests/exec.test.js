@@ -39,6 +39,14 @@ function makeFigma() {
   const made = new Map();  // nodes created by edit(), to remove some with a parent
   const gone = new Map();  // deleted nodes, for an undo to bring back
   const keepAlive = new Set();  // nodes an undo fails to remove (a broken Figma)
+  const others = {};  // listeners of the events but documentchange: selectionchange, currentpagechange
+  // Variables the script can edit: setValueForMode changes what a comparison before and after sees.
+  const variableList = ["Brand", "Accent", "Gap"].map((name, i) => {
+    const v = { id: "VariableID:" + i, name, resolvedType: "COLOR", variableCollectionId: "c1",
+      valuesByMode: { m1: { r: 0, g: 0, b: 0 } }, scopes: ["ALL_SCOPES"], description: "", codeSyntax: {} };
+    v.setValueForMode = (mode, value) => { v.valuesByMode = Object.assign({}, v.valuesByMode, { [mode]: value }); };
+    return v;
+  });
   // The document follows the edits, and an undo puts it back.
   const apply = (changes) => {
     for (const c of changes) {
@@ -76,6 +84,7 @@ function makeFigma() {
     variables: {
       setValueForMode() {},
       getVariableByIdAsync: () => Promise.resolve(null),
+      getLocalVariablesAsync: () => Promise.resolve(variableList),
       // An import by key that never settles, as in a draft; "gone" is a key Figma refuses.
       importVariableByKeyAsync: (key) => key === "gone"
         ? Promise.reject(new Error("could not find variable with key")) : new Promise(() => {}),
@@ -85,8 +94,15 @@ function makeFigma() {
     importStyleByKeyAsync: () => new Promise((r) => setTimeout(() => r({ name: "Style" }), 150)),
     // A library call that never settles, as figma.teamLibrary sometimes does.
     teamLibrary: { getAvailableLibraryVariableCollectionsAsync: () => new Promise(() => {}) },
-    on(event, fn) { if (event === "documentchange") handlers.push(fn); },
-    off(event, fn) { const i = handlers.indexOf(fn); if (i !== -1) handlers.splice(i, 1); },
+    on(event, fn) {
+      if (event === "documentchange") handlers.push(fn);
+      else (others[event] = others[event] || []).push(fn);
+    },
+    off(event, fn) {
+      const list = event === "documentchange" ? handlers : others[event] || [];
+      const i = list.indexOf(fn);
+      if (i !== -1) list.splice(i, 1);
+    },
     commitUndo() {
       undo.log.push("commit");
       if (undo.pending.length) { undo.steps.push(undo.pending); undo.pending = []; }
@@ -152,7 +168,8 @@ function makeFigma() {
     apply(changes);
     emit(changes);
   };
-  return { figma, handlers, posted, shown, saved, fontLoads, undo, userEdit, figmaEdit, nodes, keepAlive,
+  const fire = (event) => { for (const fn of (others[event] || []).slice()) fn({}); };
+  return { figma, handlers, posted, shown, saved, fontLoads, undo, userEdit, figmaEdit, nodes, keepAlive, others, fire,
            failSaves() { failSave = true; } };
 }
 
@@ -1046,6 +1063,218 @@ function check(label, actual, expected) {
     check("a refused picture leaves the fills as they were", rect.fills[0].scaleMode, "FIT");
     check("a script that fills a layer counts as one that writes",
       [env.api.codeMayWrite("h.image(n, 'image');"), env.api.codeMayWrite("return h.shot(n);")], [true, false]);
+  }
+
+  // ─── -R and Figma's own relayout (#13) ───────────────────────────────────
+  {
+    const wait60 = "await new Promise((r) => setTimeout(r, 60)); ";
+    const frameIn = (env, layoutMode) => { env.nodes.get("1:1").layoutMode = layoutMode; };
+    const rollback = (r) => [r.rolledBack === true, /^read-only: the script changed/.test(r.text || "")];
+
+    // --lib files are read like the script: a lib that only reads is no writer.
+    {
+      const env = load();
+      const reader = { name: "count.js", hash: "c1", code: "async function slow() {\n  await new Promise((r) => setTimeout(r, 60));\n" +
+        "  const out = {}; out.n = (out.n || 0) + 1; return out.n;\n}\nfunction tally(rows) { const acc = {}; " +
+        "for (const r of rows) acc[r] = (acc[r] || 0) + 1; return acc; }" };
+      check("code with a lib that only reads counts as reading",
+        [env.api.codeMayWrite("return lib.tally([1]);", [reader]), env.api.whyMayWrite("return 1;", [reader])], [false, null]);
+      const writer = { name: "touch.js", hash: "t1", code: "function touch(n) { n.name = 'x'; }\nfunction edit() { figma.edit('~1:1 Card fills'); }" };
+      check("…a lib that may write is named", env.api.whyMayWrite("return 1;", [reader, writer]),
+        "`n.name =`, `figma.edit()` in lib touch.js");
+      check("…and one the plugin has no code of is a writer", env.api.whyMayWrite("return 1;", [{ name: "a", hash: "zz" }]),
+        "it runs --lib files");
+      frameIn(env, "VERTICAL");
+      const run = exec(env, "return await lib.slow();", { readOnly: true, libs: [reader] });
+      await sleep(20);
+      env.figmaEdit("~1:1 Card height", "~1:1 Card y");
+      const r = await run;
+      check("-R with a --lib that only reads: Figma's relayout is not rolled back",
+        [r.type, r.value, r.rolledBack, env.undo.log.includes("undo"), /^read-only: 1 changed .*nothing rolled back/.test(r.notice)],
+        ["result", 1, undefined, false, true]);
+      // by hash alone, as the second call sends it
+      const again = exec(env, "return await lib.slow();", { readOnly: true, libs: [{ name: "count.js", hash: "c1" }] });
+      await sleep(20);
+      env.figmaEdit("~1:1 Card height");
+      const r2 = await again;
+      check("…the same when the call sends the hash only", [r2.type, r2.rolledBack, env.undo.log.includes("undo")],
+        ["result", undefined, false]);
+      const w = await exec(env, "lib.edit(); return 1;", { readOnly: true, libs: [writer] });
+      check("-R with a lib that writes is rolled back, and the lib quoted",
+        [w.type, w.rolledBack, /\(`n\.name =`, `figma\.edit\(\)` in lib touch\.js\)/.test(w.text)], ["error", true, true]);
+    }
+
+    // The script's own counters, deeper than one level or through a lookup (Eugene's shapes).
+    {
+      const env = load();
+      const reads = [
+        "const vars = {};\nfor (const n of figma.currentPage.findAll()) {\n  const varId = n.id;\n" +
+          "  vars[varId] = vars[varId] || { n: 0, props: {}, inInst: 0 };\n  vars[varId].n += 1;\n" +
+          "  vars[varId].props[n.type] = 1;\n  vars[varId].inInst += 1;\n}\nreturn vars;",
+        "const acc = {};\nfor (const n of figma.currentPage.findAll()) {\n" +
+          "  const e = acc[n.type] || { count: 0, sizes: {}, colors: {} };\n  e.count++;\n  e.sizes[n.width] = 1;\n" +
+          "  e.colors[await vn(n)] = 1;\n  acc[n.type] = e;\n}\nreturn acc;",
+        "const acc = {}; for (const n of xs) { const e = acc[n.type] || (acc[n.type] = { count: 0 }); e.count++; }",
+        "const acc = {}; for (const n of xs) { let e = acc[n.type]; if (!e) { e = { count: 0 }; acc[n.type] = e; } e.count++; }",
+        "const vars = {}; if (!vars[id]) vars[id] = { props: {} }; vars[id].props[p] = (vars[id].props[p] || 0) + 1;",
+      ];
+      check("counters in lookups of the script's own data are reading", reads.map((c) => env.api.codeMayWrite(c)), reads.map(() => false));
+      const writes = [
+        "const vars = {}; vars[k] = node; vars[k].name = 'x';",
+        "const vars = {}; vars[k] = figma.currentPage; vars[k].name = 'x';",
+        "const vars = {}; vars[k] = vars[k] || { props: {} }; vars[k].props = figma.currentPage; vars[k].props.name = 'x';",
+        "const rows = Array.from(figma.currentPage.children); rows[0].name = 'x';",
+        "const rows = []; rows.push(n); rows[0].name = 'x';",
+        "const acc = {}; acc[k] = n; const e = acc[k]; e.count++;",
+        "const acc = {}; const e = acc[k] || { node: null }; e.node = figma.currentPage; e.node.name = 'x';",
+        "function bump(o) { o[0]++; } bump([0]);",
+      ];
+      check("…a layer kept in them, or a parameter, is still a write", writes.map((c) => env.api.codeMayWrite(c)), writes.map(() => true));
+      frameIn(env, "VERTICAL");
+      const run = exec(env, "const vars = {};\nconst n = await figma.getNodeByIdAsync('1:1');\n" + wait60 +
+        "vars[n.id] = vars[n.id] || { n: 0 };\nvars[n.id].n += 1;\nreturn vars;", { readOnly: true });
+      await sleep(20);
+      env.figmaEdit("~1:1 Card height");
+      const r = await run;
+      check("-R with a counter in a lookup: Figma's change is not rolled back",
+        [r.type, r.rolledBack, env.undo.log.includes("undo")], ["result", undefined, false]);
+    }
+
+    // Layout-only changes on auto-layout frames, whatever the verdict on the code.
+    {
+      const env = load();
+      frameIn(env, "VERTICAL");
+      const code = "function walk(n, acc) { acc.count++; } walk(figma.currentPage, { count: 0 }); " + wait60 + "return 1;";
+      const run = exec(env, code, { readOnly: true });
+      await sleep(20);
+      env.figmaEdit("~1:1 Card height", "~1:1 Card y", "~1:1 Card relativeTransform");
+      const r = await run;
+      check("-R, code that looks like it writes, only layout on an auto-layout frame: not rolled back",
+        [r.type, r.rolledBack, env.undo.log.includes("undo"), env.undo.steps.length], ["result", undefined, false, 0]);
+      check("…and told", /^read-only: 1 changed in the file while the script ran \(Card\) — only layout \(height, relativeTransform, y\) on frames in auto layout/.test(r.notice) &&
+        /writes no layout: not by the script, so nothing rolled back$/.test(r.notice), true);
+      check("…the code's own history has no step for it", [env.api.HISTORY.length, r.changes], [0, undefined]);
+
+      // the same code writing layout is the script's
+      const resize = exec(env, "function walk(n, acc) { acc.count++; } walk(figma.currentPage, { count: 0 }); " + wait60 +
+        "const n = figma.getNodeById('1:1'); if (n.width < 0) n.resize(1, 1); return 1;", { readOnly: true });
+      await sleep(20);
+      env.figmaEdit("~1:1 Card height");
+      env.undo.pending.push(parse("~1:1 Card height", "LOCAL"));
+      const rr = await resize;
+      check("…with node.resize() in the code: rolled back", rollback(rr), [true, true]);
+      const helper = exec(env, "const n = figma.getNodeById('1:1'); " + wait60 + "await h.hug(n); return 1;", { readOnly: true });
+      await sleep(20);
+      env.figmaEdit("~1:1 Card height");
+      env.undo.pending.push(parse("~1:1 Card height", "LOCAL"));
+      check("…and with a helper that may lay out", rollback(await helper), [true, true]);
+      const keyed = exec(env, "const n = figma.getNodeById('1:1'); const k = 'layoutPositioning'; " + wait60 + "n[k] = 'ABSOLUTE'; return 1;", { readOnly: true });
+      await sleep(20);
+      env.figmaEdit("~1:1 Card height");
+      env.undo.pending.push(parse("~1:1 Card height", "LOCAL"));
+      check("…and with a property named by a variable", rollback(await keyed), [true, true]);
+
+      // not in auto layout, or more than layout changed: today's behaviour
+      frameIn(env, "NONE");
+      const flat = exec(env, code, { readOnly: true });
+      await sleep(20);
+      env.figmaEdit("~1:1 Card height");
+      env.undo.pending.push(parse("~1:1 Card height", "LOCAL"));
+      check("a frame that is not in auto layout: rolled back", rollback(await flat), [true, true]);
+      frameIn(env, "VERTICAL");
+      const more = exec(env, code, { readOnly: true });
+      await sleep(20);
+      env.figmaEdit("~1:1 Card height", "~1:1 Card fills");
+      env.undo.pending.push(parse("~1:1 Card height", "LOCAL"));
+      check("…or a change that is not layout", rollback(await more), [true, true]);
+    }
+
+    // The designer worked in the file while a -R script that may write ran.
+    {
+      const env = load();
+      const code = "figma.edit('~1:1 Card fills'); " + wait60 + "return 1;";
+      const quiet = await exec(env, "figma.edit('~1:1 Card fills'); return 1;", { readOnly: true });
+      check("no sign of the designer: rolled back as before", rollback(quiet), [true, true]);
+      check("…and no listener is left", [env.others.selectionchange, env.others.currentpagechange], [[], []]);
+
+      const run = exec(env, code, { readOnly: true });
+      await sleep(20);
+      env.fire("selectionchange");
+      const r = await run;
+      check("the selection changed during the run: nothing is rolled back",
+        [r.type, r.rolledBack, env.undo.reverted.length, env.undo.steps.length], ["error", undefined, 1, 1]);
+      check("…and the reply says so, with the layers",
+        r.text, "read-only: 1 changed in the file while the script ran and the designer was working in it " +
+          "(the selection changed), so nothing was rolled back; what the script itself changed may be among them — " +
+          "check these layers (Card) in the changes above and use `figaro undo` only if they are the script's");
+      check("…the changes are in the reply and `figaro undo` can take them back",
+        [r.changes.changed, env.api.HISTORY.length], [1, 1]);
+      const page = exec(env, code, { readOnly: true });
+      await sleep(20);
+      env.fire("currentpagechange");
+      const rp = await page;
+      check("the page changed during the run: the same", [rp.type, rp.rolledBack, /the page was switched/.test(rp.text)], ["error", undefined, true]);
+      const sel = exec(env, code, { readOnly: true });
+      await sleep(20);
+      env.figma.currentPage.selection = [{ id: "1:1" }];
+      const rs = await sel;
+      env.figma.currentPage.selection = [];
+      check("a changed layer is selected at the end: the same", [rs.rolledBack, /a layer it changed is selected/.test(rs.text)], [undefined, true]);
+      check("…and no listener is left", [env.others.selectionchange, env.others.currentpagechange], [[], []]);
+
+      // the script's own doing is no sign
+      const own = exec(env, "figma.edit('~1:1 Card fills'); figma.currentPage.selection = [{ id: '1:1' }]; " + wait60 + "return 1;", { readOnly: true });
+      await sleep(20);
+      env.fire("selectionchange");
+      const ro = await own;
+      env.figma.currentPage.selection = [];
+      check("a script that sets the selection itself: rolled back", rollback(ro), [true, true]);
+
+      // two runs at once: each has its own listeners, and they are gone after
+      const a = exec(env, "await new Promise((r) => setTimeout(r, 80)); return 1;", { readOnly: true });
+      const b = exec(env, code, { readOnly: true });
+      await sleep(10);
+      check("each -R run that may write has a listener of each kind", [env.others.selectionchange.length, env.others.currentpagechange.length], [1, 1]);
+      await Promise.all([a, b]);
+      check("…and none stays", [env.others.selectionchange.length, env.others.currentpagechange.length], [0, 0]);
+    }
+
+    // What a removed instance leaves is no change of the script's.
+    {
+      const env = load();
+      const r = await exec(env, 'figma.edit("+9:1 Tmp"); figma.edit("~I9:1;4:4 Label effects fills", "~I9:1;4:5 Icon strokes effectStyleId");' +
+        'figma.edit("~1:2 Box strokesIncludedInLayout"); figma.edit("-9:1"); return 1;');
+      check("the layers of a made and removed instance are dropped from the report",
+        [r.changes.created, r.changes.changed, r.changes.props, r.changes.items.map((i) => i.id)],
+        [0, 1, { strokesIncludedInLayout: 1 }, ["1:2"]]);
+      const w = await exec(env, 'figma.edit("+9:3 Tmp", "+9:4 Inst ^9:3", "~I9:4;1:1 Label effects");' +
+        'figma.removeWith("9:3", "9:4"); return 1;');
+      check("…also when it went with its parent", w.changes, undefined);
+      const kept = await exec(env, 'figma.edit("+9:5 Inst", "~I9:5;1:1 Label effects", "~I9:5;1:2;3:3 Icon fills"); return 1;');
+      check("…and the layers of an instance that stays are part of making it",
+        [kept.changes.created, kept.changes.changed, kept.changes.props], [1, 0, {}]);
+    }
+
+    // A variable edit: the variables are named, the layers repainted are told apart.
+    {
+      const env = load();
+      const r = await exec(env, 'const v = (await figma.variables.getLocalVariablesAsync())[0];' +
+        ' v.setValueForMode("m1", { r: 1, g: 0, b: 0 }); figma.edit("~1:1 Card fills", "~1:2 Box strokes", "~1:3 Tag styledTextSegments"); return 1;');
+      const c = r.changes;
+      check("a variable edit names the variable", c.variables, { count: 1, names: ["Brand"] });
+      check("…and the layers that only repainted", [c.repainted, c.ownChanged, c.ownProps, c.changed], [3, 0, {}, 3]);
+      const both = await exec(env, 'const all = await figma.variables.getLocalVariablesAsync();' +
+        ' all[1].setValueForMode("m1", { r: 0, g: 1, b: 0 }); all[2].setValueForMode("m1", { r: 0, g: 1, b: 1 });' +
+        ' figma.edit("~1:1 Card fills", "~1:2 Box height"); return 1;');
+      check("variables are counted, and a layer that changed more than paint stays its own",
+        [both.changes.variables, both.changes.repainted, both.changes.ownChanged, both.changes.ownProps],
+        [{ count: 2, names: ["Accent", "Gap"] }, 1, 1, { height: 1 }]);
+      const only = await exec(env, 'const v = (await figma.variables.getLocalVariablesAsync())[0]; v.setValueForMode("m1", { r: 0, g: 0, b: 1 }); return 1;');
+      check("a variable edit with no layer reported still has its report",
+        [only.changes.variables.names, only.changes.changed, only.changes.repainted], [["Brand"], 0, undefined]);
+      const none = await exec(env, 'const v = (await figma.variables.getLocalVariablesAsync())[0]; if (v.name === "none") v.setValueForMode("m1", {}); figma.edit("~1:1 Card fills"); return 1;');
+      check("a variable the code names but doesn't edit is not reported", [none.changes.variables, none.changes.repainted], [undefined, undefined]);
+    }
   }
 
   // ─── a helper's long walk ───────────────────────────────────────────────

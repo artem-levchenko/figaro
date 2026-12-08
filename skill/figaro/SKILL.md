@@ -140,8 +140,17 @@ JS
   report; what Figma updates right after it is not reported at all.
   Importing by key (`h.importComp`, `h.importVar`, `import…ByKeyAsync`) counts as reading. Code counts as
   reading when it sets only slots of objects and arrays it made itself (`counts[n.type] = …`,
-  `out.types[n.type] = …` after `const out = { types: {} }`); a `-R` rollback quotes the first three places
-  that made the code look like it writes.
+  `out.types[n.type] = …` after `const out = { types: {} }`, `vars[id].n += 1` after
+  `vars[id] = vars[id] || { n: 0 }`, `e.count++` after `const e = acc[k] || { count: 0 }`); a `-R`
+  rollback quotes the first three places that made the code look like it writes. `--lib` files are read the
+  same way as the script: a lib that only reads is no reason for a rollback, and one that may write is
+  quoted by name (`` `n.name =` in lib tidy.js ``). Even when the code may write, a run whose only changes are
+  layout (`height`, `y`, `width`, `x`, `relativeTransform`) on frames in auto layout, with no layout written
+  by the code, is Figma laying them out again: nothing is rolled back and a notice says so.
+  A `-R` script that may write is not rolled back either when the designer was working in the file while it
+  ran (the selection or the page changed, or a layer it changed is selected): the call fails with `…the
+  designer was working in it, so nothing was rolled back` — check the listed layers, and run `figaro undo`
+  only if they are the script's.
 - `--shot` — a picture right after the script, in the same call, so you don't spend a step on `figaro shot`:
   of the layer whose id the script returned (`return { id }`), or else of the first layer it created;
   `--shot <layer>` — of that layer. A script that fixes an existing layer creates nothing: return its id or
@@ -176,7 +185,11 @@ JS
   the file. An answer that says the undo took back a step that was not the script's (from `undo` or `-R`):
   ask the user at once to press Cmd+Shift+Z in Figma, which brings that step back.
 - **Figma does not report changes to variables, nor deleted components**: the report won't show them, `-R`
-  won't roll them back, and `undo` after such a script refuses. Check variables in the script itself, before
+  won't roll them back, and `undo` after such a script refuses. For a script whose code names a variable
+  edit (`setValueForMode`, `createVariable`…) the plugin compares the file's variables before and after and
+  the report says which changed (`variables changed: 4 (Brand, …)`); the layers bound to them repaint, and
+  they are told apart on a line of their own (`repainted by variable changes: 65 layers`), not counted as
+  the script's changes. Check variables in the script itself, before
   and after; don't delete components or component sets unless the user asks, and check with `figaro tree`
   after you do.
 - **Shared libraries (a team UI kit) are read-only**, even when the task is about the kit: build in a working

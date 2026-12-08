@@ -816,6 +816,7 @@ figma.ui.onmessage = async (msg) => {
   const run = writes ? startRun(id, { agent: msg.agent, readOnly: msg.readOnly === true, writes, shared }) : null;
   if (run) figma.commitUndo();  // whatever came before is not this run's step
   const checkpoint = run && msg.checkpoint ? await checkpointFor(msg, writes) : null;
+  if (run && run.varsMay) run.varsBefore = await variableSnapshot();  // to name the variables it edits
 
   CURRENT_PRINT = print;
   NO_PAGE_SEEN = new Set();
@@ -894,6 +895,7 @@ const OUTSIDE = { local: 0, remote: 0, recent: [] };  // changes made while no r
 // component or a component set. A script that may make them
 // is kept in HISTORY even when Figma reported nothing, so `undo` stops there
 // instead of reverting the wrong step.
+const VARIABLE_ONLY = /\b(?:setValueForMode|createVariable|createVariableCollection|addMode|removeMode|renameMode|setVariableCodeSyntax|removeVariableCodeSyntax)\b/;
 const VARIABLE_WRITES = /\b(setValueForMode|createVariable|createVariableCollection|addMode|removeMode|renameMode|setVariableCodeSyntax|removeVariableCodeSyntax)\b|\.\s*remove\s*(?:\?\.\s*)?\(\s*\)/;
 
 // Figma reports every local change made while a script runs without saying
@@ -905,7 +907,8 @@ const VARIABLE_WRITES = /\b(setValueForMode|createVariable|createVariableCollect
 // them. The code is read as text: it may write when it assigns to anything but
 // a slot of its own objects and arrays (out.count, rows[i] — not rows[i].name),
 // calls a method that writes, an h.* helper that writes or a figma method
-// beyond those that only read, passes figma or h on, or runs --lib files.
+// beyond those that only read, or passes figma or h on. The code of --lib files is read the same
+// way, and a lib that may write is named in the rollback's message.
 // Importing by key reads: it brings a library's component, style or variable
 // in for the script to use and changes no layer. Counted as a write, it let -R
 // roll back changes Figma made meanwhile as the script's.
@@ -931,10 +934,27 @@ const MEMBER = /[\w$)\]]\s*(?:\??\.\s*[A-Za-z_$]|\[)/;  // x.y or x[k] inside a 
 // and does write.
 function writesOf(code, libs) {
   if (code === undefined) return { variables: false, any: true, why: null };
-  const src = codeOnly(code);
-  const variables = VARIABLE_WRITES.test(src);
+  const texts = [code];
+  for (const lib of Array.isArray(libs) ? libs : []) {
+    const text = libSource(lib);
+    if (text !== null) texts.push(text);
+  }
+  const srcs = texts.map(codeOnly);
+  const variables = srcs.some((src) => VARIABLE_WRITES.test(src));
   const why = whyMayWrite(code, libs);
-  return { variables, any: variables || !!why, why };
+  // Variables the plugin can compare before and after: Figma reports none of their edits
+  const varsMay = srcs.some((src) => VARIABLE_ONLY.test(src) ||
+    (/\.\s*remove\s*\(/.test(src) && /\b(?:variables|getLocalVariables\w*|getVariableById\w*)\b/.test(src)));
+  return { variables, varsMay, any: variables || !!why, why, sources: texts };
+}
+
+// A --lib file's code: what came with the call, or what the plugin kept of it (loadLibs); null
+// when it has neither — the script is going to fail on it, and counts as one that may write.
+function libSource(lib) {
+  if (!lib) return null;
+  if (typeof lib.code === "string") return lib.code;
+  const entry = LIBS.get(lib.hash);
+  return entry ? entry.lines.join("\n") : null;
 }
 
 function codeMayWrite(code, libs) {
@@ -946,7 +966,22 @@ function codeMayWrite(code, libs) {
 // like one; null when the code only reads.
 const WHY_QUOTES = 3;
 function whyMayWrite(code, libs) {
-  if (Array.isArray(libs) && libs.length) return "it runs --lib files";
+  // The script's own code and each --lib file's, read the same way: a lib that only reads
+  // (the usual one) doesn't make the script one that may write; one that may write is named.
+  const parts = [];
+  const own = whyOfCode(code);
+  if (own) parts.push(own);
+  for (const lib of Array.isArray(libs) ? libs : []) {
+    const text = libSource(lib);
+    const why = text === null ? "it runs --lib files" : whyOfCode(text);
+    if (!why) continue;
+    const named = text === null ? why : why + " in lib " + String(lib.name || "lib");
+    if (!parts.includes(named)) parts.push(named);
+  }
+  return parts.length ? parts.join(", ") : null;
+}
+
+function whyOfCode(code) {
   const src = codeOnly(code);
   const hits = [];  // [where in the code, what to say]
   // Each kind of place, in the code's order, until it has given WHY_QUOTES: its later ones
@@ -970,7 +1005,7 @@ function whyMayWrite(code, libs) {
     !FIGMA_READS.test(m[1]) && [m.index, quoteCode("figma." + m[1] + "()")]);
   scan(/\bh\s*\??\.\s*([A-Za-z_$][\w$]*)\s*(?:\?\.\s*)?\(/g, (m) =>
     !HELPER_READS.test(m[1]) && [m.index, quoteCode("h." + m[1] + "()")]);
-  const { own, bound, deep } = bindings(src);
+  const { own, bound, deep, fam } = bindings(src);
   for (const name of ["figma", "h"]) {  // passed on: what is called on it under another name is unknown
     if (bound.has(name)) continue;
     scan(new RegExp("(?:^|[^\\w$.])" + name + "[ \\t]*(?=[\\n,;)\\]}]|$)", "g"), (m) =>
@@ -985,7 +1020,7 @@ function whyMayWrite(code, libs) {
       const start = groupStart(src, end - 1);
       return MEMBER.test(src.slice(start, end)) && [start, quoteCode(src.slice(start, end) + " " + m[2])];
     }
-    return !ownSlot(target, own, deep) && !NOT_THE_FILE.test(target.replace(/\s+/g, "")) &&
+    return !ownSlot(target, own, deep, fam) && !NOT_THE_FILE.test(target.replace(/\s+/g, "")) &&
       [end - target.length, quoteCode(target + (/^(?:\+\+|--)$/.test(m[2]) ? "" : " ") + m[2])];
   });
   scan(/\bfor\s*(?:await\s*)?\(/g, (m) => {  // for (n.name of names), for ([n.x, n.y] of …)
@@ -993,7 +1028,7 @@ function whyMayWrite(code, libs) {
     if (!target) return null;
     const text = target.text.trim();
     const writes = /^[[{]/.test(text) ? MEMBER.test(text)
-      : !ownSlot(text, own, deep) && MEMBER.test(text) && !NOT_THE_FILE.test(text.replace(/\s+/g, ""));
+      : !ownSlot(text, own, deep, fam) && MEMBER.test(text) && !NOT_THE_FILE.test(text.replace(/\s+/g, ""));
     return writes && [target.at, quoteCode(text + " " + target.word)];
   });
   scan(/\}\s*=(?![=>])/g, (m) => {  // ({ a: n.name } = …)
@@ -1009,7 +1044,7 @@ function whyMayWrite(code, libs) {
     if (/[\w$)\]]/.test(src[k - 1] || "")) return null;  // x++ on the same line: it belongs to x
     const start = m.index + m[0].length - m[1].length;
     const target = src.slice(start, chainEnd(src, start + m[1].length));
-    return !ownSlot(target, own, deep) && [m.index, quoteCode(m[0].slice(0, 2) + target)];
+    return !ownSlot(target, own, deep, fam) && [m.index, quoteCode(m[0].slice(0, 2) + target)];
   });
   if (!hits.length) return null;
   return hits.sort((a, b) => a[0] - b[0]).slice(0, WHY_QUOTES).map((x) => x[1]).join(", ");
@@ -1249,16 +1284,38 @@ function assignTarget(src, end) {
 // rows[0].name: what an array or a map of its own holds may be a layer.
 // One level deeper only through a key that never holds anything but the
 // script's own objects (`deep`): out.types[n.type] after const out = { types: {} }.
-function ownSlot(target, own, deep) {
+// Also through a lookup in an object of its own whose every value is the script's own data
+// (`fam`, see families): vars[id].n after vars[id] = vars[id] || { n: 0, props: {} }, and
+// e.count after const e = acc[k] || { count: 0 }, with the keys that hold only its own objects.
+function ownSlot(target, own, deep, fam) {
   const base = (/^[A-Za-z_$][\w$]*/.exec(target) || [""])[0];
   if (!own.has(base)) return false;
   let rest = target.slice(base.length).trim();
+  if (isSlot(rest)) return true;
   const key = /^\.\s*([A-Za-z_$][\w$]*)\s*/.exec(rest);
-  if (key && deep && deep.has(base) && deep.get(base).has(key[1]) && key[0].length < rest.length) {
-    rest = rest.slice(key[0].length);
+  if (key && deep && deep.has(base) && deep.get(base).has(key[1]) && isSlot(rest.slice(key[0].length).trim())) {
+    return true;
   }
-  if (/^\.\s*[A-Za-z_$][\w$]*$/.test(rest)) return true;
-  return rest[0] === "[" && groupEnd(rest, 0) === rest.length;
+  if (!fam) return false;
+  let keys = null;  // the keys of the values in the family that hold only the script's own objects
+  if (fam.look.has(base)) {
+    keys = fam.wild.get(fam.look.get(base));
+  } else if (rest[0] === "[" && fam.wild.has(base)) {
+    const end = groupEnd(rest, 0);
+    if (end < 0) return false;
+    rest = rest.slice(end).trim();
+    if (!rest) return true;
+    keys = fam.wild.get(base);
+  }
+  if (!keys) return false;
+  if (isSlot(rest)) return true;
+  const inner = /^\.\s*([A-Za-z_$][\w$]*)\s*/.exec(rest);
+  return !!inner && keys.has(inner[1]) && isSlot(rest.slice(inner[0].length).trim());
+}
+
+// .name or [key], and nothing more.
+function isSlot(rest) {
+  return /^\.\s*[A-Za-z_$][\w$]*$/.test(rest) || (rest[0] === "[" && groupEnd(rest, 0) === rest.length);
 }
 
 // The keys of the object literal at `open` whose values are the script's own
@@ -1284,22 +1341,104 @@ function literalKeys(src, open) {
 // array literal, a new Map, Set…, or a copy (JSON.parse, Array.from…) — not
 // [node][0], nor Array.from(nodes)[0].
 function ownValueAt(src, i) {
+  const j = ownEnd(src, i);
+  return j >= 0 && endsValue(src, j);
+}
+
+// Where the own value that starts at `i` ends (the literal, or the call), -1 if none starts there.
+function ownEnd(src, i) {
   let j;
   const literal = /^\s*[{[]/.exec(src.slice(i, i + 64));
   if (literal) {
     j = groupEnd(src, i + literal[0].length - 1);
   } else {
     const call = OWN_CALL.exec(src.slice(i, i + 64));
-    if (!call) return false;
+    if (!call) return -1;
     j = i + call[0].length;
     const args = /^\s*\(/.exec(src.slice(j, j + 16));
     if (args) j = groupEnd(src, j + args[0].length - 1);
   }
-  if (j < 0) return false;
-  // then the statement ends, or a line that doesn't go on with the value
+  return j;
+}
+
+// then the statement ends, or a line that doesn't go on with the value
+function endsValue(src, j) {
   const rest = /^[ \t]*(\n\s*)?([\s\S]?)/.exec(src.slice(j, j + 64));
   if (!rest[2] || /[;,)\]}]/.test(rest[2])) return true;
   return !!rest[1] && !/[.([?+\-*/%&|^<>=!`]/.test(rest[2]);
+}
+
+// What the value at `i` is, when it is the script's own data or a lookup in a name of its own:
+//   { own: true, open, pure }  a literal (`open` is its bracket) or an own call; `pure` for a call
+//                              that makes an empty object, or JSON.parse: nothing of Figma's in it
+//   { look, opens, impure }    base[k], base.key, either with `|| …` or `?? …` and an own value
+//                              (or a store of one, `(base[k] = {…})`) — `opens` are its literals
+// null for anything else.
+function sourceAt(src, i) {
+  const j = ownEnd(src, i);
+  if (j >= 0 && endsValue(src, j)) {
+    const head = /^\s*([{[])/.exec(src.slice(i, i + 64));
+    if (head) return { own: true, open: i + head[0].length - 1, pure: true };
+    return { own: true, open: -1,
+      pure: /^\s*(?:new\s+\w+\s*(?:\(\s*\))?\s*$|JSON\s*\.\s*parse\b)/.test(src.slice(i, j)) };
+  }
+  const m = /^\s*([A-Za-z_$][\w$]*)\s*(\[|\.\s*[A-Za-z_$][\w$]*)/.exec(src.slice(i, i + 96));
+  if (!m) return null;
+  let k = i + m[0].length;
+  if (m[2] === "[") {
+    k = groupEnd(src, k - 1);
+    if (k < 0) return null;
+  }
+  const out = { look: m[1], opens: [], impure: false };
+  const d = /^\s*(?:\|\||\?\?)\s*/.exec(src.slice(k, k + 16));
+  if (!d) return endsValue(src, k) ? out : null;
+  k += d[0].length;
+  let close = false;
+  const store = /^\(\s*[^()=]*=(?![=>])\s*/.exec(src.slice(k, k + 96));
+  if (store) {
+    k += store[0].length;
+    close = true;
+  }
+  const end = ownEnd(src, k);
+  if (end < 0) return null;
+  let after = end;
+  if (close) {
+    const paren = /^\s*\)/.exec(src.slice(end, end + 8));
+    if (!paren) return null;
+    after = end + paren[0].length;
+  }
+  if (!endsValue(src, after)) return null;
+  const s = sourceAt(src, k);
+  if (s && s.open >= 0) out.opens.push(s.open);
+  else out.impure = !(s && s.pure);
+  return out;
+}
+
+// The value starts of the literal at `open` ({ a: 1, b } or [x, y]); null when they can't be told
+// (a spread, a computed key).
+function literalValues(src, open) {
+  const end = groupEnd(src, open);
+  if (end < 0) return null;
+  const isObject = src[open] === "{";
+  const values = [];
+  for (let i = open + 1; i < end - 1;) {
+    let j = i;
+    let start = i;
+    while (j < end - 1 && src[j] !== ",") j = "([{".includes(src[j]) ? groupEnd(src, j) : j + 1;
+    if (j < 0) return null;
+    const item = src.slice(i, j);
+    if (/\S/.test(item)) {
+      if (/^\s*\.\.\./.test(item) || /^\s*\[/.test(item) && isObject) return null;
+      if (isObject) {
+        const key = /^\s*(?:[A-Za-z_$][\w$]*|\d+)\s*:\s*/.exec(item);
+        if (key) start = i + key[0].length;
+        else if (!/^\s*[A-Za-z_$][\w$]*\s*$/.test(item)) return null;  // { a } is the name a
+      }
+      values.push(start);
+    }
+    i = j + 1;
+  }
+  return values;
 }
 
 // The names a pattern gives values to ([a, b], { width: w, ...rest }), its keys left out; a
@@ -1321,12 +1460,29 @@ function forTarget(src, open) {
 }
 
 // The names the script binds (`bound`), and those of them that only ever
-// hold objects and arrays of its own (`own`).
+// hold objects and arrays of its own (`own`), the lookups in such objects
+// among them (`fam`, see families).
 function bindings(src) {
   const own = new Set(), other = new Set();
+  const lk = new Map();   // name -> the own name it looks its value up in: const e = acc[k] || {…}
+  const lits = [];        // [name, bracket of a literal it may hold]
+  const impure = new Set();  // names an own value of Figma's may have come to (Array.from(nodes))
+  const take = (name, s) => {
+    if (!s) other.add(name);
+    else if (s.own) {
+      own.add(name);
+      if (s.open >= 0) lits.push([name, s.open]);
+      else if (!s.pure) impure.add(name);
+    } else if (s.impure || (lk.has(name) && lk.get(name) !== s.look)) {
+      other.add(name);
+    } else {
+      lk.set(name, s.look);
+      for (const open of s.opens) lits.push([name, open]);
+    }
+  };
   let m;
   const decl = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(=(?![=>]))?/g;
-  while ((m = decl.exec(src))) (m[2] && ownValueAt(src, decl.lastIndex) ? own : other).add(m[1]);
+  while ((m = decl.exec(src))) take(m[1], m[2] ? sourceAt(src, decl.lastIndex) : null);
   const pattern = /\b(?:const|let|var)\s*([{[])/g;  // const { width: w, height: h } = …
   while ((m = pattern.exec(src))) {
     const open = m.index + m[0].length - 1;
@@ -1361,10 +1517,138 @@ function bindings(src) {
     let k = m.index;
     while (k > 0 && /\s/.test(src[k - 1])) k--;
     if (/[\w$.]/.test(src[k - 1] || "")) continue;  // a property, or a declaration
-    if (m[2] !== "=" || !ownValueAt(src, reset.lastIndex)) other.add(m[1]);
+    take(m[1], m[2] === "=" ? sourceAt(src, reset.lastIndex) : null);
   }
-  for (const name of other) own.delete(name);
-  return { own, bound: new Set(Array.from(own).concat(Array.from(other))), deep: deepKeys(src, own) };
+  const bound = new Set(Array.from(own).concat(Array.from(other), Array.from(lk.keys())));
+  for (const name of other) {
+    own.delete(name);
+    lk.delete(name);
+  }
+  const fam = families(src, own, lk, lits, impure);
+  return { own: fam.cand, bound, deep: deepKeys(src, own), fam };
+}
+
+// Lookups in the script's own objects. `acc` is a family base when every value it can hold is
+// the script's own data — a literal whose values are such data, a number, a string, another name
+// of that kind, or `acc[k] || { … }` — so what `acc[k]` gives is its own too: vars[id].n += 1
+// after vars[id] = vars[id] || { n: 0, props: {} }, and e.count++ after const e = acc[k] || …
+// (a name that only holds such lookups or literals). Whether a name is one depends on the others,
+// so it starts with every candidate and drops those with a value that isn't (it only holds
+// when nothing else can come in). `wild` has the bases and, for each, the keys of those values
+// that only ever hold the script's own objects ({ props: {} } in the literal, never assigned
+// anything else), `look` the lookups with the base each one looks in.
+function families(src, own, lk, lits, impure) {
+  const cand = new Set(own);
+  for (const name of lk.keys()) cand.add(name);
+  const slots = slotWrites(src, cand);
+  const litsOf = (name) => lits.filter((l) => l[0] === name).map((l) => l[1]);
+  const PLAIN_OP = /^(?:=|\|\|=|\?\?=|&&=)$/;
+  const litPlain = (open) => {
+    const values = literalValues(src, open);
+    return !!values && values.every((v) => plain(v, null));
+  };
+  // The value at `i` holds nothing of Figma's: the script's own data, a number, a string, a name
+  // of that kind — or, for `self`, a lookup in itself.
+  const plain = (i, self) => {
+    const s = sourceAt(src, i);
+    if (s && s.own) return s.open >= 0 ? litPlain(s.open) : s.pure === true;
+    if (s) return s.look === self && !s.impure && s.opens.every(litPlain);
+    const prim = /^\s*(?:-?\d[\w.]*|""|''|true\b|false\b|null\b|undefined\b)/.exec(src.slice(i, i + 32));
+    if (prim) return endsValue(src, i + prim[0].length);
+    const id = /^\s*([A-Za-z_$][\w$]*)/.exec(src.slice(i, i + 64));
+    return !!id && cand.has(id[1]) && endsValue(src, i + id[0].length);
+  };
+  const filled = (a) => new RegExp("\\bObject\\s*\\.\\s*assign\\s*\\(\\s*" + a + "(?![\\w$])").test(src) ||
+    new RegExp("(?:^|[^\\w$.])" + a + "\\s*\\.\\s*(?:push|unshift|splice|fill|set|add|copyWithin)\\s*\\(").test(src);
+  const wildOk = (a) => {
+    if (!cand.has(a) || lk.has(a) || impure.has(a) || filled(a)) return false;
+    if (!litsOf(a).every(litPlain)) return false;
+    return slots.every((w) => w.root !== a || w.segs.length !== 1 || !PLAIN_OP.test(w.op) || plain(w.rhs, a));
+  };
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const [name, base] of Array.from(lk)) {
+      if (wildOk(base) && !impure.has(name)) continue;
+      lk.delete(name);
+      own.delete(name);
+      cand.delete(name);
+      changed = true;
+    }
+  }
+  const wild = new Map();
+  for (const a of cand) {
+    if (!wildOk(a)) continue;
+    // the literals a value in `a` may start as
+    const opens = [];
+    const members = Array.from(lk).filter((e) => e[1] === a).map((e) => e[0]);
+    for (const e of members) opens.push(...litsOf(e));
+    let keys = null;
+    for (const w of slots) {
+      if (w.root !== a || w.segs.length !== 1 || !PLAIN_OP.test(w.op)) continue;
+      const s = sourceAt(src, w.rhs);
+      if (s && s.own) { if (s.open >= 0) opens.push(s.open); }
+      else if (s) opens.push(...s.opens);
+      else {
+        const id = /^\s*([A-Za-z_$][\w$]*)/.exec(src.slice(w.rhs, w.rhs + 64));
+        if (id) opens.push(...litsOf(id[1]));
+      }
+    }
+    let none = false;
+    for (const open of opens) {
+      if (src[open] !== "{") { none = true; break; }
+      const k = literalKeys(src, open);
+      if (!k.whole) { none = true; break; }
+      keys = keys === null ? new Set(k.own) : new Set(Array.from(keys).filter((x) => k.own.has(x)));
+    }
+    keys = none || !keys ? new Set() : keys;
+    for (const w of slots) {  // a key given anything else, or any key at all
+      let first = null;
+      if (members.includes(w.root)) first = 0;
+      else if (w.root === a && w.segs[0].key === null && w.segs.length > 1) first = 1;
+      if (first === null) continue;
+      const seg = w.segs[first];
+      if (seg.key === null) keys = new Set();
+      else if (w.segs.length === first + 1 && !(PLAIN_OP.test(w.op) && ownValueAt(src, w.rhs))) keys.delete(seg.key);
+    }
+    for (const e of members) {
+      if (new RegExp("\\bObject\\s*\\.\\s*assign\\s*\\(\\s*" + e + "(?![\\w$])").test(src)) keys = new Set();
+    }
+    wild.set(a, keys);
+  }
+  return { cand, wild, look: lk };
+}
+
+// Every assignment to a slot of one of `roots`, up to three steps down: root.key = …, root[k] = …,
+// root[k].key += …, root.key[k] = …. { root, segs: [{ key } or { key: null } for [k]], op, rhs } —
+// where the value starts.
+function slotWrites(src, roots) {
+  const out = [];
+  const re = /(^|[^\w$.])([A-Za-z_$][\w$]*)(?=\s*[[.])/g;
+  const assign = new RegExp("^\\s*(" + ASSIGN_OP + ")");
+  let m;
+  while ((m = re.exec(src))) {
+    const root = m[2];
+    if (!roots.has(root)) continue;
+    let i = m.index + m[0].length;
+    const segs = [];
+    while (segs.length < 3) {
+      const rest = src.slice(i, i + 96);
+      const named = /^\s*\.\s*([A-Za-z_$][\w$]*)/.exec(rest);
+      if (named) {
+        segs.push({ key: named[1] });
+        i += named[0].length;
+      } else {
+        const open = /^\s*\[/.exec(rest);
+        const end = open ? groupEnd(src, i + open[0].length - 1) : -1;
+        if (end < 0) break;
+        segs.push({ key: null });
+        i = end;
+      }
+      const op = assign.exec(src.slice(i, i + 8));
+      if (op) out.push({ root, segs: segs.slice(), op: op[1], rhs: i + op[0].length });
+    }
+  }
+  return out;
 }
 
 // For each name of `own`, the keys that only ever hold the script's own
@@ -1427,13 +1711,39 @@ function startRun(id, opts) {
     mayWriteVariables: writes.variables,
     mayWrite: writes.any,
     why: writes.why || null,  // what in the code may write, for the -R rollback's message
+    sources: writes.sources || [],  // the code of the script and of its --lib files
+    varsMay: !!writes.varsMay, varsBefore: null, varsChanged: null,
     created: new Set(), createdNodes: new Map(), deleted: new Set(), changed: new Set(),
+    propsOf: new Map(),  // id -> { property: times } for every layer changed, to take a layer's back
     styles: 0, props: {}, items: new Map(), itemsTotal: 0, remote: 0,
     overlap: RUNS.size > 0 || opts.shared === true, settled: null, late: false,
   };
   for (const other of RUNS.values()) other.overlap = true;
   RUNS.set(id, run);
+  if (run.readOnly && run.mayWrite) watchDesigner(run);
   return run;
+}
+
+// Signs that the designer worked in the file while a -R script that may write ran: the selection or the
+// page changed, which the script's own code doesn't do (designerActive). One listener of each kind
+// per run, taken off when the run ends — runs may overlap, and none leaves one behind.
+function watchDesigner(run) {
+  run.activity = { selection: 0, page: 0 };
+  const events = [["selectionchange", "selection"], ["currentpagechange", "page"]];
+  const added = [];
+  for (const [event, key] of events) {
+    const fn = () => { run.activity[key]++; };
+    try {
+      figma.on(event, fn);
+      added.push([event, fn]);
+    } catch (e) { /* no such event here: no sign of it */ }
+  }
+  run.unwatch = () => {
+    for (const [event, fn] of added) {
+      try { figma.off(event, fn); } catch (e) { /* gone with the plugin */ }
+    }
+    added.length = 0;
+  };
 }
 
 function onDocumentChange(event) {
@@ -1476,6 +1786,7 @@ function record(run, c) {
   if (t === "CREATE") {
     run.created.add(c.id);
     if (c.node) run.createdNodes.set(c.id, c.node);  // to drop it if it is gone at the end
+    purgeUnder(run, c.id);
     note(run, c, "+");
   } else if (t === "DELETE") {
     if (dropCreated(run, c.id)) return;  // made and dropped here
@@ -1483,8 +1794,14 @@ function record(run, c) {
     note(run, c, "-");
   } else if (t === "PROPERTY_CHANGE") {
     if (run.created.has(c.id)) return;  // a new node's first properties are part of creating it
+    if (underCreated(run, c.id)) return;  // …and so are those of the layers in a new instance
     run.changed.add(c.id);
-    for (const p of c.properties || []) run.props[p] = (run.props[p] || 0) + 1;
+    let own = run.propsOf.get(c.id);
+    if (!own) run.propsOf.set(c.id, own = {});
+    for (const p of c.properties || []) {
+      run.props[p] = (run.props[p] || 0) + 1;
+      own[p] = (own[p] || 0) + 1;
+    }
     note(run, c, "~", c.properties);
   } else if (t.indexOf("STYLE_") === 0) {
     run.styles++;
@@ -1507,15 +1824,44 @@ function note(run, c, op, props, style) {
   });
 }
 
-// A layer the script made and then removed is no change. Figma reports the
-// removal of the topmost one only, so a layer that went with its new parent is
-// found by its `removed` flag at the end.
+// A layer the script made and then removed is no change, nor is anything in it. Figma reports
+// the removal of the topmost one only, so a layer that went with its new parent is found by its
+// `removed` flag at the end. The layers of an instance have ids of their own (I<instance>;<layer>):
+// what Figma reports about them while the instance is made, changed or removed goes with it.
 function dropCreated(run, id) {
   if (!run.created.delete(id)) return false;
   run.createdNodes.delete(id);
   run.items.delete(id);
   run.itemsTotal--;
+  purgeUnder(run, id);
   return true;
+}
+
+// Forget what was reported about the layers inside the instance `id` before it was known as new.
+function purgeUnder(run, id) {
+  const prefix = (id[0] === "I" ? id : "I" + id) + ";";
+  for (const other of Array.from(run.changed)) {
+    if (other.indexOf(prefix) !== 0) continue;
+    run.changed.delete(other);
+    const own = run.propsOf.get(other) || {};
+    for (const p of Object.keys(own)) {
+      run.props[p] -= own[p];
+      if (run.props[p] <= 0) delete run.props[p];
+    }
+    run.propsOf.delete(other);
+    if (run.items.delete(other)) run.itemsTotal--;
+  }
+}
+
+// Whether `id` is a layer inside an instance that this run made: I<instance>;<layer>;… — the
+// instance itself, or one of the instances on the way down (I1:2;3:4;5:6 is in 3:4, which is in 1:2).
+function underCreated(run, id) {
+  if (id[0] !== "I" || id.indexOf(";") < 0) return false;
+  const parts = id.slice(1).split(";");
+  for (let k = 1; k < parts.length; k++) {
+    if (run.created.has(k === 1 ? parts[0] : "I" + parts.slice(0, k).join(";"))) return true;
+  }
+  return false;
 }
 
 function dropRemovedCreated(run) {
@@ -1535,19 +1881,103 @@ function ownCount(run) {
 function disown(run) {
   const n = ownCount(run);
   if (!n) return null;
-  const names = Array.from(new Set(Array.from(run.items.values()).map((i) => i.name).filter(Boolean)));
-  run.created.clear(); run.createdNodes.clear(); run.deleted.clear(); run.changed.clear();
-  run.styles = 0; run.props = {}; run.items.clear(); run.itemsTotal = 0; run.touched = false;
-  const shown = names.slice(0, 3).join(", ") + (n > Math.min(names.length, 3) ? ", …" : "");
-  const list = names.length ? " (" + shown + ")" : "";
+  const list = releaseOwn(run, n);
   return (run.readOnly ? "read-only: " : "") + n + " changed in the file while the script ran" + list +
     " — not by the script: its code only reads, so Figma itself" + (run.overlap ? ", another script" : "") +
     " or someone in the file made them" + (run.readOnly ? "; nothing rolled back" : "");
 }
 
+// Forget the run's own changes (they were not its own); the layers' names for the notice.
+function releaseOwn(run, n) {
+  const names = Array.from(new Set(Array.from(run.items.values()).map((i) => i.name).filter(Boolean)));
+  run.created.clear(); run.createdNodes.clear(); run.deleted.clear(); run.changed.clear();
+  run.propsOf.clear();
+  run.styles = 0; run.props = {}; run.items.clear(); run.itemsTotal = 0; run.touched = false;
+  const shown = names.slice(0, 3).join(", ") + (n > Math.min(names.length, 3) ? ", …" : "");
+  return names.length ? " (" + shown + ")" : "";
+}
+
+// What Figma itself reports when it lays out frames again — on a page's first load, or when a font
+// arrives — and a script's code that writes nothing of layout can't have made: only these
+// properties of layers in auto layout (the layer, or the frame it is in).
+const LAYOUT_PROPS = new Set(["x", "y", "width", "height", "relativeTransform"]);
+// …and what in the code would write layout: a call that resizes, moves, reparents, makes or removes a
+// layer, a property that sizes or places one, a helper (h.frame, h.fill, h.hug…) that may.
+const LAYOUT_ASSIGN = new RegExp("\\.\\s*(?:x|y|width|height|minWidth|maxWidth|minHeight|maxHeight|relativeTransform|" +
+  "rotation|constraints|layout\\w*|primaryAxis\\w*|counterAxis\\w*|padding\\w*|itemSpacing|" +
+  "strokesIncludedInLayout|characters|fontSize|fontName|lineHeight|letterSpacing|textAutoResize|" +
+  "textTruncation|maxLines|clipsContent|visible|strokeWeight|stroke(?:Top|Bottom|Left|Right)Weight|" +
+  "children)\\s*" + ASSIGN_OP);
+const NO_LAYOUT_CALLS = /^(?:setBoundVariableForPaint|setBoundVariableForEffect|setPluginData|setSharedPluginData|setRelaunchData|setFillStyleIdAsync|setStrokeStyleIdAsync|setEffectStyleIdAsync|setRangeFills)$/;
+const UNKNOWN_CODE = /\b(?:eval|Function|import)\s*\(|\bReflect\s*\.|(?:^|[;{}\n])\s*with\s*\(|\bObject\s*\.\s*(?:assign|defineProperty|defineProperties|setPrototypeOf)\b/;
+
+function writesLayout(sources) {
+  for (const code of sources) {
+    const src = codeOnly(code);
+    if (LAYOUT_ASSIGN.test(src) || UNKNOWN_CODE.test(src)) return true;
+    // h on its own (passed on, taken apart) or a helper that isn't one that only reads
+    if (/(?:^|[^\w$.])h(?![\w$])(?!\s*\??\.)/.test(src)) return true;
+    const helper = /\bh\s*\??\.\s*([A-Za-z_$][\w$]*)/g;
+    for (let m; (m = helper.exec(src));) if (!HELPER_READS.test(m[1])) return true;
+    const calls = new RegExp(WRITE_CALLS.source, "g");
+    for (let m; (m = calls.exec(src));) {
+      const name = /^\.\s*([A-Za-z_$][\w$]*)/.exec(m[0]);
+      if (!name || !NO_LAYOUT_CALLS.test(name[1])) return true;
+    }
+    // a property named by a key the code makes up: n[prop] = … on anything but its own data
+    const { own, deep, fam } = bindings(src);
+    const keyed = new RegExp("\\]\\s*(" + ASSIGN_OP + ")", "g");
+    for (let m; (m = keyed.exec(src));) {
+      const target = assignTarget(src, m.index + 1);
+      if (target === null || target === "" || !ownSlot(target, own, deep, fam)) return true;
+    }
+  }
+  return false;
+}
+
+// Whether every change of this -R run is Figma laying out auto-layout frames again, and none of the
+// script's code could have made it: nothing made or removed, only layout properties, on layers in
+// auto layout, no layout in the code. Then it is Figma's, and nothing is rolled back.
+function figmaRelayout(run) {
+  if (run.created.size || run.deleted.size || run.styles || run.mayWriteVariables) return false;
+  if (!run.changed.size) return false;
+  for (const p of Object.keys(run.props)) if (!LAYOUT_PROPS.has(p)) return false;
+  for (const id of run.changed) {
+    let node = null;
+    try { node = figma.getNodeById(id); } catch (e) { return false; }
+    if (!node || node.removed === true) return false;
+    let parent = null;
+    try { parent = node.parent; } catch (e) { parent = null; }
+    if (!isAutoLayout(node) && !isAutoLayout(parent)) return false;
+  }
+  return !writesLayout(run.sources);
+}
+
+// Why this -R run's changes may be the designer's, if the signs say so: the selection or the page
+// changed while the script ran and its code didn't do that, or a layer it changed is selected.
+function designerActive(run) {
+  const code = run.sources.map(codeOnly).join("\n");
+  const setsSelection = /\.\s*selection\s*(?:=(?![=>])|\|\|=|\?\?=|&&=)/.test(code);
+  const switchesPage = /\bsetCurrentPageAsync\b|\bcurrentPage\s*=(?![=>])/.test(code);
+  const seen = run.activity || { selection: 0, page: 0 };
+  if (seen.selection && !setsSelection) return "the selection changed";
+  if (seen.page && !switchesPage) return "the page was switched";
+  if (setsSelection) return null;
+  try {
+    const mine = new Set(Array.from(run.changed).concat(Array.from(run.created)));
+    if (figma.currentPage.selection.some((n) => mine.has(n.id))) return "a layer it changed is selected";
+  } catch (e) { /* no selection to read */ }
+  return null;
+}
+
+// A variable's edit repaints every layer bound to it: its fills, strokes, effects or text colours
+// come as changes of those layers, which the script never touched.
+const PAINT_PROPS = new Set(["fills", "strokes", "effects", "styledTextSegments", "backgrounds"]);
+
 function summarize(run) {
   const own = ownCount(run);
-  if (!own && !run.remote && !run.late) return null;
+  const vars = run.varsChanged;
+  if (!own && !run.remote && !run.late && !vars) return null;
   const props = Object.keys(run.props).sort((a, b) => run.props[b] - run.props[a]);
   const out = {
     created: run.created.size, deleted: run.deleted.size, changed: run.changed.size,
@@ -1556,6 +1986,24 @@ function summarize(run) {
     items: Array.from(run.items.values()),
   };
   if (run.itemsTotal > out.items.length) out.more = run.itemsTotal - out.items.length;
+  if (vars) {
+    out.variables = vars;
+    // The layers whose only changes are paint, when variables changed: repainted, not changed by the
+    // script. `changed` and `props` stay as they were; `ownChanged` and `ownProps` leave those out.
+    const rest = {};
+    let repainted = 0;
+    for (const id of run.changed) {
+      const own = Object.keys(run.propsOf.get(id) || {});
+      if (own.length && own.every((p) => PAINT_PROPS.has(p))) { repainted++; continue; }
+      for (const p of own) rest[p] = (rest[p] || 0) + 1;
+    }
+    if (repainted) {
+      out.repainted = repainted;
+      out.ownChanged = run.changed.size - repainted;
+      out.ownProps = Object.keys(rest).sort((a, b) => rest[b] - rest[a]).slice(0, 12)
+        .reduce((o, p) => { o[p] = rest[p]; return o; }, {});
+    }
+  }
   const top = topCreated(run);
   if (top.list.length) out.top = top.list;
   if (top.more) out.topMore = top.more;
@@ -1563,6 +2011,50 @@ function summarize(run) {
   if (run.late) out.late = true;
   if (run.overlap) out.shared = true;
   return out;
+}
+
+// The variables a script edited, found by comparing them before and after: Figma reports none of
+// their edits (documentchange doesn't see variables), only the layers bound to them repainting.
+// Only a script whose code names a variable write is compared (VARIABLE_ONLY), and a file with
+// very many variables is left alone.
+const VARIABLES_COMPARE_MAX = 4000;
+const VARIABLES_NAMES = 8;
+
+async function variableSnapshot() {
+  try {
+    const list = await figma.variables.getLocalVariablesAsync();
+    if (list.length > VARIABLES_COMPARE_MAX) return null;
+    const out = new Map();
+    for (const v of list) {
+      out.set(v.id, { name: v.name, sig: JSON.stringify([v.name, v.resolvedType, v.variableCollectionId,
+        v.valuesByMode, v.scopes, v.description, v.codeSyntax, v.hiddenFromPublishing]) });
+    }
+    return out;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function compareVariables(run) {
+  const before = run.varsBefore;
+  run.varsBefore = null;
+  const after = await variableSnapshot();
+  if (!after) return;
+  const names = [];
+  let created = 0, removed = 0, changed = 0;
+  for (const [id, now] of after) {
+    const was = before.get(id);
+    if (!was) { created++; names.push(now.name); } else if (was.sig !== now.sig) { changed++; names.push(now.name); }
+  }
+  for (const [id, was] of before) if (!after.has(id)) { removed++; names.push(was.name); }
+  const count = created + removed + changed;
+  if (!count) return;
+  const shown = Array.from(new Set(names)).slice(0, VARIABLES_NAMES);
+  const vars = { count, names: shown };
+  if (count > shown.length) vars.more = count - shown.length;
+  if (created) vars.created = created;
+  if (removed) vars.removed = removed;
+  run.varsChanged = vars;
 }
 
 // The new layers that are not inside other new ones — what a report links
@@ -1655,21 +2147,48 @@ async function finishRun(run) {
   if (!run.readOnly) figma.commitUndo();  // the whole script is one Cmd+Z step
   if (run.mayWrite) await settle(run);
   else readEnded();
+  if (run.unwatch) run.unwatch();
   dropRemovedCreated(run);
+  if (run.varsBefore) await compareVariables(run);
   const out = { fields: {}, error: null };
   const elsewhere = run.mayWrite ? null : disown(run);
   if (elsewhere) out.fields.notice = elsewhere;
-  const own = ownCount(run);
+  let own = ownCount(run);
+  // -R, code that may write, and every change a layout one on auto-layout frames: Figma laid them
+  // out again, and the code writes no layout. Not the script's, so nothing is rolled back. This
+  // needs the layers as they are, so it comes before the report is made.
+  let relayout = null;
+  if (run.readOnly && own > 0 && !run.overlap && run.mayWrite && figmaRelayout(run)) {
+    const props = Object.keys(run.props).sort().join(", ");
+    const n = own;
+    const list = releaseOwn(run, n);
+    relayout = "read-only: " + n + " changed in the file while the script ran" + list + " — only layout (" +
+      props + ") on frames in auto layout, which Figma lays out again by itself, and the script's code " +
+      "writes no layout: not by the script, so nothing rolled back";
+    out.fields.notice = relayout;
+    own = 0;
+  }
   const changes = summarize(run);
   if (changes) out.fields.changes = changes;
-  if (run.readOnly && own === 0 && !run.touched && run.mayWriteVariables) {
+  if (run.readOnly && own === 0 && !run.touched && run.mayWriteVariables && !relayout) {
     out.fields.notice = "read-only: the code may have changed variables or removed components (remove()) — " +
       "Figma does not report that, so -R cannot roll it back; check the file";
   }
   if (run.readOnly && own > 0) {
+    const active = run.overlap ? null : designerActive(run);
     if (run.overlap) {
       out.fields.notice = "read-only: " + own + " changed in the file during the script — other " +
         "scripts ran at the same time, so whose is unknown; nothing rolled back";
+    } else if (active) {
+      // An undo now could take the designer's step instead of the script's: roll nothing back.
+      const names = Array.from(new Set(Array.from(run.items.values()).map((i) => i.name).filter(Boolean)));
+      const shown = names.slice(0, 3).join(", ") + (own > Math.min(names.length, 3) ? ", …" : "");
+      out.error = "read-only: " + own + " changed in the file while the script ran and the designer was " +
+        "working in it (" + active + "), so nothing was rolled back; what the script itself changed may be " +
+        "among them — check these layers" + (names.length ? " (" + shown + ")" : "") + " in the changes above " +
+        "and use `figaro undo` only if they are the script's";
+      figma.commitUndo();  // the script's edits are a step of their own, which `figaro undo` can take back
+      run.kept = true;
     } else {
       // Commit first: an undo with edits still pending also reverts the step
       // before them.
@@ -1688,7 +2207,7 @@ async function finishRun(run) {
     }
   }
   RUNS.delete(run.id);
-  if (!run.readOnly && (own > 0 || run.touched || run.mayWriteVariables)) {
+  if ((!run.readOnly || run.kept) && (own > 0 || run.touched || run.mayWriteVariables)) {
     HISTORY.push({
       id: run.id, agent: run.agent, at: Date.now(), own, touched: !!run.touched,
       brief: changes ? briefChanges(changes) : run.touched ? "nothing: layers made and removed" : "no visible changes",
@@ -1705,6 +2224,7 @@ function briefChanges(c) {
   if (c.deleted) parts.push("−" + c.deleted);
   if (c.changed) parts.push("~" + c.changed);
   if (c.styles) parts.push("styles " + c.styles);
+  if (c.variables) parts.push("variables " + c.variables.count);
   return parts.join(" ") || "nothing";
 }
 

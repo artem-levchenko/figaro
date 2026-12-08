@@ -441,9 +441,25 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   until the first batch after the last read, or `FLUSH_MS` after it; `AFTER_READ_MAX` at most), waits for it,
   or it would take that batch as its own — in its report, `-R` rollback and step for `undo`. A `--parallel`
   read that ends while it waits makes its report `shared`, as scripts that overlap do. A first undo that touches none of the script's
-  layers took back someone else's step: the answer asks for Cmd+Shift+Z.
+  layers took back someone else's step: the answer asks for Cmd+Shift+Z. The code is read as for -R with its
+  `--lib` files too (`writesOf`, `libSource`: the code that came with the call, or the one `LIBS` kept by hash;
+  a lib the plugin has no code of counts as a write). `ownSlot` also accepts a lookup in the script's own
+  object whose every value is its own data (`families`: `vars[k].n` after `vars[k] = vars[k] || { n: 0 }`,
+  `e.count` after `const e = acc[k] || { … }`); a parameter's slots (`o[0]++`) still count as a write. A -R
+  run that may write and whose changes are all `x`, `y`, `width`, `height`, `relativeTransform` on layers in
+  auto layout, with no layout in the code (`figmaRelayout`, `writesLayout`), is Figma's: a notice, no
+  rollback. Before any rollback `designerActive` looks for the designer: `selectionchange` or
+  `currentpagechange` fired during the run (listeners per run, `watchDesigner`; the code doesn't set the
+  selection or the page) or a changed layer in the selection; then nothing is rolled back, the edits become
+  a step of their own and the run is kept in HISTORY for `figaro undo`.
 - **`documentchange` doesn't see variables:** `-R` can't roll their changes back, and `undo` refuses after a
-  script that may have changed them.
+  script that may have changed them. For code that names a variable edit (`VARIABLE_ONLY`) the plugin reads
+  the local variables before and after (`variableSnapshot`, `compareVariables`; ≤ 4000 of them) and the
+  report gets `variables` (count, names), and `repainted` (layers whose only changes are paint),
+  `ownChanged`, `ownProps` — `changed` and `props` stay as they were. The layers of an instance have ids
+  `I<instance>;<layer>`: those of an instance the script made are part of making it, and are dropped with
+  it when it is removed (`underCreated`, `purgeUnder`); Figma reports `width` and `height` (not `x`/`y`) for
+  an auto-layout frame that grows or shrinks (checked live).
 - **`documentchange` does report annotations**, as a `PROPERTY_CHANGE` with `annotations` in `properties`,
   though the Plugin API typings don't list that property: `-R` and `undo` work for them (checked live). Groups,
   sections and boolean layers have no `annotations`, and a script's write there does nothing, silently.

@@ -352,18 +352,41 @@ def _emit(resp, raw=False):
     return 0
 
 
+def _variable_lines(c):
+    """The variables a script edited, and the layers that repainted because of them."""
+    v = c.get("variables")
+    if not isinstance(v, dict) or not v.get("count"):
+        return []
+    names = [str(n) for n in v.get("names") or []]
+    if v.get("more"):
+        names.append(f"+{v['more']} more")
+    parts = [f"{v[key]} {word}" for key, word in (("created", "new"), ("removed", "removed")) if v.get(key)]
+    line = f"  variables changed: {v['count']}" + (f" ({', '.join(names)})" if names else "")
+    if parts:
+        line += "; " + ", ".join(parts)
+    out = [line]
+    if c.get("repainted"):
+        out.append(f"  repainted by variable changes: {c['repainted']} layers (not the script's own changes)")
+    return out
+
+
 def _change_lines(resp):
     """What the script changed, and the checkpoint made before it."""
     out = []
     c = resp.get("changes")
     if isinstance(c, dict):
-        parts = [f"{sign}{c[key]}" for sign, key in (("+", "created"), ("−", "deleted"),
-                                                     ("~", "changed")) if c.get(key)]
+        # Layers that only repainted because a variable changed are not the script's own changes:
+        # the plugin counts them apart (`repainted`) and leaves them out of `ownChanged`/`ownProps`.
+        repainted = c.get("repainted") or 0
+        changed = c["ownChanged"] if repainted and "ownChanged" in c else c.get("changed")
+        props = c.get("ownProps") if repainted and "ownProps" in c else c.get("props")
+        parts = [f"{sign}{n}" for sign, n in (("+", c.get("created")), ("−", c.get("deleted")),
+                                              ("~", changed)) if n]
         if c.get("styles"):
             parts.append(f"styles {c['styles']}")
         line = "  changed: " + (" ".join(parts) or "nothing")
-        if c.get("props"):
-            line += f" ({', '.join(c['props'])})"
+        if props:
+            line += f" ({', '.join(props)})"
         if c.get("remote"):
             line += f"; {c['remote']} more by other people in the file"
         if c.get("shared"):
@@ -371,6 +394,7 @@ def _change_lines(resp):
         if c.get("late"):
             line += "; Figma reported late — the list may be incomplete"
         out.append(line)
+        out.extend(_variable_lines(c))
         made = None if resp.get("rolled_back") else cli_extras.created_line(c)
         if made:
             out.append(made)

@@ -2303,3 +2303,20 @@ def test_wait_prints_how_the_late_script_ended(monkeypatch, capsys, quick_wait):
     late = status_of(window(), abandoned=[{"rid": "r1", "conn": "c0ffee01", "age_s": 70}])
     rc, out, _, _ = cli(monkeypatch, capsys, "wait", "-T", URL, "-t", "1", bridge_reply=late)
     assert rc == 1 and "ended" not in out
+
+
+def test_the_report_names_edited_variables_and_what_only_repainted():
+    changes = {"created": 0, "deleted": 0, "changed": 65, "styles": 0,
+               "props": {"strokes": 40, "fills": 30, "styledTextSegments": 5},
+               "ownChanged": 0, "ownProps": {}, "repainted": 65,
+               "variables": {"count": 6, "names": ["Brand", "Accent"], "more": 4, "created": 1}}
+    lines = figaro._change_lines({"changes": changes})
+    assert lines == ["  changed: nothing",
+                     "  variables changed: 6 (Brand, Accent, +4 more); 1 new",
+                     "  repainted by variable changes: 65 layers (not the script's own changes)"]
+    # a layer that changed more than its paint stays the script's own
+    changes.update(ownChanged=2, ownProps={"height": 2}, repainted=63)
+    assert figaro._change_lines({"changes": changes})[0] == "  changed: ~2 (height)"
+    # an older plugin sends none of the new keys
+    old = {"created": 1, "deleted": 0, "changed": 2, "styles": 0, "props": {"fills": 2}}
+    assert figaro._change_lines({"changes": old}) == ["  changed: +1 ~2 (fills)"]

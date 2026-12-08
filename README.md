@@ -399,8 +399,12 @@ it keeps four promises:
   links to the new layers.
 - **Read-only when you ask.** If a script run with `-R` changes anything, the
   change is rolled back and the call fails. Changes made meanwhile in Figma
-  itself aren't blamed on a script whose code only reads: they are left as
-  they are, and reported if they came while the script ran.
+  itself aren't blamed on a script whose code only reads (`--lib` files
+  included): they are left as they are, and reported if they came while the
+  script ran. The same goes for Figma laying out auto-layout frames again
+  while a script that writes no layout runs, and for a script that ran while
+  you were selecting or switching pages: nothing is rolled back that could be
+  yours.
 - **An undo that knows when to refuse.** `figaro undo` takes back the last
   script that changed something, but not another agent's (by its `-A` name)
   and not once the file has changed since. Then it says so and points you to

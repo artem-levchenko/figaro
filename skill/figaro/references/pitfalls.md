@@ -263,8 +263,21 @@ order. If you write it by hand:
   change, so while code that may write runs, every change counts as the script's: Figma's own updates of a
   page loaded for the first time too. The quotes are the first three places, in the code's order, that made
   the code look like it writes. If the script only reads, rewrite those parts and run it again: gather results
-  in objects and arrays of the script's own (`const out = { types: {} }; out.types[n.type] = …` is fine), not
-  in an object a function got as a parameter or one that may hold a layer.
+  in objects and arrays of the script's own (`const out = { types: {} }; out.types[n.type] = …` is fine, and
+  so are `vars[id].n += 1` after `vars[id] = vars[id] || { n: 0 }` and `e.count++` after
+  `const e = acc[k] || { count: 0 }`), not in an object a function got as a parameter (`o[0]++`) or one that
+  may hold a layer (`vars[k] = node; vars[k].name = …` is a write). A `--lib` file is read the same way:
+  the quote ends with `in lib <name>` when it is the lib's line.
+- **`read-only: N changed … only layout (height, y) on frames in auto layout … nothing rolled back`** — the
+  code may write, but every change Figma reported is a layout one on a frame in auto layout and the code
+  writes no layout (no `resize`, `x =`, `layoutMode =`, padding, `h.frame` …): Figma laid them out again.
+- **`read-only: N changed … the designer was working in it … nothing was rolled back`** — the selection or the
+  page changed while the script ran (and the script didn't do it), or a layer it changed is selected, so an
+  undo could take the designer's step. The changes are in the file and in the report; look at those layers,
+  and run `figaro undo` only if they are the script's.
+- **`variables changed: N (…)` and `repainted by variable changes: M layers`** — a script that edits variables
+  repaints every layer bound to them; those layers are counted apart, not as the script's own changes. The
+  JSON keeps `changed` and `props` and adds `variables`, `repainted`, `ownChanged` and `ownProps`.
 - **`⚠ N changed in the file while the script ran … not by the script`** — the code only reads, so Figma or
   someone in the file made those changes, and nothing was rolled back. In a large file Figma updates
   instances on a page the first time a script loads it; the same script once more gives a clean answer.
