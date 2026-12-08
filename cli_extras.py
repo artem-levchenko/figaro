@@ -518,8 +518,8 @@ def shot_code(ids, opts, page_bg=False):
                       f" const s = await h.shot(n, {json.dumps(opts)});"
                       " let p = n; while (p && p.type !== 'PAGE') p = p.parent;"
                       " const paints = (p && p.backgrounds) || [];"
-                      " const fill = Array.isArray(paints)"
-                      " ? paints.find((x) => x.type === 'SOLID' && x.visible !== false) : null;"
+                      " const top = Array.isArray(paints) ? paints.find((x) => x.visible !== false) : null;"
+                      " const fill = top && top.type === 'SOLID' ? top : null;"
                       " s.bg = fill ? {r: fill.color.r, g: fill.color.g, b: fill.color.b,"
                       " a: fill.opacity == null ? 1 : fill.opacity} : null;"
                       " s.page = p ? p.name : null;"
@@ -559,8 +559,28 @@ def check_bg(bg, fmt):
         sys.exit("figaro: --bg needs Pillow to paint the background: venv/bin/pip install -r requirements.txt")
 
 
+class NoBackground(Exception):
+    """--bg page, and the layer's page has no plain colour to paint."""
+
+
+def check_exec_bg(args):
+    """`exec --shot-bg`, before anything is sent: 0, or the exit code after a message on stderr."""
+    bg = getattr(args, "shot_bg", None)
+    if bg is None:
+        return 0
+    if args.shot is None:
+        say("figaro: --shot-bg needs --shot: it paints the background under that picture")
+        return 2
+    try:
+        check_bg(bg, "png")
+    except SystemExit as e:
+        say(str(e.code))
+        return 2
+    return 0
+
+
 def paint_bg(data, ext, rgb, icc=True):
-    """The picture over an opaque background of `rgb`: PNG or JPG bytes in, the same format out."""
+    """The picture (PNG or JPG bytes) over an opaque background of `rgb`, saved as `ext`."""
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None  # Figma's own export, not a stranger's file
     im = Image.open(io.BytesIO(data))
@@ -597,14 +617,19 @@ def cmd_shot(args):
     if bg is not None and args.raw:
         sys.exit("figaro: --bg paints the saved picture; --raw prints Figma's export as it is")
     check_bg(bg, args.format)
-    status, resp = CLI._exec(shot_code(args.node_ids, shot_opts(args), bg == "page"),
-                             args.timeout, quick=True)
+    opts = shot_opts(args)
+    if bg is not None and args.format == "jpg":
+        opts["format"] = "png"  # Figma's JPG has no alpha: paint a PNG and encode the JPG once, here
+    status, resp = CLI._exec(shot_code(args.node_ids, opts, bg == "page"), args.timeout, quick=True)
     if args.raw or not resp.get("ok"):
         return CLI._emit(resp, raw=args.raw)
     report(resp)
     empties = []
     try:
-        lines = save_shots(resp.get("value") or [], args.out, args.tile, empties, bg)
+        lines = save_shots(resp.get("value") or [], args.out, args.tile, empties, bg,
+                           jpg=args.format == "jpg")
+    except NoBackground as e:
+        sys.exit(f"figaro: --bg page: {e}; give the colour: --bg '#1e1e1e'")
     except OSError as e:
         sys.exit(f"figaro: can't save the pictures in {e.filename or args.out}: {e.strerror or e}")
     for line in lines:
@@ -628,7 +653,12 @@ def shot_after(args, resp):
         say(f"  ⚠ --shot {target}: {shot.get('error')}")
         return 1
     empties = []
-    for line in save_shots(shot.get("value") or [], None, TILE, empties, bg):
+    try:
+        lines = save_shots(shot.get("value") or [], None, TILE, empties, bg)
+    except NoBackground as e:  # the script has run: only the picture failed
+        say(f"  ⚠ --shot {target}: --shot-bg page: {e}; give a colour: figaro shot {target} --bg '#1e1e1e'")
+        return 1
+    for line in lines:
         print(line)
     if empties:  # the script has run; the picture shows nothing
         say(f"  ⚠ --shot {target}: {empties[0]}")
@@ -656,7 +686,7 @@ def made_by(resp):
     return None
 
 
-def save_shots(shots, out_dir=None, tile=TILE, empties=None, bg=None):
+def save_shots(shots, out_dir=None, tile=TILE, empties=None, bg=None, jpg=False):
     """Write each shot to a file, a tall one in parts; lines to print. A picture that shows nothing
     gets `no picture: <reason>` before its path, and its reason goes into `empties`. `bg`: `page`
     or (r, g, b), painted under a PNG or JPG; the default leaves Figma's export as it is."""
@@ -664,13 +694,14 @@ def save_shots(shots, out_dir=None, tile=TILE, empties=None, bg=None):
     if bg == "page":  # before any file is written: a page without a colour fails the whole call
         for s in shots:
             if not s.get("bg"):
-                sys.exit(f"figaro: --bg page: the page of {s.get('id')} has no plain colour as its "
-                         "background (Figma reports none); give the colour: --bg '#1e1e1e'")
+                raise NoBackground(f"the page of {s.get('id')} has no plain colour as its background "
+                                   "(it is a gradient, an image or nothing)")
     for s in shots:
         data = base64.b64decode(s["data"])
         if bg is not None and s.get("format") in ("PNG", "JPG"):
-            data = paint_bg(data, EXT.get(s.get("format"), "png"),
-                            page_rgb(s["bg"]) if bg == "page" else bg)
+            if jpg:  # asked as a PNG (cmd_shot), saved as a JPG: encoded once, after painting
+                s = dict(s, format="JPG")
+            data = paint_bg(data, EXT[s["format"]], page_rgb(s["bg"]) if bg == "page" else bg)
         folder = Path(out_dir).expanduser() if out_dir else SHOTS / _safe(s.get("fileKey") or s.get("file") or "file")
         folder.mkdir(parents=True, exist_ok=True)
         stem, ext = _safe(s["id"]), EXT.get(s.get("format"), "png")

@@ -761,6 +761,9 @@ def _library_probe(ok):
 
 
 def cmd_exec(args):
+    rc = cli_extras.check_exec_bg(args)  # before anything is sent: a refusal changes nothing in Figma
+    if rc:
+        return rc
     if args.file:
         try:
             with open(args.file, encoding="utf-8-sig") as f:

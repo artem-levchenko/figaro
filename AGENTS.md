@@ -455,8 +455,10 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   Cutting tall pictures into parts needs Pillow; without it there is one file and a warning. Figma's export
   never includes the page's background: everything unfilled is transparent. `shot --bg page|#hex` (and
   `exec --shot-bg`) paints one under a PNG or JPG in the CLI with Pillow (`cli_extras.paint_bg`; without Pillow it
-  is refused, not skipped), and `page` reads the page's first visible SOLID `backgrounds` paint in the same
-  script as the export (`shot_code`, no plugin change, so it works with any plugin); a see-through page colour
-  is laid over white. The default stays a transparent PNG: other programs call `shot --raw` for assets.
+  is refused, not skipped; `exec --shot-bg` is checked before the script is sent, and without `--shot` it is
+  refused). `page` reads the page's first visible `backgrounds` paint in the same script as the export
+  (`shot_code`, no plugin change, so it works with any plugin): a SOLID one gives the colour, anything else
+  null, which after an `exec` script is a `⚠ --shot` line and exit 1, not a refusal. A see-through page colour
+  is laid over white. Figma's JPG has no alpha, so for a JPG `--bg` asks for a PNG and encodes the JPG once. The default stays a transparent PNG: other programs call `shot --raw` for assets.
 - **Figma's official skills call `figma.createAutoLayout()`, `node.query()` and `node.set()`** — APIs of their
   MCP server only, not the public Plugin API. Check against the Plugin API typings before porting a recipe.

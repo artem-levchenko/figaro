@@ -2074,7 +2074,11 @@ def test_shot_without_bg_is_byte_identical_and_asks_the_same_script(monkeypatch,
     rc, out, err, calls = cli(monkeypatch, capsys, "shot", "1:2", "-o", str(tmp_path),
                               bridge_reply={"ok": True, "value": [shot(data=data)]})
     assert rc == 0 and (tmp_path / "1-2.png").read_bytes() == data
-    assert calls[0]["code"] == cli_extras.shot_code(["1:2"], {"format": "png"})
+    assert calls[0]["code"] == (
+        "const out = [];for (const id of [\"1:2\"]) {  const nodes = id === 'sel' ? "
+        "figma.currentPage.selection : [await h.resolve(id)];  if (!nodes.length) throw new "
+        "Error('nothing is selected in Figma');  for (const n of nodes) out.push(await h.shot(n, "
+        "{\"format\": \"png\"}));}return out;")
     assert "backgrounds" not in calls[0]["code"]
 
 
@@ -2111,9 +2115,18 @@ def test_shot_bg_keeps_the_content_pixels_and_paints_jpg(tmp_path):
     data = png(10, 10, (200, 30, 30))  # opaque: nothing under it shows
     lines = cli_extras.save_shots([shot(data=data)], tmp_path, bg=(0, 0, 0))
     assert Image.open(tmp_path / "1-2.png").getpixel((3, 3)) == (200, 30, 30)
-    cli_extras.save_shots([shot(data=white_icon_png(), fmt="JPG")], tmp_path, bg=(0, 0, 0))
-    # not a JPG's bytes in, but the painted JPG out: it opens as one
-    assert Image.open(tmp_path / "1-2.jpg").format == "JPEG"
+
+
+def test_shot_bg_jpg_asks_for_a_png_and_encodes_the_jpg_once(monkeypatch, capsys, tmp_path):
+    from PIL import Image
+    rc, out, err, calls = cli(monkeypatch, capsys, "shot", "1:2", "-o", str(tmp_path), "--format", "jpg",
+                              "--bg", "#1e1e1e",
+                              bridge_reply={"ok": True, "value": [shot(data=white_icon_png())]})
+    assert rc == 0 and '"format": "png"' in calls[0]["code"]  # Figma's JPG has no alpha to paint under
+    im = Image.open(tmp_path / "1-2.jpg")
+    assert im.format == "JPEG" and im.size == (20, 20)
+    assert all(abs(a - 30) <= 4 for a in im.getpixel((0, 0))) and im.getpixel((10, 10))[0] > 240
+    assert "1-2.jpg" in out
 
 
 def test_shot_bg_tall_picture_is_painted_then_cut(tmp_path):
@@ -2131,9 +2144,32 @@ def Image_bytes_transparent(w, h):
 
 
 def test_shot_bg_page_without_a_colour_is_refused(tmp_path):
-    with pytest.raises(SystemExit) as e:
+    with pytest.raises(cli_extras.NoBackground, match="no plain colour"):
         cli_extras.save_shots([shot(data=white_icon_png(), bg=None)], tmp_path, bg="page")
-    assert "no plain colour" in str(e.value) and not list(tmp_path.iterdir())
+    assert not list(tmp_path.iterdir())
+
+
+def test_shot_bg_page_null_through_the_cli(monkeypatch, capsys, tmp_path):
+    rc, out, err, calls = cli(monkeypatch, capsys, "shot", "1:2", "-o", str(tmp_path), "--bg", "page",
+                              bridge_reply={"ok": True, "value": [shot(data=white_icon_png(), bg=None)]})
+    assert "no plain colour" in rc and "--bg '#1e1e1e'" in rc and not list(tmp_path.iterdir())
+
+
+def test_shot_bg_page_script_takes_only_the_first_visible_paint():
+    code = cli_extras.shot_code(["1:2"], {"format": "png"}, True)
+    assert "paints.find((x) => x.visible !== false)" in code and "top.type === 'SOLID'" in code
+
+
+def test_shot_bg_page_each_layer_gets_its_own_page_colour(monkeypatch, capsys, tmp_path):
+    from PIL import Image
+    dark = {"r": 0, "g": 0, "b": 0, "a": 1}
+    blue = {"r": 0, "g": 0, "b": 1, "a": 1}
+    value = [shot(node="1:2", data=white_icon_png(), bg=dark), shot(node="9:9", data=white_icon_png(), bg=blue)]
+    rc, out, err, calls = cli(monkeypatch, capsys, "shot", "1:2", "9:9", "-o", str(tmp_path), "--bg", "page",
+                              bridge_reply={"ok": True, "value": value})
+    assert rc == 0
+    assert Image.open(tmp_path / "1-2.png").getpixel((0, 0)) == (0, 0, 0)
+    assert Image.open(tmp_path / "9-9.png").getpixel((0, 0)) == (0, 0, 255)
 
 
 @pytest.mark.parametrize("fmt", ["svg", "pdf"])
@@ -2166,3 +2202,32 @@ def test_exec_shot_bg(monkeypatch, capsys):
     assert rc == 0
     path = next(line.split("  ")[0] for line in out.splitlines() if ".png" in line)
     assert Image.open(path).getpixel((0, 0)) == (16, 32, 48)
+
+
+def test_exec_shot_bg_page(monkeypatch, capsys):
+    from PIL import Image
+    bg = {"r": 0, "g": 0, "b": 1, "a": 1}
+    fake = FakeBridge({"ok": True, "value": "1:2"}, {"ok": True, "value": [shot(data=white_icon_png(), bg=bg)]})
+    rc, out, err, calls = cli(monkeypatch, capsys, "exec", "return '1:2'", "--shot", "--shot-bg", "page",
+                              bridge_reply=fake)
+    assert rc == 0 and "p.backgrounds" in calls[1]["code"]
+    path = next(line.split("  ")[0] for line in out.splitlines() if ".png" in line)
+    assert Image.open(path).getpixel((0, 0)) == (0, 0, 255)
+
+
+def test_exec_shot_bg_page_without_a_colour_is_a_picture_failure(monkeypatch, capsys):
+    fake = FakeBridge({"ok": True, "value": "1:2"}, {"ok": True, "value": [shot(data=white_icon_png(), bg=None)]})
+    rc, out, err, calls = cli(monkeypatch, capsys, "exec", "return '1:2'", "--shot", "--shot-bg", "page",
+                              bridge_reply=fake)
+    assert rc == 1 and len(calls) == 2  # the script ran; only the picture failed
+    assert "⚠ --shot 1:2" in err and "no plain colour" in err and "#1e1e1e" in err
+
+
+def test_exec_shot_bg_refusals_send_nothing(monkeypatch, capsys):
+    rc, out, err, calls = cli(monkeypatch, capsys, "exec", "return 1", "--shot-bg", "#fff")
+    assert rc == 2 and "--shot-bg needs --shot" in err and not calls
+    rc, out, err, calls = cli(monkeypatch, capsys, "exec", "return 1", "--shot", "--shot-bg", "#12")
+    assert rc == 2 and "not a background" in err and not calls
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    rc, out, err, calls = cli(monkeypatch, capsys, "exec", "return 1", "--shot", "--shot-bg", "#fff")
+    assert rc == 2 and "needs Pillow" in err and not calls
