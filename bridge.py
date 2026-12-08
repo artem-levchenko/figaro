@@ -471,8 +471,8 @@ ERROR_HINTS = [
      "was left on their page: the reply's change report lists it, and `figaro undo` takes the script back"),
     ("Removing this node is not allowed",
      "most often a layer that is on no page: it was deleted, and Figma keeps a deleted main component or "
-     "component set while instances still use it, and still returns it by id. Reading it works, changes "
-     "show nowhere and remove() is refused. Detach or delete those instances, or leave it"),
+     "component set while instances still use it, and still returns it by id. Reading it works and changes "
+     "show nowhere. Detach or delete those instances, or leave it"),
     ("Unable to establish connection to Figma",
      "Figma says this after ~10 s for an id this file does not have: a layer from another file "
      "(check -T) or a deleted one. h.node(id) and h.resolve(id) tell you at once"),

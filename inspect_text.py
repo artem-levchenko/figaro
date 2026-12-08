@@ -22,7 +22,7 @@ def header(value):
         out.append(value["url"])
     if value.get("noPage"):
         out.append("⚠ on no page: it was deleted, and Figma keeps it for the instances that use it. "
-                   "Reading it works, changes show nowhere and remove() is refused")
+                   "Reading it works, changes show nowhere and remove() may be refused")
     return out
 
 

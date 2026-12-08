@@ -433,7 +433,7 @@ const kit = () => ({
     const warns = (r) => r.logs.filter((l) => /is on no page/.test(l));
     let r = await exec(env, "const a = await h.node('7:1'); const b = await h.node('7:1'); return [a.id, b.id]");
     check("h.node returns a layer on no page, and warns once", [r.value, warns(r).length], [["7:1", "7:1"], 1]);
-    check("…the warning names the id and what to expect", /7:1 "Old Set" is on no page.*remove\(\) is refused/.test(warns(r)[0]), true);
+    check("…the warning names the id and what to expect", /7:1 "Old Set" is on no page.*remove\(\) may be refused/.test(warns(r)[0]), true);
     r = await exec(env, "await h.resolve('7:1'); await figma.getNodeByIdAsync('7:1'); await figma.getNodeByIdAsync('7:2'); return 1");
     check("resolve and getNodeByIdAsync warn too, once per id", warns(r).map((l) => l.split(" ")[1]), ["7:1", "7:2"]);
     r = await exec(env, "await h.node('1:1'); await h.resolve('1:2'); await figma.getNodeByIdAsync('1:1'); return 1");

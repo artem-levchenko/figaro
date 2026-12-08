@@ -9,7 +9,7 @@ figma.showUI(__html__, { width: UI_WIDTH, height: 70, title: "Figaro Relay", the
 // disk and asks for a re-Run when they differ, because a running plugin keeps
 // the code it started with. Bump it on every change to plugin/ —
 // tests/test_plugin_version.py fails until you do.
-const PLUGIN_VERSION = "2026-12-08.1";
+const PLUGIN_VERSION = "2026-12-08.2";
 
 // What this build can do beyond a plain exec, so the bridge knows which
 // requests it may send (an older build gets `figaro reload` first).
@@ -2625,7 +2625,7 @@ function onNoPage(n) {
   return true;
 }
 const NO_PAGE_TEXT = "is on no page: it was deleted, and Figma keeps it for the instances that use it. " +
-  "Reading it works, changes show nowhere and remove() is refused";
+  "Reading it works, changes show nowhere and remove() may be refused";
 // One printed warning per id per run (the set is renewed as a run starts).
 let NO_PAGE_SEEN = new Set();
 function warnNoPage(n) {

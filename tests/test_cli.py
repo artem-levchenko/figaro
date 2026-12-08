@@ -700,7 +700,7 @@ def test_file_is_for_find_only(monkeypatch, capsys, argv):
 
 def test_inspect_says_a_layer_is_on_no_page():
     text = inspect_text.render(dict(INSPECT, noPage=True))
-    assert "on no page: it was deleted" in text and "remove() is refused" in text
+    assert "on no page: it was deleted" in text and "remove() may be refused" in text
     assert "on no page" not in inspect_text.render(INSPECT)
 
 

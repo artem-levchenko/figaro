@@ -35,7 +35,7 @@ Read the `hint:` in the answer first: the bridge knows most of the cases below.
   rarely minutes. Wait a few seconds and ask again.
 - **A layer on no page** (`"… is on no page"` in the script's log, `figaro inspect` says it, `--json` has
   `noPage: true`) — a deleted component or component set that Figma keeps while instances use it, and returns
-  by id. Reading it works, changes show nowhere and `remove()` fails with `Removing this node is not
+  by id. Reading it works, changes show nowhere, and `remove()` may fail with `Removing this node is not
   allowed`. Detach or delete the instances, or leave it.
 - **A new layer starts on the page the designer has open**, not on the page of the parent you have in mind:
   `figma.create*()` puts it on `figma.currentPage`. `figma.combineAsVariants(comps, parent)` or `group` then
