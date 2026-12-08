@@ -9,14 +9,43 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+## [1.15.0] — 2026-12-08
+
 ### Added
 
+- **`figaro find file name~Button` searches every page of the file** (#13), page by page, and each result names
+  its page. It stops at the script's `--timeout` and at 500 results, and says so. `page` stays the page the
+  designer has open; the other commands refuse `file` and send nothing.
+- **`figaro shot --bg page` puts a picture on its page's colour** (#13): Figma's export never includes the
+  page's background, so white icons and light text on a dark page vanished in a transparent PNG. `--bg '#1e1e1e'`
+  takes any colour, and `exec --shot-bg page` does the same for `--shot`. Without `--bg` the picture stays
+  transparent, byte for byte as before, which is what an exported asset needs. It needs Pillow; a JPG is painted
+  as a PNG and encoded once.
+- **After `--timeout`, the agent learns how its script ended** (#13). The script kept running in Figma, and the
+  bridge dropped its answer. Now `figaro wait` prints whether it finished or failed, after how long, its error
+  and what it changed, and the agent's next script in that file (by its `-A` name) gets one line with the same;
+  the 504's warning says so. Doctor's own checks are never reported this way.
 - **`figaro doctor` says whether library requests answer.** One read-only library call, 10 s at most, gives a
   line: `library: answers (89 ms)`, or `library: no answer in 10 s — imports by key will hang; retry later or
   reload the file`. It never makes `doctor` fail.
 
 ### Changed
 
+- **The change report names the variables a script changed** (#13) and counts the layers that only repainted
+  through them on a line of their own, apart from the script's own changes (`--json` adds `variables`,
+  `repainted`, `ownChanged`, `ownProps`). Under `-R`, a script that may edit variables, in any form, gets the
+  notice that they can't be rolled back.
+- **The hint for a library call that doesn't answer** says what was measured: a hang can be one file's (the
+  same component imported in 40 ms in another file in the same minute), a key that none of the file's libraries
+  publishes can hang instead of failing, a retry minutes later can hang too, and `figaro doctor`'s library line
+  checks only the list of libraries. In a file where every import hung, imports answered again right after the
+  designer inserted a component from the Assets panel, so the hint asks for that before a reload. A component
+  the file already uses needs no import: take it from one of its instances,
+  `(await inst.getMainComponentAsync()).createInstance()`. Import in a short script of its own before a large
+  edit, and don't retry in a loop.
+- **The no-such-node texts say that a layer just made elsewhere** (Figma's MCP server, another person) may not
+  have reached Figma Desktop yet, and the `figma.createAutoLayout()` hint names Figaro's
+  `h.frame(parent, { layout: "V" })`.
 - **A library call that doesn't answer fails in 20 s, not at the script's `--timeout`.** On 2026-11-28
   `figma.importComponentByKeyAsync()` went 25 to 420 s without an answer in two files, even for a component the
   file already used, and 40 minutes later took 89 ms. Now an import by key (`importComponentByKeyAsync`,
@@ -28,6 +57,23 @@ file; the release notes say when it has to be imported again.
 
 ### Fixed
 
+- **`-R` no longer rolls back Figma's own relayout** (#13). A script with `--lib` counted as one that writes
+  whatever its files did, and so did a counter in the script's own nested object (`vars[k].n += 1`); then
+  Figma laying out auto-layout frames during the run was taken for the script's change and undone, with a
+  failure. Now `--lib` code is read like the script (one that may write is named in the message), such counters
+  count as reading, and a run whose only changes are layout properties of auto-layout frames, with no layout
+  written by its code, rolls nothing back and says so.
+- **`-R` rolls nothing back when the designer worked in the file during the script** (#13): they selected
+  another layer or switched the page. The reply says so, and `figaro undo` can still take the script's changes
+  back. A script that works on the selection owns the selected layers' changes, so its own wrong writes there
+  are still rolled back.
+- **The change report no longer lists the layers inside an instance the script made and removed** (#13).
+- **A layer that is on no page is named** (#13): a deleted main component or component set, which Figma keeps
+  while instances use it and still returns by id. `h.node`, `h.resolve` and `getNodeByIdAsync` print a warning
+  once per script, and `inspect` says so (`--json`: `noPage`).
+- **Two more hints** (#13): "Grouped nodes must be in the same page as the parent" (a new layer starts on the
+  page the designer has open: append it to its parent first, don't switch their page) and "Removing this node
+  is not allowed".
 - **A script that changes nothing in the document saves no version.** The automatic checkpoint — before the
   first writing script in a file, then hourly — was decided before the script ran, so one that only set
   `figma.currentPage.selection` saved "Figaro · before changes by …" in a shared library's history. Now the
