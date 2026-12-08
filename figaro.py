@@ -533,6 +533,9 @@ def cmd_wait(args):
         if state.get("ready"):
             for line in _ended_lines(state.get("ended")):
                 print(line)
+            if state.get("ended") and state["ended"].get("rid"):  # said: not again in the next reply
+                _request("GET", "/status?" + "ack=" + _pct(state["ended"]["rid"]) + "&agent=" + _pct(state["ended"].get("agent") or ""),
+                         timeout=10)
             print(f"ready: connected, nothing stuck in \"{state['name']}\"")
             return 0
         if state.get("fail"):  # waiting won't help
@@ -591,6 +594,12 @@ def _file_state(status, resp, target):
                 "tell": RELOAD.format(name)}
     ended = next((f["ended"] for f in picked if isinstance(f.get("ended"), dict)), None)
     return {"ready": True, "name": name, "ended": ended}
+
+
+def _pct(text):
+    """Percent-encoding for a query value (urllib stays unloaded: the CLI loads on every call)."""
+    return "".join(chr(b) if chr(b).isalnum() and b < 128 or chr(b) in "-._" else f"%{b:02X}"
+                   for b in str(text).encode("utf-8"))
 
 
 def _ended_lines(ended):

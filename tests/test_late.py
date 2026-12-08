@@ -90,16 +90,105 @@ def test_the_agents_next_call_gets_one_notice_line_once():
             await answer(plugin, rid, value=1, changes=CHANGES)
             assert await until(lambda: bridge.ABANDONED == {})
             plugin.reply = lambda code: {"text": "ok", "value": 1}
-            # another agent is not told the writer's news
-            r = await c.post("/exec", json={"code": "x", "timeout": 2, "agent": "other"})
-            assert "ran out of time" not in ((await r.json()).get("notice") or "")
+            # the CLI's own quick reads print no notice, so they don't take it; nor does a probe
+            for extra in ({"quick": True}, {"probe": True}):
+                r = await c.post("/exec", json={"code": "x", "timeout": 2, "agent": "writer", **extra})
+                assert "ran out of time" not in ((await r.json()).get("notice") or "")
+            assert "ended" in await file_of(c)
             r = await c.post("/exec", json={"code": "x", "timeout": 2, "agent": "writer"})
             notice = (await r.json())["notice"]
             assert "ran out of time, has ended: finished after" in notice and "+40 ~3" in notice
             assert "\n" not in notice
             r = await c.post("/exec", json={"code": "x", "timeout": 2, "agent": "writer"})
             assert "ran out of time" not in ((await r.json()).get("notice") or "")
-            # `figaro wait` still has the account
-            assert "ended" in await file_of(c)
+            # a script finished after it: old news, `figaro wait` has nothing to say any more
+            assert "ended" not in await file_of(c)
+        await c.close()
+    run(go())
+
+
+def test_another_agents_script_finishing_makes_it_old_news():
+    async def go():
+        c = await make_client()
+        async with FakePlugin(c, reply=lambda code: {"type": "__drop__"}) as plugin:
+            await hello(plugin)
+            _, rid = await time_out(c, plugin, agent="writer")
+            await answer(plugin, rid, value=1)
+            assert await until(lambda: bridge.ABANDONED == {})
+            plugin.reply = lambda code: {"text": "ok", "value": 1}
+            r = await c.post("/exec", json={"code": "x", "timeout": 2, "agent": "other"})
+            assert "ran out of time" not in ((await r.json()).get("notice") or "")
+            assert "ended" not in await file_of(c)
+        await c.close()
+    run(go())
+
+
+def test_the_notice_is_one_line_and_short_for_a_long_multi_line_error():
+    async def go():
+        c = await make_client()
+        async with FakePlugin(c, reply=lambda code: {"type": "__drop__"}) as plugin:
+            await hello(plugin)
+            _, rid = await time_out(c, plugin)
+            await plugin.ws.send_str(json.dumps(
+                {"type": "error", "id": rid, "text": "first\nsecond\n  third " + "y" * 500}))
+            assert await until(lambda: bridge.ENDED)
+            plugin.reply = lambda code: {"text": "ok", "value": 1}
+            r = await c.post("/exec", json={"code": "x", "timeout": 2, "agent": "writer"})
+            notice = (await r.json())["notice"]
+            assert "\n" not in notice and "failed after" in notice and "first second third" in notice
+            assert len(notice.split("; ")[0]) < 400
+        await c.close()
+    run(go())
+
+
+def test_a_probe_that_ran_out_of_time_is_no_agents_script():
+    async def go():
+        c = await make_client()
+        async with FakePlugin(c, reply=lambda code: {"type": "__drop__"}) as plugin:
+            await hello(plugin)
+            _, rid = await time_out(c, plugin, agent="writer")
+            await answer(plugin, rid, value=1)
+            assert await until(lambda: bridge.ABANDONED == {})
+            r = await c.post("/exec", json={"code": "probe", "timeout": 0.2, "probe": True})
+            assert r.status == 504
+            probe = plugin.exec_ids[-1]
+            await answer(plugin, probe, type="error", text="library requests hang")
+            assert await until(lambda: bridge.ABANDONED == {})
+            ended = (await file_of(c))["ended"]  # the real agent's record is still there
+            assert ended["agent"] == "writer" and ended["ok"] is True
+        await c.close()
+    run(go())
+
+
+def test_wait_acknowledging_the_account_keeps_the_next_reply_quiet():
+    async def go():
+        c = await make_client()
+        async with FakePlugin(c, reply=lambda code: {"type": "__drop__"}) as plugin:
+            await hello(plugin)
+            _, rid = await time_out(c, plugin, agent="my agent")
+            await answer(plugin, rid, value=1)
+            assert await until(lambda: bridge.ABANDONED == {})
+            # another name acknowledging changes nothing
+            await c.get("/status", params={"ack": rid[:8], "agent": "other"})
+            assert bridge.ENDED and not next(iter(bridge.ENDED.values()))["told"]
+            await c.get("/status", params={"ack": rid[:8], "agent": "my agent"})
+            plugin.reply = lambda code: {"text": "ok", "value": 1}
+            r = await c.post("/exec", json={"code": "x", "timeout": 2, "agent": "my agent"})
+            assert "ran out of time" not in ((await r.json()).get("notice") or "")
+        await c.close()
+    run(go())
+
+
+def test_old_accounts_expire_with_their_files(monkeypatch):
+    async def go():
+        c = await make_client()
+        async with FakePlugin(c, reply=lambda code: {"type": "__drop__"}) as plugin:
+            await hello(plugin)
+            _, rid = await time_out(c, plugin)
+            await answer(plugin, rid, value=1)
+            assert await until(lambda: bridge.ENDED)
+            monkeypatch.setattr(bridge, "ENDED_KEEP", -1)
+            await c.get("/status")
+            assert bridge.ENDED == {}
         await c.close()
     run(go())

@@ -1053,7 +1053,10 @@ def _remember_late(orphan, m, mtype):
     """Keep how a script that ran out of time ended, once its answer comes: the client got
     a 504 long ago, and `figaro wait` and the agent's next call tell it from this. The latest
     one per file, trimmed (the error, the change report's layers)."""
+    if not orphan.get("board", True):  # doctor's probes and the like: no agent's script
+        return
     key = orphan.get("doc") or orphan.get("conn")
+    _expire_ended()
     ok = mtype == "result"
     rec = {"rid": orphan.get("rid"), "agent": orphan.get("agent"), "ok": ok,
            "ran_s": max(0, int(time.time() - orphan["t0"])), "at": time.time(), "told": False}
@@ -1082,13 +1085,17 @@ def _remember_late(orphan, m, mtype):
     ENDED[key] = rec
 
 
+def _expire_ended():
+    """Forget accounts past ENDED_KEEP, also those of files that are gone."""
+    for doc, rec in list(ENDED.items()):
+        if time.time() - rec["at"] > ENDED_KEEP:
+            ENDED.pop(doc, None)
+
+
 def _ended(doc):
     """The account of the file's latest late script, while it is on offer."""
-    rec = ENDED.get(doc)
-    if rec and time.time() - rec["at"] > ENDED_KEEP:
-        ENDED.pop(doc, None)
-        return None
-    return rec
+    _expire_ended()
+    return ENDED.get(doc)
 
 
 def _ended_public(rec):
@@ -1099,14 +1106,23 @@ def _ended_public(rec):
 
 
 def _ended_notice(entry):
-    """One line for the agent whose script ran out of time, in its next call on the file, once."""
-    if not entry.get("board", True):
+    """One line for the agent whose script ran out of time, in its next call on the file, once.
+
+    Only a call the CLI prints the notice of counts: not a probe, and not a quick read, which the
+    CLI also makes for itself (a pin's layer, hidden layers). The account is old news once such a
+    script has finished in the file, so it is dropped then, told or not."""
+    if not entry.get("board", True) or entry.get("quick"):
         return None
-    rec = _ended(entry.get("doc") or _doc_key(entry.get("conn")))
-    if not rec or rec["told"] or rec.get("agent") != entry.get("agent"):
+    doc = entry.get("doc") or _doc_key(entry.get("conn"))
+    rec = _ended(doc)
+    if not rec:
         return None
-    rec["told"] = True
-    how = f"finished after {rec['ran_s']} s" if rec["ok"] else f"failed after {rec['ran_s']} s: {rec.get('error')}"
+    ENDED.pop(doc, None)
+    if rec["told"] or rec.get("agent") != entry.get("agent"):
+        return None
+    err = " ".join(str(rec.get("error") or "").split())
+    err = err if len(err) <= 200 else err[:200] + "…"
+    how = f"finished after {rec['ran_s']} s" if rec["ok"] else f"failed after {rec['ran_s']} s: {err}"
     c = rec.get("changes")
     parts = []
     if isinstance(c, dict):
@@ -1133,6 +1149,7 @@ def _abandon(rid, conn_id, timeout, target_ws):
     # may be routed through another tab on the same file.
     ABANDONED[rid] = {"conn": conn_id,
                       "rid": rid,
+                      "board": entry.get("board", True),
                       "doc": _doc_key(conn_id),
                       "t0": entry.get("t0", time.time()),
                       "timeout": timeout,
@@ -1179,6 +1196,7 @@ async def _dispatch(target_ws, conn_id, code, timeout, force, meta=None,
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
     # doc, mtype and agent: the window's Stop finds an agent's running script by them
     PENDING[rid] = {"future": fut, "logs": [], "t0": time.time(), "conn": conn_id,
+                    "quick": bool((fields or {}).get("quick")),
                     "doc": doc, "mtype": mtype, "agent": (fields or {}).get("agent"),
                     "board": board, "value_only": value_only}
 
@@ -1432,6 +1450,14 @@ def _files_payload():
 
 
 async def status_handler(request: web.Request) -> web.Response:
+    # `figaro wait` printed an account: `?ack=<rid>&agent=<name>` tells the bridge, so that the
+    # agent's next reply doesn't say it again. An older bridge ignores both.
+    ack = request.query.get("ack")
+    if ack:
+        who = request.query.get("agent") or None
+        for rec in ENDED.values():
+            if (rec.get("rid") or "")[:8] == ack[:8] and rec.get("agent") == who:
+                rec["told"] = True
     files = _files_payload()
     return web.json_response({
         "version": VERSION,

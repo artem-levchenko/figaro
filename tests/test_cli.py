@@ -2266,7 +2266,17 @@ def test_exec_shot_bg_refusals_send_nothing(monkeypatch, capsys):
 def test_wait_prints_how_the_late_script_ended(monkeypatch, capsys, quick_wait):
     done = {"ok": True, "agent": "writer", "ran_s": 412, "ago_s": 9, "rid": "r1",
             "changes": {"created": 40, "changed": 3, "top": [{"name": "Card", "url": "https://x/1"}]}}
-    rc, out, err, _ = cli(monkeypatch, capsys, "wait", "-T", URL, bridge_reply=status_of(window(ended=done)))
+    class Paths(FakeBridge):
+        paths = []
+
+        def __call__(self, method, path, payload=None, **kw):
+            self.paths.append(path)
+            return super().__call__(method, path, payload, **kw)
+    seen = Paths(status_of(window(ended=dict(done, agent="my agent", rid="ab12cd34"))))
+    rc, out, err, calls = cli(monkeypatch, capsys, "wait", "-T", URL, bridge_reply=seen)
+    assert rc == 0 and seen.paths == ["/status", "/status?ack=ab12cd34&agent=my%20agent"]
+    rc, out, err, calls = cli(monkeypatch, capsys, "wait", "-T", URL,
+                              bridge_reply=status_of(window(ended=done)))
     assert rc == 0
     lines = out.splitlines()
     assert lines[0] == "the script of writer that ran out of time has ended: finished after 412 s, 9 s ago"

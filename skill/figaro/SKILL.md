@@ -197,8 +197,9 @@ JS
   it again: ask the user what to do.
 - **504** — the script ran out of time and may still be running and writing. Say so to the user in the
   first line of your answer. `figaro wait -T …` returns once it has ended and prints how it ended: finished or
-  failed, after how many seconds, its error, what it changed. Your next call in that file says the same in
-  one `⚠` line, once. A script stuck where Figma can't answer (a layer method, a long `for … of` without
+  failed, after how many seconds, its error, what it changed. Your next script in that file says the same in
+  one `⚠` line, once (it goes by your `-A` name: calls without one share a single identity, so give
+  every agent its own; `figaro wait` having printed it, the line is skipped). A script stuck where Figma can't answer (a layer method, a long `for … of` without
   `h.ck()`) ends only when Figma gets to it: until then there is nothing to read. Look at the file before you
   run anything again (`pitfalls.md`).
 - **"Figma isn't answering"** (from `figaro wait`; the file is red in the plugin's window): a script there

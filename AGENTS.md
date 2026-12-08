@@ -127,7 +127,8 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   kept in `skipped-release` next to the token), `ERROR_HINTS`.
   A script that ran out of time and answers later is not dropped: `_remember_late` keeps its answer (`ENDED`, the
   latest per file, trimmed, `ENDED_KEEP` an hour), `/status` has it as the file's `ended`, `figaro wait` prints it
-  once the script is over, and the same agent's next reply carries one `notice` line (`_ended_notice`). An older
+  once the script is over, and the next non-quick reply to the same `-A` name (calls without one share one name) carries one `notice` line (`_ended_notice`: never on a probe or a quick read, the CLI's own
+  lookups print no notice; once a script has finished after it the account is dropped; `figaro wait` acks it with `GET /status?ack=<rid>&agent=<name>`). An older
   bridge sends no `ended`, and `figaro wait` then behaves as before.
 - `bridge_board.py` — what every plugin window shows (the `board`: each file's agents — at work from their
   first script until five quiet minutes or `figaro done`, its note, a failed last script, the user's Stop —
