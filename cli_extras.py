@@ -509,8 +509,77 @@ def each_layer(ids, value):
             "return out;")
 
 
-def shot_code(ids, opts):
-    return each_layer(ids, f"await h.shot(n, {json.dumps(opts)})")
+def shot_code(ids, opts, page_bg=False):
+    if not page_bg:
+        return each_layer(ids, f"await h.shot(n, {json.dumps(opts)})")
+    # --bg page: the picture, plus the colour of the layer's page, read in the same script. Figma's
+    # export never includes the page's background, so the CLI paints it under the picture.
+    return each_layer(ids, "await (async () => {"
+                      f" const s = await h.shot(n, {json.dumps(opts)});"
+                      " let p = n; while (p && p.type !== 'PAGE') p = p.parent;"
+                      " const paints = (p && p.backgrounds) || [];"
+                      " const fill = Array.isArray(paints)"
+                      " ? paints.find((x) => x.type === 'SOLID' && x.visible !== false) : null;"
+                      " s.bg = fill ? {r: fill.color.r, g: fill.color.g, b: fill.color.b,"
+                      " a: fill.opacity == null ? 1 : fill.opacity} : null;"
+                      " s.page = p ? p.name : null;"
+                      " return s; })()")
+
+
+_HEX = re.compile(r"#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\Z")
+
+
+def bg_value(text):
+    """argparse type of --bg: `page` or a hex colour (#1e1e1e, #fff) -> 'page' | (r, g, b)."""
+    text = str(text).strip()
+    if text.lower() == "page":
+        return "page"
+    m = _HEX.match(text)
+    if not m:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a background: use `page` (the layer's page colour) or a hex colour "
+            "like #1e1e1e or #fff")
+    h = m.group(1)
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def check_bg(bg, fmt):
+    """Exit with a clear message when --bg can't be done: SVG and PDF are vectors, and the
+    painting needs Pillow."""
+    if bg is None:
+        return
+    if fmt not in ("png", "jpg"):
+        sys.exit(f"figaro: --bg works on PNG and JPG pictures, not {fmt.upper()}: a vector file "
+                 "has no background to paint (leave --bg out, or use --format png)")
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        sys.exit("figaro: --bg needs Pillow to paint the background: venv/bin/pip install -r requirements.txt")
+
+
+def paint_bg(data, ext, rgb, icc=True):
+    """The picture over an opaque background of `rgb`: PNG or JPG bytes in, the same format out."""
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None  # Figma's own export, not a stranger's file
+    im = Image.open(io.BytesIO(data))
+    im.load()
+    extra = {"icc_profile": im.info["icc_profile"]} if icc and im.info.get("icc_profile") else {}
+    top = im.convert("RGBA")
+    out = Image.alpha_composite(Image.new("RGBA", top.size, rgb + (255,)), top).convert("RGB")
+    buf = io.BytesIO()
+    if ext == "jpg":
+        out.save(buf, "JPEG", quality=90, **extra)
+    else:
+        out.save(buf, "PNG", **extra)
+    return buf.getvalue()
+
+
+def page_rgb(bg):
+    """The page colour a shot carries ({r, g, b, a} in 0..1), over white when it is see-through."""
+    a = min(1.0, max(0.0, float(bg.get("a", 1))))
+    return tuple(round((min(1.0, max(0.0, float(bg[k]))) * a + (1 - a)) * 255) for k in "rgb")
 
 
 def shot_opts(args):
@@ -524,13 +593,18 @@ def shot_opts(args):
 
 
 def cmd_shot(args):
-    status, resp = CLI._exec(shot_code(args.node_ids, shot_opts(args)), args.timeout, quick=True)
+    bg = getattr(args, "bg", None)
+    if bg is not None and args.raw:
+        sys.exit("figaro: --bg paints the saved picture; --raw prints Figma's export as it is")
+    check_bg(bg, args.format)
+    status, resp = CLI._exec(shot_code(args.node_ids, shot_opts(args), bg == "page"),
+                             args.timeout, quick=True)
     if args.raw or not resp.get("ok"):
         return CLI._emit(resp, raw=args.raw)
     report(resp)
     empties = []
     try:
-        lines = save_shots(resp.get("value") or [], args.out, args.tile, empties)
+        lines = save_shots(resp.get("value") or [], args.out, args.tile, empties, bg)
     except OSError as e:
         sys.exit(f"figaro: can't save the pictures in {e.filename or args.out}: {e.strerror or e}")
     for line in lines:
@@ -546,12 +620,15 @@ def shot_after(args, resp):
         say("  ⚠ --shot: nothing to shoot — the script returned no id and created nothing; "
             "give one: --shot <id>")
         return 1
-    status, shot = CLI._exec(shot_code([target], {"format": "png"}), args.timeout, quick=True)
+    bg = getattr(args, "shot_bg", None)
+    check_bg(bg, "png")
+    status, shot = CLI._exec(shot_code([target], {"format": "png"}, bg == "page"),
+                             args.timeout, quick=True)
     if not shot.get("ok"):
         say(f"  ⚠ --shot {target}: {shot.get('error')}")
         return 1
     empties = []
-    for line in save_shots(shot.get("value") or [], None, TILE, empties):
+    for line in save_shots(shot.get("value") or [], None, TILE, empties, bg):
         print(line)
     if empties:  # the script has run; the picture shows nothing
         say(f"  ⚠ --shot {target}: {empties[0]}")
@@ -579,12 +656,21 @@ def made_by(resp):
     return None
 
 
-def save_shots(shots, out_dir=None, tile=TILE, empties=None):
+def save_shots(shots, out_dir=None, tile=TILE, empties=None, bg=None):
     """Write each shot to a file, a tall one in parts; lines to print. A picture that shows nothing
-    gets `no picture: <reason>` before its path, and its reason goes into `empties`."""
+    gets `no picture: <reason>` before its path, and its reason goes into `empties`. `bg`: `page`
+    or (r, g, b), painted under a PNG or JPG; the default leaves Figma's export as it is."""
     lines = []
+    if bg == "page":  # before any file is written: a page without a colour fails the whole call
+        for s in shots:
+            if not s.get("bg"):
+                sys.exit(f"figaro: --bg page: the page of {s.get('id')} has no plain colour as its "
+                         "background (Figma reports none); give the colour: --bg '#1e1e1e'")
     for s in shots:
         data = base64.b64decode(s["data"])
+        if bg is not None and s.get("format") in ("PNG", "JPG"):
+            data = paint_bg(data, EXT.get(s.get("format"), "png"),
+                            page_rgb(s["bg"]) if bg == "page" else bg)
         folder = Path(out_dir).expanduser() if out_dir else SHOTS / _safe(s.get("fileKey") or s.get("file") or "file")
         folder.mkdir(parents=True, exist_ok=True)
         stem, ext = _safe(s["id"]), EXT.get(s.get("format"), "png")
@@ -974,6 +1060,9 @@ def add_exec_flags(p):
                         "lib.<name>; sent to the plugin once, then by its hash (env FIGARO_LIB)")
     p.add_argument("--shot", nargs="?", const="auto", metavar="ID",
                    help="a picture after the script: of ID, else of what it returned or created")
+    p.add_argument("--shot-bg", type=bg_value, metavar="page|#HEX",
+                   help="paint a background under the --shot picture: `page` (the layer's page "
+                        "colour) or a hex colour; needs Pillow")
     p.add_argument("--image", action="append", metavar="NAME=FILE",
                    help="a PNG, JPEG or GIF the script fills a layer with: h.image(node, \"NAME\"); "
                         "repeatable, up to 30 MB together")
@@ -996,6 +1085,10 @@ def add_parsers(sub, common):
     p.add_argument("--width", type=int, help="picture width in px")
     p.add_argument("--format", choices=["png", "jpg", "svg", "pdf"], default="png")
     p.add_argument("--svg-text", action="store_true", help="SVG: keep text as <text>, not outlines")
+    p.add_argument("--bg", type=bg_value, metavar="page|#HEX",
+                   help="PNG and JPG: paint a background under the picture, so light content on a dark "
+                        "page stays visible: `page` (the layer's page colour) or a hex colour. "
+                        "Default: transparent, as Figma exports it. Needs Pillow")
     p.add_argument("--absolute", action="store_true",
                    help="exactly the layer's size, even if children or effects stick out of it")
     p.add_argument("--tile", type=above_zero, default=TILE,

@@ -53,6 +53,9 @@ The references next to this file — read each one when you reach its step:
    the first layer it created. A fix of a layer that already exists creates nothing, so return its id or
    pass `--shot <layer>`. Open the PNG: spacing, alignment, cut-off text and fonts show only in a picture.
    A separate `figaro shot` costs a whole extra step; keep it for looking without changing anything.
+   When you look at a picture to check a design, add `--bg page` (`--shot-bg page` on `exec --shot`): Figma
+   exports no page background, so white icons and light text on a dark page vanish in a transparent PNG.
+   For an asset you export, leave it out: the picture stays transparent.
    Numbers (sizes, spacing) come from `inspect` or an `-R` script. If you can't open images, say so and
    ask the user to look.
 5. **Fix in place.** Don't rebuild what is already right.
@@ -67,7 +70,7 @@ The references next to this file — read each one when you reach its step:
 | Command | What it does |
 |---|---|
 | `figaro inspect <layer> [--depth N]` | everything about a layer: auto-layout, sizes, padding, radii, fills with style and variable names, texts with their styles and segments, instances with their component and properties; at the end, the keys of the components, styles and variables it uses. `--json` or `-o file.json` for data. **Of a component set** it prints the variant axes, one variant in full (the base: the one with every property's default) and, for the others, only what differs from it, each change with the variants that have it (`Size=S`, `Kind=failed; Kind=alarm`); it does not compare a vector's path, only its size and paints, and says what was not read (`--depth`); see `references/craft.md`, "Reading a component set". `--json` adds a `variants` key |
-| `figaro shot <layer>… [--width N] [--format svg] [--absolute]` | a picture in `/tmp/figaro/shots/<file key>/`; prints the path — open the PNG to see it. For looking without changing anything, and for what `exec --shot` doesn't do (several layers, `--width`, `--format`, `--absolute`); the picture of what a script just built or fixed comes from `exec --shot`, in the same call (section 4). A tall layer comes in parts `-p1`, `-p2`…; SVG turns text into outlines, `--svg-text` keeps it text; `--absolute` exports exactly the layer's size when children or effects overflow it, for a picture reused in another mockup |
+| `figaro shot <layer>… [--width N] [--format svg] [--absolute] [--bg page\|#hex]` | a picture in `/tmp/figaro/shots/<file key>/`; prints the path — open the PNG to see it. For looking without changing anything, and for what `exec --shot` doesn't do (several layers, `--width`, `--format`, `--absolute`); the picture of what a script just built or fixed comes from `exec --shot`, in the same call (section 4). A tall layer comes in parts `-p1`, `-p2`…; SVG turns text into outlines, `--svg-text` keeps it text; `--absolute` exports exactly the layer's size when children or effects overflow it, for a picture reused in another mockup; `--bg page` (the layer's page colour) or `--bg #1e1e1e` paints an opaque background under a PNG or JPG, so light content on a dark page stays visible when you look at it (needs Pillow; not for SVG or PDF; without `--bg` the picture is transparent, as Figma exports it, which is what an exported asset needs). A page whose background is not a plain colour fails: give the hex |
 | `figaro tree <layer> [--depth 2] [--layout]` | the layer tree: name, type, id, size; `--layout` adds auto-layout |
 | `figaro find <layer> name=X` · `name~X` · `type=INSTANCE` · `text~X` | search inside a layer; `--hidden` includes layers hidden in instances |
 | `figaro sel` | what the user has selected, with links |
@@ -145,7 +148,8 @@ JS
   pass `--shot <layer>`, or the CLI warns `⚠ --shot: nothing to shoot`. A `⚠ --shot` line and exit code 1
   (3: a picture that shows nothing) mean only the picture failed: the script has already run and its report
   is above, so don't run it again; take the picture with `figaro shot <layer>`. It is one PNG of one layer;
-  for several layers, `--width`, `--format svg` or `--absolute` use `figaro shot`.
+  for several layers, `--width`, `--format svg` or `--absolute` use `figaro shot`. `--shot-bg page` (or a hex)
+  paints a background under that picture, as `figaro shot --bg` does.
 - `--image NAME=FILE` — a picture for the script to fill a layer with (repeatable): `h.image(node, "NAME",
   "fit")` (`helpers.md`). The same checks as `figaro image`. Without it a script has no way to read a file
   from your disk: it runs in Figma, not on your machine.

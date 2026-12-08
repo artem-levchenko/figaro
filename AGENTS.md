@@ -452,6 +452,11 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   An export also takes in what sticks out of the layer (a shadow, an outside stroke, the children of a frame
   that doesn't clip: a 200×100 card with a shadow gives 248×148), and a text layer comes out cut to its
   letters; `useAbsoluteBounds` (`--absolute`) gives the layer's own box in PNG, JPG, SVG and PDF alike.
-  Cutting tall pictures into parts needs Pillow; without it there is one file and a warning.
+  Cutting tall pictures into parts needs Pillow; without it there is one file and a warning. Figma's export
+  never includes the page's background: everything unfilled is transparent. `shot --bg page|#hex` (and
+  `exec --shot-bg`) paints one under a PNG or JPG in the CLI with Pillow (`cli_extras.paint_bg`; without Pillow it
+  is refused, not skipped), and `page` reads the page's first visible SOLID `backgrounds` paint in the same
+  script as the export (`shot_code`, no plugin change, so it works with any plugin); a see-through page colour
+  is laid over white. The default stays a transparent PNG: other programs call `shot --raw` for assets.
 - **Figma's official skills call `figma.createAutoLayout()`, `node.query()` and `node.set()`** — APIs of their
   MCP server only, not the public Plugin API. Check against the Plugin API typings before porting a recipe.

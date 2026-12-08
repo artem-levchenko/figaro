@@ -302,7 +302,8 @@ picks the file by its link, its key or a part of its name.
 ```text
 Look
   figaro inspect <layer>          everything about a layer; --json for data
-  figaro shot <layer>…            a PNG of each layer, tall ones in parts; --format svg; --absolute for the layer's exact size
+  figaro shot <layer>…            a PNG of each layer, tall ones in parts; --format svg; --absolute for the layer's exact size;
+                                  --bg page (or --bg '#1e1e1e') paints a background under a PNG or JPG
   figaro tree <layer>             the layer tree; --layout adds auto-layout
   figaro find <layer> name~Card   search by name=, name~, type=, text= and text~
   figaro sel                      what you have selected, with links
@@ -374,7 +375,7 @@ JS
   back and the call fails. What Figma or a person changes while code that
   only reads runs is left alone, and reported if it came while the script ran.
 - `--shot` takes a picture of what the script returned or created, in the same
-  call.
+  call; `--shot-bg page` (or a hex colour) paints a background under it.
 - An error comes back with the line of your script that threw and, for known
   problems, a `hint:`.
 - The helpers are described in
