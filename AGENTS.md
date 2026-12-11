@@ -487,7 +487,10 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   the steps it took back. Figma may fire one event for several steps (a script that calls `commitUndo` between
   selections): one such step past the count, or past `SELECTION_STEPS_MAX`, stops the undo with `more`, which
   keeps the script and lets the next `undo` take back up to `SELECTION_STEPS_MAX`; with no event since the
-  script, such a step is older than it, and the undo answers `NOOP_UNDO`. A step that changes nothing at all means Figma's history no longer has the
+  script, such a step is older than it, and the undo answers `NOOP_UNDO`. Left as it is: when Figma's history has
+  lost the script's step and the clicks were counted right, an older selection step reads as `more` too, and the
+  next undo may take back up to `SELECTION_STEPS_MAX` older selection steps before it meets another's step
+  (`foreign`). A step that changes nothing at all means Figma's history no longer has the
   script's step: the trace keeps what the script left in the properties it changed (`valuesOf`, up to
   `VALUES_LAYERS` layers; a long value as its length and a hash), and an undo after which none of them is
   different (`valuesMoved`), no layer it made is gone and none it removed is back answers `NOOP_UNDO` and keeps
