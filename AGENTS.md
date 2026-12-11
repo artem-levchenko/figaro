@@ -482,7 +482,12 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   uncommitted (`-R`) goes with the step before it. A version saved meanwhile, a `-R` read, a `shot`, a moved
   view and a layer on another page leave the stack as it was. So `undo` and `-R` count those events since the
   script (`PICKS`, `onPick`) and take back at most as many steps that changed only the selection or the page
-  (`pickKey`) before the script's. A step that changes nothing at all means Figma's history no longer has the
+  (`pickKey`) before the script's. What revertSteps's own undo puts back fires the events too, so they are not
+  counted while it runs (`PICKS.paused`), and an undo that keeps the script in HISTORY moves its `picksAtEnd` past
+  the steps it took back. Figma may fire one event for several steps (a script that calls `commitUndo` between
+  selections): one such step past the count, or past `SELECTION_STEPS_MAX`, stops the undo with `more`, which
+  keeps the script and lets the next `undo` take back up to `SELECTION_STEPS_MAX`; with no event since the
+  script, such a step is older than it, and the undo answers `NOOP_UNDO`. A step that changes nothing at all means Figma's history no longer has the
   script's step: the trace keeps what the script left in the properties it changed (`valuesOf`, up to
   `VALUES_LAYERS` layers; a long value as its length and a hash), and an undo after which none of them is
   different (`valuesMoved`), no layer it made is gone and none it removed is back answers `NOOP_UNDO` and keeps

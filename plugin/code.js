@@ -9,7 +9,7 @@ figma.showUI(__html__, { width: UI_WIDTH, height: 70, title: "Figaro Relay", the
 // disk and asks for a re-Run when they differ, because a running plugin keeps
 // the code it started with. Bump it on every change to plugin/ —
 // tests/test_plugin_version.py fails until you do.
-const PLUGIN_VERSION = "2026-12-11.1";
+const PLUGIN_VERSION = "2026-12-11.2";
 
 // What this build can do beyond a plain exec, so the bridge knows which
 // requests it may send (an older build gets `figaro reload` first).
@@ -899,11 +899,12 @@ const RUNS = new Map();  // id -> run: scripts and undos in flight, until Figma 
 const HISTORY = [];      // runs that changed the file, newest last — what `undo` walks back
 const OUTSIDE = { local: 0, remote: 0, recent: [] };  // changes made while no run was open
 // Changes of the selection and switches of the page, ever: each is a Cmd+Z step of its own in Figma,
-// which `undo` may meet before a script's step. Never reported in documentchange.
-const PICKS = { count: 0 };
+// which `undo` may meet before a script's step. Never reported in documentchange. Not counted while
+// revertSteps runs: what its own undo puts back is no new step.
+const PICKS = { count: 0, paused: 0 };
 
 function onPick() {
-  PICKS.count++;
+  if (!PICKS.paused) PICKS.count++;
 }
 
 // Variable edits never reach documentchange, and neither does removing a
@@ -2307,9 +2308,11 @@ async function finishRun(run) {
       if (back.foreign) {
         out.error = "read-only: " + own + " changed in the file during the script, and the undo meant to " +
           "roll that back " + FOREIGN_UNDO;
-      } else if (back.noop) {
+      } else if (back.noop || back.more) {
         out.error = "read-only: the script changed " + own + ", and the undo meant to roll that back did not: " +
-          NOOP_UNDO + ". " + NOOP_FIX.replace("Its changes", "The changes above");
+          (back.more ? skippedText(back, "") + moreThan(back) + ", and stopped before the script's step" : NOOP_UNDO) +
+          ". " +
+          NOOP_FIX.replace("Its changes", "The changes above");
       } else {
         out.fields.rolledBack = true;
         out.error = "read-only: the script changed " + own + " — rolled back" + leftNote(back, trace) +
@@ -2795,10 +2798,20 @@ async function undoLast(msg) {
   const run = startRun(msg.id, { agent: msg.agent });
   run.quiet = true;  // the reversal is not news
   const trace = top.trace || traceOf(run);
-  const back = await revertSteps(run, trace, PICKS.count - (top.picksAtEnd === undefined ? PICKS.count : top.picksAtEnd));
+  const picks = top.more ? SELECTION_STEPS_MAX
+    : PICKS.count - (top.picksAtEnd === undefined ? PICKS.count : top.picksAtEnd);
+  const back = await revertSteps(run, trace, picks);
   RUNS.delete(run.id);
-  // The step stays in the list: another `undo` answers the same, rather than reverting an older script.
+  // The step stays in the list, less the selection steps taken back: another `undo` goes on from there,
+  // rather than reverting an older script.
+  if (back.more) {
+    top.more = true;
+    throw new Error("undo: " + skippedText(back, "") + moreThan(back) + ", and stopped: the script of " + who +
+      " (" + when + ") is not undone yet, and its changes are still there. Run undo again to take back up to " +
+      SELECTION_STEPS_MAX + " more and then the script, and check with inspect that its changes are gone");
+  }
   if (back.noop) {
+    top.picksAtEnd = (top.picksAtEnd === undefined ? PICKS.count : top.picksAtEnd) + back.skipped;
     throw new Error("undo: " + skippedText(back, "then ") + NOOP_UNDO + " — the script of " + who + " (" + when +
       ") is not undone. " + NOOP_FIX);
   }
@@ -2825,7 +2838,10 @@ async function undoLast(msg) {
 // page switches since it (`picks`, counted by the events), each a step that
 // changes nothing in the document: a step that changed only the selection or
 // the page is taken back and the next one tried, as many as were counted and
-// at most SELECTION_STEPS_MAX.
+// at most SELECTION_STEPS_MAX. Figma may fire one event for several such
+// steps: one more of them past the count stops the undo with `more`, and the
+// next `undo` may take back up to SELECTION_STEPS_MAX. With no event since
+// the script, such a step is older than the script, and it is `noop`.
 const UNDO_STEPS_MAX = 20;
 const SELECTION_STEPS_MAX = 50;
 const TRACE_MAX = 500;
@@ -2842,6 +2858,10 @@ function skippedText(back, then) {
   if (!back.skipped) return "";
   return "Figma's undo took back " + back.skipped + " selection or page change" + (back.skipped > 1 ? "s" : "") +
     " made in Figma after the script, " + then;
+}
+
+function moreThan(back) {
+  return back.skipped > SELECTION_STEPS_MAX ? "more than " + SELECTION_STEPS_MAX + " at a time" : "more than Figaro counted";
 }
 
 // The page on show and what is selected on it: an undo of a selection step changes it.
@@ -2954,34 +2974,41 @@ async function revertSteps(run, trace, picks) {
   let steps = 0;
   let skipped = 0;  // selection and page steps taken back on the way
   const result = (extra) => Object.assign({ steps: steps - skipped, skipped, left }, extra);
-  for (;;) {
-    const view = pickKey();
-    run.seen = new Set();
-    figma.triggerUndo();
-    steps++;
-    await settle(run);
-    const was = left;
-    left = traceLeft(trace);
-    // what this step did to the script's layers; a value compares with the script's end, so it says
-    // only whether the first step took anything back
-    const touched = left < was || Array.from(run.seen).some((id) => mine.has(id));
-    if (steps === skipped + 1) {
-      const moved = values.length ? valuesMoved(values) : 0;
-      if (!touched && moved === 0 && run.seen.size === 0) {
-        // Nothing to check by but Figma's report, which a background window may bring late.
-        if (!checkable) await wait(3 * FLUSH_MS);
-        const now = pickKey();
-        if (run.seen.size === 0 && view !== null && now !== view && skipped < Math.min(picks || 0, SELECTION_STEPS_MAX)) {
-          skipped++;
-          continue;
+  PICKS.paused++;
+  try {
+    for (;;) {
+      const view = pickKey();
+      run.seen = new Set();
+      figma.triggerUndo();
+      steps++;
+      await settle(run);
+      const was = left;
+      left = traceLeft(trace);
+      // what this step did to the script's layers; a value compares with the script's end, so it says
+      // only whether the first step took anything back
+      const touched = left < was || Array.from(run.seen).some((id) => mine.has(id));
+      if (steps === skipped + 1) {
+        const moved = values.length ? valuesMoved(values) : 0;
+        if (!touched && moved === 0 && run.seen.size === 0) {
+          // Nothing to check by but Figma's report, which a background window may bring late.
+          if (!checkable) await wait(3 * FLUSH_MS);
+          const now = pickKey();
+          if (run.seen.size === 0 && view !== null && now !== view) {
+            skipped++;
+            if (skipped <= Math.min(picks || 0, SELECTION_STEPS_MAX)) continue;
+            if (picks > 0) return result({ more: true });
+            skipped--;  // older than the script: not one of those counted
+          }
+          if (run.seen.size === 0) return result(checkable ? { noop: true } : { unseen: true });
         }
-        if (run.seen.size === 0) return result(checkable ? { noop: true } : { unseen: true });
+        const late = Array.from(run.seen).some((id) => mine.has(id));
+        if (!touched && !late && moved === 0 && mine.size > 0 && !trace.styles) return result({ foreign: true });
+        if (!touched && !late) return result();
       }
-      const late = Array.from(run.seen).some((id) => mine.has(id));
-      if (!touched && !late && moved === 0 && mine.size > 0 && !trace.styles) return result({ foreign: true });
-      if (!touched && !late) return result();
+      if (left === 0 || steps >= UNDO_STEPS_MAX + skipped || !touched) return result();
     }
-    if (left === 0 || steps >= UNDO_STEPS_MAX + skipped || !touched) return result();
+  } finally {
+    PICKS.paused--;
   }
 }
 

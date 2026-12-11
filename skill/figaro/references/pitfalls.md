@@ -263,6 +263,10 @@ order. If you write it by hand:
 - **`first took back N selection or page changes made in Figma after the script`** — the designer selected
   layers or opened another page after your script; `undo` took those steps back before the script's, so their
   selection and page jumped back to what they were then. Nothing else of theirs changed.
+- **`undo: Figma's undo took back N selection or page changes … more than Figaro counted, and stopped`** (or
+  `more than 50 at a time`) — there were more of those steps than Figaro could count, and the script is not
+  undone yet: its changes are still there. Run `undo` once more: it takes back up to 50 more and then the
+  script. Check with `inspect` afterwards.
 - **`undo: Figma's undo changed nothing in the file … is not undone`** — Figma's undo history no longer had the
   script's step, and nothing changed: its changes are still in the file. Don't run `undo` again; write the old
   values back with a script (read them from your notes or an earlier `inspect`), or ask the user to restore a

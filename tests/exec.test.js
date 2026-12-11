@@ -195,12 +195,13 @@ function makeFigma() {
   };
   const fire = (event) => { for (const fn of (others[event] || []).slice()) fn({}); };
   // The designer selects layers, or switches to another page: Figma keeps it as a Cmd+Z step of its own,
-  // reports it in no documentchange, and fires selectionchange or currentpagechange.
-  const pick = (ids, page) => {
+  // reports it in no documentchange, and fires selectionchange or currentpagechange — or, `folded`, none
+  // (one event for several steps).
+  const pick = (ids, page, folded) => {
     undo.steps.push([{ type: "SELECTION", page: figma.currentPage, selection: figma.currentPage.selection }]);
     if (page) figma.currentPage = { id: page, selection: [] };
     figma.currentPage.selection = ids.map((id) => ({ id }));
-    fire(page ? "currentpagechange" : "selectionchange");
+    if (!folded) fire(page ? "currentpagechange" : "selectionchange");
   };
   return { figma, handlers, posted, shown, saved, fontLoads, undo, userEdit, figmaEdit, nodes, keepAlive, others, fire, pick,
            failSaves() { failSave = true; }, slowSaves(ms) { saveDelay = ms; }, hangVariableList() { hangVariables = true; }, hangListAfter(n) { hangAfter = n; },
@@ -864,6 +865,52 @@ function check(label, actual, expected) {
     const u = await undoLast(env, {});
     check("…and no selection step from before the script is skipped",
       [u.type, /^undo: Figma's undo changed nothing/.test(u.text), env.undo.log.filter((x) => x === "undo").length],
+      ["error", true, 1]);
+  }
+  {
+    // Figma fired one event for three selection steps: one past the count stops the undo, and says so.
+    const env = load();
+    await exec(env, 'figma.edit("~1:1 Card y=10"); return 1;', { agent: "anna" });
+    env.pick(["4:1"]);
+    env.pick(["4:2"], undefined, true);
+    env.pick(["4:3"], undefined, true);
+    const u = await undoLast(env, { agent: "anna" });
+    check("more selection steps than events: it stops, and says the script is not undone yet",
+      [u.type, /^undo: Figma's undo took back 2 selection or page changes made in Figma after the script, more than Figaro counted, and stopped: the script of anna \(\d+ s ago\) is not undone yet/.test(u.text),
+       /Run undo again to take back up to 50 more/.test(u.text), env.nodes.get("1:1").y, env.api.HISTORY.length],
+      ["error", true, true, 10, 1]);
+    const again = await undoLast(env, { agent: "anna" });
+    check("…and the next undo goes on to the script",
+      [again.type, again.value && again.value.selections, env.nodes.get("1:1").y, env.api.HISTORY.length],
+      ["result", 1, undefined, 0]);
+  }
+  {
+    const env = load();
+    await exec(env, 'figma.edit("~1:1 Card y=10"); return 1;');
+    for (let i = 0; i < 52; i++) env.pick(["4:" + i]);
+    const u = await undoLast(env, {});
+    check("no more than 50 selection steps at a time",
+      [u.type, /took back 51 selection or page changes made in Figma after the script, more than 50 at a time, and stopped/.test(u.text),
+       env.nodes.get("1:1").y], ["error", true, 10]);
+    const again = await undoLast(env, {});
+    check("…and the next undo takes the rest and the script",
+      [again.type, again.value && again.value.selections, env.nodes.get("1:1").y], ["result", 1, undefined]);
+  }
+  {
+    // What the undo itself puts back fires selectionchange too: no new step, so it is not counted.
+    const env = load();
+    env.pick(["4:9"]);  // older than the script
+    await exec(env, 'figma.edit("~1:1 Card y=10"); return 1;');
+    env.undo.steps[env.undo.steps.length - 1] = [];  // the script's step is there, but changes nothing
+    env.pick(["4:1"]);
+    const u = await undoLast(env, {});
+    check("an undo's own selection events are not counted",
+      [u.type, /^undo: Figma's undo took back 1 selection or page change made in Figma after the script, then Figma's undo changed nothing/.test(u.text)],
+      ["error", true]);
+    const before = env.undo.log.filter((x) => x === "undo").length;
+    const again = await undoLast(env, {});
+    check("…so the next undo takes back no selection step from before the script",
+      [again.type, /^undo: Figma's undo changed nothing/.test(again.text), env.undo.log.filter((x) => x === "undo").length - before],
       ["error", true, 1]);
   }
   {
