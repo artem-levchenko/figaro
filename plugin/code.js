@@ -9,7 +9,7 @@ figma.showUI(__html__, { width: UI_WIDTH, height: 70, title: "Figaro Relay", the
 // disk and asks for a re-Run when they differ, because a running plugin keeps
 // the code it started with. Bump it on every change to plugin/ —
 // tests/test_plugin_version.py fails until you do.
-const PLUGIN_VERSION = "2026-12-08.2";
+const PLUGIN_VERSION = "2026-12-11.1";
 
 // What this build can do beyond a plain exec, so the bridge knows which
 // requests it may send (an older build gets `figaro reload` first).
@@ -898,6 +898,13 @@ const OUTSIDE_MAX = 200;
 const RUNS = new Map();  // id -> run: scripts and undos in flight, until Figma has reported them
 const HISTORY = [];      // runs that changed the file, newest last — what `undo` walks back
 const OUTSIDE = { local: 0, remote: 0, recent: [] };  // changes made while no run was open
+// Changes of the selection and switches of the page, ever: each is a Cmd+Z step of its own in Figma,
+// which `undo` may meet before a script's step. Never reported in documentchange.
+const PICKS = { count: 0 };
+
+function onPick() {
+  PICKS.count++;
+}
 
 // Variable edits never reach documentchange, and neither does removing a
 // component or a component set. A script that may make them
@@ -1734,6 +1741,7 @@ function startRun(id, opts) {
     propsOf: new Map(),  // id -> { property: times } for every layer changed, to take a layer's back
     styles: 0, props: {}, items: new Map(), itemsTotal: 0, remote: 0,
     overlap: RUNS.size > 0 || opts.shared === true, settled: null, late: false,
+    picksAtStart: PICKS.count,
   };
   for (const other of RUNS.values()) other.overlap = true;
   RUNS.set(id, run);
@@ -2295,10 +2303,13 @@ async function finishRun(run) {
       figma.commitUndo();
       const trace = traceOf(run);
       run.quiet = true;  // the reversal is not news
-      const back = await revertSteps(run, trace);
+      const back = await revertSteps(run, trace, PICKS.count - run.picksAtStart);
       if (back.foreign) {
         out.error = "read-only: " + own + " changed in the file during the script, and the undo meant to " +
           "roll that back " + FOREIGN_UNDO;
+      } else if (back.noop) {
+        out.error = "read-only: the script changed " + own + ", and the undo meant to roll that back did not: " +
+          NOOP_UNDO + ". " + NOOP_FIX.replace("Its changes", "The changes above");
       } else {
         out.fields.rolledBack = true;
         out.error = "read-only: the script changed " + own + " — rolled back" + leftNote(back, trace) +
@@ -2311,7 +2322,7 @@ async function finishRun(run) {
     HISTORY.push({
       id: run.id, agent: run.agent, at: Date.now(), own, touched: !!run.touched,
       brief: changes ? briefChanges(changes) : run.touched ? "nothing: layers made and removed" : "no visible changes",
-      outsideAtEnd: OUTSIDE.local, trace: traceOf(run),
+      outsideAtEnd: OUTSIDE.local, picksAtEnd: PICKS.count, trace: traceOf(run),
     });
     if (HISTORY.length > HISTORY_MAX) HISTORY.shift();
   }
@@ -2741,7 +2752,9 @@ async function saveCheckpoint(title) {
 // triggerUndo reverts the newest one — whoever made it. It is safe only when
 // that step is the script's: it changed something Figma reported, and nothing
 // else changed after it. An undo with nothing to revert would revert the step
-// before instead.
+// before instead. Figma keeps every change of the selection and every switch
+// of the page as a step of its own too, the designer's clicks among them, and
+// reports none of them: so the undo takes those back first (revertSteps).
 
 async function answerUndo(msg) {
   try {
@@ -2782,12 +2795,18 @@ async function undoLast(msg) {
   const run = startRun(msg.id, { agent: msg.agent });
   run.quiet = true;  // the reversal is not news
   const trace = top.trace || traceOf(run);
-  const back = await revertSteps(run, trace);
+  const back = await revertSteps(run, trace, PICKS.count - (top.picksAtEnd === undefined ? PICKS.count : top.picksAtEnd));
   RUNS.delete(run.id);
+  // The step stays in the list: another `undo` answers the same, rather than reverting an older script.
+  if (back.noop) {
+    throw new Error("undo: " + skippedText(back, "then ") + NOOP_UNDO + " — the script of " + who + " (" + when +
+      ") is not undone. " + NOOP_FIX);
+  }
   HISTORY.pop();
-  if (back.foreign) throw new Error("undo: Figma's undo " + FOREIGN_UNDO);
+  if (back.foreign) throw new Error("undo: " + skippedText(back, "then ") + "Figma's undo " + FOREIGN_UNDO);
   const value = { undone: { agent: top.agent, ago: when, changes: top.brief }, left: HISTORY.length };
   if (back.steps > 1) value.steps = back.steps;
+  if (back.skipped) value.selections = back.skipped;
   const note = leftNote(back, trace);
   if (note) value.warning = note.replace(/^; /, "");
   return value;
@@ -2802,10 +2821,37 @@ async function undoLast(msg) {
 // touched none of its layers took back someone else's step: what Figma
 // reported was not on the undo stack as the script's. The Plugin API has no
 // redo, so the reply says how to bring that step back.
+// Before the script's step there may be the designer's selection changes and
+// page switches since it (`picks`, counted by the events), each a step that
+// changes nothing in the document: a step that changed only the selection or
+// the page is taken back and the next one tried, as many as were counted and
+// at most SELECTION_STEPS_MAX.
 const UNDO_STEPS_MAX = 20;
+const SELECTION_STEPS_MAX = 50;
 const TRACE_MAX = 500;
 const FOREIGN_UNDO = "took back a step that was not the script's (it touched none of its layers) — " +
   "press Cmd+Shift+Z in Figma at once to redo that step, before anything else changes the file";
+const NOOP_UNDO = "Figma's undo changed nothing in the file: no layer of the script is made or brought back, " +
+  "and none of the properties it changed is different";
+const NOOP_FIX = "Its changes are still there: check them with inspect, then write the old values back with a " +
+  "script, or restore a version in File → Version history";
+const UNSEEN_UNDO = "Figma reported no change after the undo, and the script left nothing to check it by — " +
+  "check with inspect that its changes are gone";
+
+function skippedText(back, then) {
+  if (!back.skipped) return "";
+  return "Figma's undo took back " + back.skipped + " selection or page change" + (back.skipped > 1 ? "s" : "") +
+    " made in Figma after the script, " + then;
+}
+
+// The page on show and what is selected on it: an undo of a selection step changes it.
+function pickKey() {
+  try {
+    return figma.currentPage.id + " " + figma.currentPage.selection.map((n) => n.id).join(",");
+  } catch (e) {
+    return null;
+  }
+}
 
 function traceOf(run) {
   return {
@@ -2815,7 +2861,69 @@ function traceOf(run) {
     // properties of components that were there before: no layer to check them by
     props: (run.props.componentPropertyDefinitions || 0) > 0,
     styles: run.styles > 0,  // their undo touches styles, not layers
+    values: valuesOf(run),
   };
+}
+
+// What the script left in the properties it changed, read when it ends: an undo
+// that took its step back makes at least one of them different. Figma's report
+// after an undo can't tell that: it says nothing when the undo did nothing, and
+// nothing either while a background window waits for its batch. Kept small: a
+// value is its JSON, and a long one only its length and a hash.
+const VALUES_LAYERS = 200;
+const VALUES_PROPS = 8;
+const VALUE_TEXT = 200;
+const NOT_VALUES = new Set(["parent", "children"]);
+
+function valueKey(value) {
+  if (typeof value === "symbol") return value === figma.mixed ? "mixed" : undefined;
+  if (value === undefined || typeof value === "function") return undefined;
+  let text;
+  try { text = JSON.stringify(value); } catch (e) { return undefined; }
+  if (typeof text !== "string") return undefined;
+  if (text.length <= VALUE_TEXT) return text;
+  let hash = 2166136261;  // FNV-1a
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+  return text.length + "#" + (hash >>> 0).toString(36);
+}
+
+function heldValue(node, prop) {
+  try {
+    if (!(prop in node)) return undefined;
+    return valueKey(node[prop]);
+  } catch (e) {
+    return undefined;  // not readable on this kind of layer
+  }
+}
+
+function valuesOf(run) {
+  const out = [];
+  let layers = 0;
+  for (const [id, own] of run.propsOf) {
+    if (layers >= VALUES_LAYERS) break;
+    if (!run.changed.has(id)) continue;
+    let node;
+    try { node = figma.getNodeById(id); } catch (e) { return out; }  // no sync lookup (dynamic-page)
+    if (!node || node.removed) continue;
+    layers++;
+    for (const prop of Object.keys(own).slice(0, VALUES_PROPS)) {
+      if (NOT_VALUES.has(prop)) continue;
+      const value = heldValue(node, prop);
+      if (value !== undefined) out.push([id, prop, value]);
+    }
+  }
+  return out;
+}
+
+// How many of the values are no longer what the script left.
+function valuesMoved(values) {
+  let moved = 0;
+  for (const [id, prop, value] of values) {
+    let node;
+    try { node = figma.getNodeById(id); } catch (e) { return 0; }
+    if (!node || node.removed || heldValue(node, prop) !== value) moved++;
+  }
+  return moved;
 }
 
 function exists(id) {
@@ -2834,20 +2942,46 @@ function traceLeft(trace) {
   return left;
 }
 
-async function revertSteps(run, trace) {
+// An undo that changed nothing at all — no report from Figma, no layer of the
+// script made or brought back, none of its values different — did not take
+// the script's step back: `noop`, or `unseen` when the script left nothing to
+// check by.
+async function revertSteps(run, trace, picks) {
   const mine = new Set(trace.created.concat(trace.deleted, trace.changed));
+  const values = trace.values || [];
+  let left = traceLeft(trace);
+  const checkable = values.length > 0 || left > 0;
   let steps = 0;
+  let skipped = 0;  // selection and page steps taken back on the way
+  const result = (extra) => Object.assign({ steps: steps - skipped, skipped, left }, extra);
   for (;;) {
+    const view = pickKey();
     run.seen = new Set();
     figma.triggerUndo();
     steps++;
     await settle(run);
-    const left = traceLeft(trace);
-    const touched = Array.from(run.seen).some((id) => mine.has(id));
-    if (steps === 1 && !touched && run.seen.size > 0 && mine.size > 0 && !trace.styles) {
-      return { steps, left, foreign: true };
+    const was = left;
+    left = traceLeft(trace);
+    // what this step did to the script's layers; a value compares with the script's end, so it says
+    // only whether the first step took anything back
+    const touched = left < was || Array.from(run.seen).some((id) => mine.has(id));
+    if (steps === skipped + 1) {
+      const moved = values.length ? valuesMoved(values) : 0;
+      if (!touched && moved === 0 && run.seen.size === 0) {
+        // Nothing to check by but Figma's report, which a background window may bring late.
+        if (!checkable) await wait(3 * FLUSH_MS);
+        const now = pickKey();
+        if (run.seen.size === 0 && view !== null && now !== view && skipped < Math.min(picks || 0, SELECTION_STEPS_MAX)) {
+          skipped++;
+          continue;
+        }
+        if (run.seen.size === 0) return result(checkable ? { noop: true } : { unseen: true });
+      }
+      const late = Array.from(run.seen).some((id) => mine.has(id));
+      if (!touched && !late && moved === 0 && mine.size > 0 && !trace.styles) return result({ foreign: true });
+      if (!touched && !late) return result();
     }
-    if (left === 0 || steps >= UNDO_STEPS_MAX || !touched) return { steps, left };
+    if (left === 0 || steps >= UNDO_STEPS_MAX + skipped || !touched) return result();
   }
 }
 
@@ -2861,6 +2995,7 @@ function whyNote(why) {
 }
 
 function leftNote(back, trace) {
+  if (back.unseen) return "; " + UNSEEN_UNDO;
   if (back.left > 0) {
     return "; not everything was undone: " + back.left + " layers of this script are left — look at " +
       "the file and remove the rest by hand (Cmd+Z in Figma, or a version in File → Version history)";
@@ -4770,4 +4905,10 @@ if (typeof globalThis.__figaroDispose === "function") {
   try { globalThis.__figaroDispose(); } catch (e) { /* it was half-started anyway */ }
 }
 figma.on("documentchange", onDocumentChange);
-globalThis.__figaroDispose = () => figma.off("documentchange", onDocumentChange);
+figma.on("selectionchange", onPick);
+figma.on("currentpagechange", onPick);
+globalThis.__figaroDispose = () => {
+  figma.off("documentchange", onDocumentChange);
+  figma.off("selectionchange", onPick);
+  figma.off("currentpagechange", onPick);
+};

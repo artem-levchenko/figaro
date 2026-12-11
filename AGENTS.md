@@ -475,6 +475,18 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   traces of the script remain — created layers present, deleted ones absent (`revertSteps`) — and never past
   a step that doesn't touch its layers. Properties of an existing component can't be checked this way; the
   answer warns.
+- **A change of the selection and a switch of the page are Cmd+Z steps of their own**, the designer's clicks
+  among them, and `documentchange` reports neither. Checked live: after a script, clicks in the Layers panel
+  made `triggerUndo` take back a click, not the script, and so did a page switch, whose undo switches the
+  designer's page back; a selection a script sets becomes a step at the script's `commitUndo`, and one left
+  uncommitted (`-R`) goes with the step before it. A version saved meanwhile, a `-R` read, a `shot`, a moved
+  view and a layer on another page leave the stack as it was. So `undo` and `-R` count those events since the
+  script (`PICKS`, `onPick`) and take back at most as many steps that changed only the selection or the page
+  (`pickKey`) before the script's. A step that changes nothing at all means Figma's history no longer has the
+  script's step: the trace keeps what the script left in the properties it changed (`valuesOf`, up to
+  `VALUES_LAYERS` layers; a long value as its length and a hash), and an undo after which none of them is
+  different (`valuesMoved`), no layer it made is gone and none it removed is back answers `NOOP_UNDO` and keeps
+  the script in HISTORY. In 1.15.0 such an undo said `undone`.
 - **`undo` walks back through the scripts of this plugin run**, whoever ran them under the same `-A`. A second
   `undo` may undo someone else's cleanup — read "can still undo".
 - **Checkpoints go to the file's version history**, visible to everyone with access. The time of the last one

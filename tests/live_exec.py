@@ -6,7 +6,7 @@
 Only in a scratch file of your own (tests/live_file.py): it makes a frame
 "figaro-live" far off the canvas on the current page, changes it, has a
 read-only script try to change it, has a loop that never ends stopped at
---timeout, undoes it all and checks that nothing is left. Needs the bridge (8788) and the plugin of the current build running in
+--timeout, undoes it all (once past a selection made after a script) and checks that nothing is left. Needs the bridge (8788) and the plugin of the current build running in
 that file (`figaro reload`).
 
 The first writing script of the hour saves a checkpoint, a version named
@@ -197,6 +197,19 @@ return 1;""")
     # instead of bringing the node back.
     run(f"for (const n of {FIND}) n.remove(); return 1;", checkpoint=False,
         agent="live-exec cleanup")
+
+    # A selection change after a script is a Cmd+Z step of Figma's own, never reported as a change: undo
+    # takes it back first, then the script (in 1.15.0 it took back the selection alone and said "undone").
+    status, r = run('const f = figma.createFrame(); f.name = "figaro-live select"; f.x = -20000; f.y = -20000;'
+                    ' f.resize(100, 52); return f.id;')
+    box = r["value"]
+    run(f'(await figma.getNodeByIdAsync("{box}")).resize(100, 36); return 1;')
+    run(f'figma.currentPage.selection = [await figma.getNodeByIdAsync("{box}")]; return 1;')
+    status, r = undo()
+    check("a selection after the script is taken back before it",
+          status == 200 and (r.get("value") or {}).get("selections") == 1, r)
+    check("…and the script's change is gone", read(f'return (await figma.getNodeByIdAsync("{box}")).height;') == 52)
+    run(f"for (const n of {FIND}) n.remove(); return 1;", checkpoint=False, agent="live-exec cleanup")
     check("clean: no figaro-live nodes left", read(f"return {FIND}.length;") == 0)
 
     if "--idle" in sys.argv:

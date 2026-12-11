@@ -381,6 +381,16 @@ def test_undo_says_how_many_steps_and_what_is_left(monkeypatch, capsys):
     assert "⚠ not everything was undone" in err
 
 
+def test_undo_names_the_selection_steps_it_took_back_first(monkeypatch, capsys):
+    value = {"undone": {"agent": "anna", "ago": "2 min ago", "changes": "~5"}, "left": 1, "selections": 3}
+    rc, out, err, _ = cli(monkeypatch, capsys, "undo", "-T", KEY, bridge_reply={"ok": True, "value": value})
+    assert rc == 0
+    assert out.splitlines() == [
+        "undone: ~5 — anna, 2 min ago; can still undo: 1",
+        "   first took back 3 selection or page changes made in Figma after the script: the selection and "
+        "the page are as they were then"]
+
+
 def test_done_says_so_in_the_plugin_window(monkeypatch, capsys):
     reply = {"ok": True, "file": "Sandbox 5$", "text": "Check the card"}
     rc, out, err, calls = cli(monkeypatch, capsys, "done", "Check the card", "-T", KEY, "-A", "designer",

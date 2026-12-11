@@ -408,7 +408,10 @@ it keeps four promises:
 - **An undo that knows when to refuse.** `figaro undo` takes back the last
   script that changed something, but not another agent's (by its `-A` name)
   and not once the file has changed since. Then it says so and points you to
-  Figma's own undo or the version history.
+  Figma's own undo or the version history. Figma keeps every click that
+  selects a layer as a step of its undo, so the layers you selected after the
+  script are taken back first, and the undo checks that the script's changes
+  are really gone.
 
 <details>
 <summary>🔍 <b>The fine print</b></summary>

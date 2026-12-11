@@ -185,7 +185,9 @@ JS
   that script, or when the script was another agent's (a script without `-A` counts as anyone's) — then tell
   the user: Cmd+Z in Figma, or a version from the history. A `⚠` warning after `undone:` — read it and check
   the file. An answer that says the undo took back a step that was not the script's (from `undo` or `-R`):
-  ask the user at once to press Cmd+Shift+Z in Figma, which brings that step back.
+  ask the user at once to press Cmd+Shift+Z in Figma, which brings that step back. An answer that says
+  Figma's undo changed nothing: the script's changes are still there (`pitfalls.md`, Undo). After any `undo`,
+  read the layers back (`inspect`, or a `-R` script) to see that they are as they were.
 - **Figma does not report changes to variables, nor deleted components**: the report won't show them, `-R`
   won't roll them back, and `undo` after such a script refuses. For a script whose code names a variable
   edit (`setValueForMode`, `createVariable`…) the plugin compares the file's variables before and after and

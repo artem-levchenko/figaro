@@ -478,6 +478,10 @@ def cmd_undo(args):
     steps = f" ({v['steps']} Cmd+Z steps)" if v.get("steps") else ""
     print(f"undone: {done.get('changes')}{steps} — {done.get('agent') or 'a script without -A'}, "
           f"{done.get('ago')}; can still undo: {v.get('left', 0)}")
+    picks = v.get("selections")
+    if picks:  # Figma keeps each selection change and page switch as a Cmd+Z step of its own
+        print(f"   first took back {picks} selection or page change{'s' if picks > 1 else ''} made in Figma "
+              "after the script: the selection and the page are as they were then")
     if v.get("warning"):
         print(f"   ⚠ {v['warning']}", file=sys.stderr)
     return 0

@@ -12,7 +12,8 @@ const src = fs.readFileSync(path.join(__dirname, "..", "plugin", "code.js"), "ut
 const html = fs.readFileSync(path.join(__dirname, "..", "plugin", "ui.html"), "utf8");
 
 // "+5:1 Box" creates, "-5:1" deletes, "~1:1 Card fills strokes" changes
-// properties, "s9 Brand" creates a style.
+// properties ("~1:1 Card y=10" sets a value the layer then has), "s9 Brand"
+// creates a style.
 function parse(spec, origin) {
   const [head, name, ...props] = spec.split(" ");
   const op = head[0], id = head.slice(1);
@@ -23,7 +24,17 @@ function parse(spec, origin) {
   if (up) node.parent = { id: up.slice(1) };
   if (op === "+") return { origin, type: "CREATE", id, node };
   if (op === "-") return { origin, type: "DELETE", id, node };
-  if (op === "~") return { origin, type: "PROPERTY_CHANGE", id, node, properties: props };
+  if (op === "~") {
+    const values = {};
+    const properties = props.map((p) => {
+      const i = p.indexOf("=");
+      if (i < 0) return p;
+      const raw = p.slice(i + 1);
+      try { values[p.slice(0, i)] = JSON.parse(raw); } catch (e) { values[p.slice(0, i)] = raw; }
+      return p.slice(0, i);
+    });
+    return { origin, type: "PROPERTY_CHANGE", id, node, properties, values };
+  }
   if (op === "s") return { origin, type: "STYLE_CREATE", id, style: { name } };
   throw new Error("bad spec " + spec);
 }
@@ -52,12 +63,20 @@ function makeFigma() {
     for (const c of changes) {
       if (c.type === "CREATE") nodes.set(c.id, c.node);
       if (c.type === "DELETE") { gone.set(c.id, nodes.get(c.id) || c.node); nodes.delete(c.id); }
+      const n = c.values && nodes.get(c.id);
+      if (n) {
+        c.before = {};
+        for (const k of Object.keys(c.values)) { c.before[k] = n[k]; n[k] = c.values[k]; }
+      }
     }
   };
   const unapply = (changes) => {
     for (const c of changes.slice().reverse()) {
+      if (c.type === "SELECTION") { figma.currentPage = c.page; figma.currentPage.selection = c.selection; continue; }
       if (c.type === "CREATE" && !keepAlive.has(c.id)) nodes.delete(c.id);
       if (c.type === "DELETE") nodes.set(c.id, gone.get(c.id) || { id: c.id, name: "?", type: "FRAME" });
+      const n = c.before && nodes.get(c.id);
+      if (n) for (const k of Object.keys(c.before)) { if (c.before[k] === undefined) delete n[k]; else n[k] = c.before[k]; }
     }
   };
   let buffer = [];
@@ -83,7 +102,7 @@ function makeFigma() {
     fileKey: "KEY",
     showUI(h) { shown.push(h); },
     ui: { onmessage: null, postMessage(m) { posted.push(m); } },
-    currentPage: { selection: [] },
+    currentPage: { id: "0:1", selection: [] },
     variables: {
       setValueForMode() {},
       getVariableByIdAsync: () => Promise.resolve(null),
@@ -116,10 +135,12 @@ function makeFigma() {
       // step before them.
       const reverted = undo.pending.concat(undo.steps.pop() || []);
       undo.pending = [];
-      undo.reverted.push(reverted.map((c) => c.id));
+      const doc = reverted.filter((c) => c.type !== "SELECTION");  // a selection change is never reported
+      undo.reverted.push(doc.map((c) => c.id));
       unapply(reverted);
-      if (reverted.length) {
-        emit(reverted.map((c) => ({ origin: "LOCAL", type: "PROPERTY_CHANGE", id: c.id,
+      if (reverted.length > doc.length) fire("selectionchange");
+      if (doc.length) {
+        emit(doc.map((c) => ({ origin: "LOCAL", type: "PROPERTY_CHANGE", id: c.id,
           node: c.node, properties: ["undo"] })));
       }
     },
@@ -173,7 +194,15 @@ function makeFigma() {
     emit(changes);
   };
   const fire = (event) => { for (const fn of (others[event] || []).slice()) fn({}); };
-  return { figma, handlers, posted, shown, saved, fontLoads, undo, userEdit, figmaEdit, nodes, keepAlive, others, fire,
+  // The designer selects layers, or switches to another page: Figma keeps it as a Cmd+Z step of its own,
+  // reports it in no documentchange, and fires selectionchange or currentpagechange.
+  const pick = (ids, page) => {
+    undo.steps.push([{ type: "SELECTION", page: figma.currentPage, selection: figma.currentPage.selection }]);
+    if (page) figma.currentPage = { id: page, selection: [] };
+    figma.currentPage.selection = ids.map((id) => ({ id }));
+    fire(page ? "currentpagechange" : "selectionchange");
+  };
+  return { figma, handlers, posted, shown, saved, fontLoads, undo, userEdit, figmaEdit, nodes, keepAlive, others, fire, pick,
            failSaves() { failSave = true; }, slowSaves(ms) { saveDelay = ms; }, hangVariableList() { hangVariables = true; }, hangListAfter(n) { hangAfter = n; },
            variableList };
 }
@@ -745,6 +774,109 @@ function check(label, actual, expected) {
       ["result", "nothing: layers made and removed", 1, ["7:1", "7:1"]]);
   }
 
+  // ─── an undo that changes nothing ───────────────────────────────────────
+  // Figma's undo history may no longer hold the script's step; then triggerUndo
+  // does nothing and Figma reports nothing. A script that only changed layers
+  // left no layer to look for, so its values say whether the undo took it back.
+  {
+    const env = load();
+    await exec(env, 'figma.edit("~1:1 Card y=10 height=36"); return 1;', { agent: "anna" });
+    env.undo.steps.length = 0;  // Figma's history lost the step
+    const u = await undoLast(env, { agent: "anna" });
+    check("an undo that changed nothing says so",
+      [u.type, /^undo: Figma's undo changed nothing in the file/.test(u.text), /the script of anna \(\d+ s ago\) is not undone/.test(u.text),
+       /Version history/.test(u.text)], ["error", true, true, true]);
+    check("…keeps the script in the list, its changes in the file",
+      [env.api.HISTORY.length, env.nodes.get("1:1").y, env.nodes.get("1:1").height], [1, 10, 36]);
+    const again = await undoLast(env, { agent: "anna" });
+    check("…and answers the same again", [again.type, /is not undone/.test(again.text)], ["error", true]);
+  }
+  {
+    const env = load();
+    await exec(env, 'figma.edit("~1:1 Card y=10 height=36"); return 1;');
+    const u = await undoLast(env, {});
+    check("an undo that took the values back is fine",
+      [u.type, u.value.warning, env.nodes.get("1:1").y, env.nodes.get("1:1").height], ["result", undefined, undefined, undefined]);
+  }
+  {
+    // A background window: Figma's report of the undo comes long after the answer.
+    const env = load();
+    await exec(env, 'figma.edit("~1:1 Card y=10"); return 1;');
+    const trigger = env.figma.triggerUndo;
+    env.figma.triggerUndo = () => { const h = env.handlers.splice(0); trigger(); setTimeout(() => env.handlers.push(...h), 500); };
+    const u = await undoLast(env, {});
+    check("…also when Figma reports it late", [u.type, u.value.warning, env.nodes.get("1:1").y], ["result", undefined, undefined]);
+    await sleep(600);
+  }
+  {
+    const env = load();
+    await exec(env, 'figma.edit("+5:1 Box"); return 1;');
+    env.undo.steps.length = 0;
+    const u = await undoLast(env, {});
+    check("an undo that left the new layer is not undone either",
+      [u.type, /changed nothing in the file/.test(u.text), env.nodes.has("5:1"), env.api.HISTORY.length], ["error", true, true, 1]);
+  }
+  {
+    const env = load();
+    await exec(env, 'figma.edit("~1:1 Card fills"); return 1;');  // a property the stub's layer has no value of
+    env.undo.steps.length = 0;
+    const u = await undoLast(env, {});
+    check("with nothing to check by, a silent undo gets a warning",
+      [u.type, /Figma reported no change after the undo/.test(u.value && u.value.warning)], ["result", true]);
+  }
+  {
+    // The designer clicks layers after the script: each click is a Cmd+Z step of Figma's, which the
+    // undo takes back first (in 1.15.0 it took them for the script's and said "undone").
+    const env = load();
+    await exec(env, 'figma.edit("~1:1 Card y=10 height=36"); return 1;', { agent: "anna" });
+    env.pick(["4:1"]);
+    env.pick(["4:2"]);
+    const u = await undoLast(env, { agent: "anna" });
+    check("selection steps after the script are taken back before it",
+      [u.type, u.value && u.value.selections, u.value && u.value.steps, env.nodes.get("1:1").y, env.figma.currentPage.selection],
+      ["result", 2, undefined, undefined, []]);
+    check("…and not news", env.api.OUTSIDE.local, 0);
+  }
+  {
+    const env = load();
+    await exec(env, 'figma.edit("~1:1 Card y=10"); return 1;');
+    env.pick([], "0:2");  // the designer opens another page
+    const u = await undoLast(env, {});
+    check("…a page switch too", [u.type, u.value && u.value.selections, env.figma.currentPage.id, env.nodes.get("1:1").y],
+      ["result", 1, "0:1", undefined]);
+  }
+  {
+    const env = load();
+    await exec(env, 'figma.edit("~1:1 Card y=10"); return 1;');
+    env.undo.steps.length = 0;  // Figma's history lost the step
+    env.pick(["4:1"]);
+    const u = await undoLast(env, {});
+    check("selection steps, then nothing: not undone, and it says what was taken back",
+      [u.type, /^undo: Figma's undo took back 1 selection or page change made in Figma after the script, then Figma's undo changed nothing/.test(u.text),
+       env.nodes.get("1:1").y, env.api.HISTORY.length], ["error", true, 10, 1]);
+  }
+  {
+    // A selection step from before the script: no event after it, so the undo does not go on past it.
+    const env = load();
+    env.pick(["4:1"]);
+    await exec(env, 'figma.edit("~1:1 Card y=10"); return 1;');
+    env.undo.steps.pop();  // the script's step is gone, the designer's older one is next
+    const u = await undoLast(env, {});
+    check("…and no selection step from before the script is skipped",
+      [u.type, /^undo: Figma's undo changed nothing/.test(u.text), env.undo.log.filter((x) => x === "undo").length],
+      ["error", true, 1]);
+  }
+  {
+    const env = load();
+    const trigger = env.figma.triggerUndo;
+    env.figma.triggerUndo = () => { env.undo.log.push("undo"); };  // does nothing
+    const r = await exec(env, 'figma.edit("~1:1 Card y=10"); return 1;', { readOnly: true });
+    check("a -R rollback that changed nothing says the changes are still there",
+      [r.type, r.rolledBack, /the undo meant to roll that back did not: Figma's undo changed nothing/.test(r.text),
+       /The changes above are still there/.test(r.text), env.api.HISTORY.length], ["error", undefined, true, true, 0]);
+    env.figma.triggerUndo = trigger;
+  }
+
   // ─── the new layers a report links to ───────────────────────────────────
   {
     const env = load();
@@ -1200,7 +1332,7 @@ function check(label, actual, expected) {
       const code = "figma.edit('~1:1 Card fills'); " + wait60 + "return 1;";
       const quiet = await exec(env, "figma.edit('~1:1 Card fills'); return 1;", { readOnly: true });
       check("no sign of the designer: rolled back as before", rollback(quiet), [true, true]);
-      check("…and no listener is left", [env.others.selectionchange, env.others.currentpagechange], [[], []]);
+      check("…and no listener is left but the plugin's own", [env.others.selectionchange.length, env.others.currentpagechange.length], [1, 1]);
 
       const run = exec(env, code, { readOnly: true });
       await sleep(20);
@@ -1227,7 +1359,7 @@ function check(label, actual, expected) {
       const rs = await sel;
       env.figma.currentPage.selection = [];
       check("a changed layer is selected at the end: the same", [rs.rolledBack, /a layer it changed is selected/.test(rs.text)], [undefined, true]);
-      check("…and no listener is left", [env.others.selectionchange, env.others.currentpagechange], [[], []]);
+      check("…and no listener is left but the plugin's own", [env.others.selectionchange.length, env.others.currentpagechange.length], [1, 1]);
 
       // the script's own doing is no sign
       const own = exec(env, "figma.edit('~1:1 Card fills'); figma.currentPage.selection = [{ id: '1:1' }]; " + wait60 + "return 1;", { readOnly: true });
@@ -1242,9 +1374,9 @@ function check(label, actual, expected) {
       const a = exec(env, "await new Promise((r) => setTimeout(r, 80)); return 1;", { readOnly: true });
       const b = exec(env, code, { readOnly: true });
       await sleep(10);
-      check("each -R run that may write has a listener of each kind", [env.others.selectionchange.length, env.others.currentpagechange.length], [1, 1]);
+      check("each -R run that may write has a listener of each kind", [env.others.selectionchange.length, env.others.currentpagechange.length], [2, 2]);
       await Promise.all([a, b]);
-      check("…and none stays", [env.others.selectionchange.length, env.others.currentpagechange.length], [0, 0]);
+      check("…and none stays", [env.others.selectionchange.length, env.others.currentpagechange.length], [1, 1]);
     }
 
     // Review fixes: the selection, the layout scan, a hanging variable list, paint, variable properties.

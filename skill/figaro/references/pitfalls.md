@@ -258,7 +258,16 @@ order. If you write it by hand:
   whose script and how long ago in the answer.
 - **`undone: … (3 Cmd+Z steps)`** — Figma recorded the script as several steps, and all of them were undone.
   `⚠ not everything was undone` — look at what is left and tell the user.
-- **Figma has one Cmd+Z for the whole file**: it undoes the last step, whoever made it.
+- **Figma has one Cmd+Z for the whole file**: it undoes the last step, whoever made it. A click that selects a
+  layer and a switch of the page are steps too, and Figma reports neither as a change.
+- **`first took back N selection or page changes made in Figma after the script`** — the designer selected
+  layers or opened another page after your script; `undo` took those steps back before the script's, so their
+  selection and page jumped back to what they were then. Nothing else of theirs changed.
+- **`undo: Figma's undo changed nothing in the file … is not undone`** — Figma's undo history no longer had the
+  script's step, and nothing changed: its changes are still in the file. Don't run `undo` again; write the old
+  values back with a script (read them from your notes or an earlier `inspect`), or ask the user to restore a
+  version from File → Version history. `read-only: … the undo meant to roll that back did not` is the same
+  for `-R`: the changes listed in the report are still there.
 - **`read-only: the script changed N — rolled back. The code may write (…)`** — Figma doesn't say who made a
   change, so while code that may write runs, every change counts as the script's: Figma's own updates of a
   page loaded for the first time too. The quotes are the first three places, in the code's order, that made

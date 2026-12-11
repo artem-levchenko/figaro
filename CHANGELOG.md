@@ -9,6 +9,20 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`figaro undo` no longer says `undone` when it took back only the designer's clicks.** Figma keeps every
+  change of the selection and every switch of the page as a Cmd+Z step of its own, and reports none of them as a
+  change. So after a designer had selected a few layers, each `figaro undo` took back one of those clicks, and
+  for a script that had only changed layers (none made or removed) the answer said `undone` while the file stayed
+  as it was. Now `undo` takes back the selection and page changes made after the script first, says so (`first
+  took back 3 selection or page changes made in Figma after the script`), then the script's step.
+- **`undo` checks that the script's changes are gone.** At the end of each script the plugin keeps what it left
+  in the properties it changed (up to 200 layers), and after the undo at least one of them must be different, a
+  layer it made gone or one it removed back. When Figma's undo changed nothing, `undo` says so, takes nothing off
+  its list, and points to a script that writes the old values back or to the version history; `-R` says its
+  changes are still in the file instead of `rolled back`.
+
 ## [1.15.0] — 2026-12-08
 
 ### Added
