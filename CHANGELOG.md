@@ -9,6 +9,8 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+## [1.15.1] — 2026-12-11
+
 ### Fixed
 
 - **`figaro undo` no longer says `undone` when it took back only the designer's clicks.** Figma keeps every
