@@ -183,9 +183,15 @@ def render(resp, answers):
     if skipped:
         head += f" ({skipped} resolved, left out)"
     cut = resp.get("cut") or 0
+    if resp.get("since"):
+        head += f" (only with activity since {resp['since']})"
     if cut:
-        head += f" ({cut} more open, left out)"
+        head += f" ({cut} older open thread{'' if cut == 1 else 's'} left out: the newest are listed)"
     out = [head]
+    if cut:
+        out.append(f"  To see older ones: figaro comments --max N (now {resp.get('limit') or len(threads)}, up "
+                   "to 1000; the Figaro window's settings keep the usual number). --since YYYY-MM-DD "
+                   "narrows the list to recent activity instead")
     for t in threads:
         out.append("")
         out.append(f'#{t["id"]}  {t["author"]}  {when(t.get("at"))}')

@@ -310,6 +310,7 @@ Look
   figaro sel                      what you have selected, with links
   figaro link <layer>…            links to layers
   figaro comments [<link>]        the file's open Figma comments, each with the layer it is pinned to (needs a Figma token, see Settings)
+                                   --max N: the N newest threads; --since 2026-12-01: only threads with activity from that day
 
 Change
   figaro exec …                   run a script (see Scripts below)
@@ -506,6 +507,7 @@ in every window and across restarts: the bridge keeps them in
 | Reviewer | on | The Reviewer, the last row of each file's agents. Switched on there for a file, it checks what an agent changed once the agent says it is done: colours and text styles, names, contrast. Its notes come to you in the window: tick the ones to fix and send them to the agent, or mark a layer of one On purpose, and it isn't raised again on that layer in that file (Clear, under the Reviewer's row, asks Yes or No, then raises them again). Off: no Reviewer row and no checks in any file |
 | Save versions as agents work | on | Off: no version before an agent's first change in a file, and none hourly. An agent's `--checkpoint "label"` still saves one |
 | Sign agents' comments | on | An agent posts Figma comments under your account, the token's. On: each one starts with `[AI agent]`, so your team can tell it from yours |
+| Comments an agent reads | 200 | A number, 20 to 1000: how many of a file's newest open comment threads `figaro comments` lists. An agent can ask for another number for one call with `--max N` |
 
 Under them is the **Figma token**, which is optional, and under it the version:
 what is new in it, ↻ to look for a new release now, and where Figaro runs.

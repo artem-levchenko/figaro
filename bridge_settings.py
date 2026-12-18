@@ -18,6 +18,10 @@ it follows the variable the bridge started with (FIGARO_SOUNDS=off).
     sign      a comment an agent posts in Figma (bridge_comments) starts with
               "[AI agent]": Figma takes it under the designer's account
 
+    comments  how many open comment threads `figaro comments` lists (the newest
+              ones; 20 to 1000, 200 until it is changed): the one setting that
+              is a number, not a switch. `figaro comments --max N` overrides it
+
 Under them the version: what is new in it (the newest release's notes from
 GitHub, else this version's from CHANGELOG.md, a line each), where Figaro runs,
 and when the bridge last asked GitHub for a release (bridge.CHECKED; ↻ in the
@@ -37,7 +41,8 @@ import bridge_board
 import figaro_token
 
 NAMES = ("sounds", "others", "recent", "reviewer", "versions", "sign")
-SETTINGS: dict = {}   # what was switched in a window: name -> bool
+NUMBERS = {"comments": (20, 1000, 200)}   # name -> (least, most, default)
+SETTINGS: dict = {}   # what was set in a window: name -> bool, or an int for a NUMBERS name
 NOTES: dict = {}      # version -> what is new in it, a line each
 NOTES_MAX = 5
 NOTE_LEN = 110        # characters: two lines of the 320 px window
@@ -55,6 +60,18 @@ def load():
         return
     if isinstance(data, dict):
         SETTINGS.update({k: v for k, v in data.items() if k in NAMES and isinstance(v, bool)})
+        SETTINGS.update({k: v for k, v in data.items() if _fits(k, v)})  # a file from before a number has none
+
+
+def _fits(name, value):
+    """A number kept for a NUMBERS name, inside its range (a bool is no number)."""
+    if name not in NUMBERS or isinstance(value, bool) or not isinstance(value, int):
+        return False
+    return NUMBERS[name][0] <= value <= NUMBERS[name][1]
+
+
+def number(name):
+    return SETTINGS[name] if name in SETTINGS else NUMBERS[name][2]
 
 
 def on(name):
@@ -64,7 +81,7 @@ def on(name):
 
 
 def current():
-    return {name: on(name) for name in NAMES}
+    return {**{name: on(name) for name in NAMES}, **{name: number(name) for name in NUMBERS}}
 
 
 def switch(name, value):
@@ -72,6 +89,24 @@ def switch(name, value):
     if name not in NAMES or not isinstance(value, bool):
         return False
     SETTINGS[name] = value
+    _keep()
+    print(f"[settings] {name} turned {'on' if value else 'off'} in the plugin's window")
+    bridge_board.changed()
+    return True
+
+
+def set_number(name, value):
+    """A number typed in a window. False for a name it doesn't know or a value out of its range."""
+    if not _fits(name, value):
+        return False
+    SETTINGS[name] = value
+    _keep()
+    print(f"[settings] {name} set to {value} in the plugin's window")
+    bridge_board.changed()
+    return True
+
+
+def _keep():
     path = _file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -80,9 +115,6 @@ def switch(name, value):
         os.replace(part, path)
     except OSError as e:
         print(f"[settings] can't keep them in {path} ({e}): until the bridge restarts")
-    print(f"[settings] {name} turned {'on' if value else 'off'} in the plugin's window")
-    bridge_board.changed()
-    return True
 
 
 def folder():

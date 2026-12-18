@@ -155,7 +155,8 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
 - `bridge_settings.py` — the window's settings, the bridge's for every window and kept in `settings.json` next
   to the token: Sounds (until switched, `FIGARO_SOUNDS`), Show other files, Show recent changes (`recent`;
   off: the islands show no Recent list), Reviewer (`reviewer`; off: no Reviewer row, no check on `figaro done` in any file), Save versions as agents work (off: no automatic
-  checkpoint, a label still saves one), Sign agents' comments (`sign`; off: `figaro comment` posts the text as it is). And what the settings show about the version: what is new (the newest
+  checkpoint, a label still saves one), Sign agents' comments (`sign`; off: `figaro comment` posts the text as it is), and the one number, `comments` (20 to 1000, default 200; `NUMBERS`, set by a `set` message with `value`):
+  how many open threads `POST /comments` returns. And what the settings show about the version: what is new (the newest
   release's notes from GitHub, else this version's from `CHANGELOG.md`, each item's first clause), the folder,
   when GitHub last answered (`bridge.CHECKED`; ↻ is `bridge.look_now`).
 - `bridge_exec.py` — the bridge's side of exec: the fields it sends (`readOnly`, `checkpoint`, `checkpointAuto`, `importTimeout`, `quick`,
@@ -175,7 +176,9 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   the API token (`figaro_token.figma_token_path`, mode 0600): never in `settings.json`, the board, a log or a
   reply — the board's `figma` has only its masked form and how a check goes. The window's Save sends it
   (`figma-token`) and the bridge checks it on the file's version history (REST, `API`; a fake server in the
-  tests, none reaches Figma). `POST /comments` lists a file's open comments from REST; without a token it
+  tests, none reaches Figma). `POST /comments` lists a file's open comments from REST (the `comments` setting's newest threads, oldest first,
+  `cut` counting the older ones left out; `max` overrides the setting for one call, `since` keeps threads whose root
+  or any reply is that new, a 400 for either that doesn't parse); without a token it
   answers 403 `needs_token` and puts the file's `ask` on the board (the island's callout; `ask-hide` is Not now,
   kept until the bridge restarts; a stored token Figma refuses with a 401, its answer to a bad token, sets the
   board's `figma.rejected`, which brings the ask back and shows the token block as refused; a 403 is a missing
