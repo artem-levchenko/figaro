@@ -9,6 +9,20 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+### Changed
+
+- **`figaro comments` keeps the newest threads, not the oldest, when a file has more than the limit.** It used to
+  list the first 200 open threads and drop the rest, so in a file with more than 200 the designer's fresh answers
+  were the ones missing. Now the threads with the latest news stay (a new reply in an old thread counts), still
+  oldest first, and the answer says plainly how many older threads were left out and how to see them.
+
+### Added
+
+- **Two flags of `figaro comments`:** `--max N` lists up to N threads for one call (1 to 1000, 200 without it),
+  and `--since YYYY-MM-DD` (or a full ISO time, UTC unless it names a zone) keeps only the threads with activity
+  on or after that moment. The limit applies to what `--since` leaves. A bridge older than this release ignores
+  both flags, and the command says so.
+
 ## [1.16.0] — 2026-12-22
 
 ### Added

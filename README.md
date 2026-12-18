@@ -314,6 +314,7 @@ Look
   figaro diff <layer>             what changed in a layer since then; page for every snapped frame; --json
   figaro comments [<link>]        the file's open Figma comments, each with the layer it is pinned to (needs a Figma token, see Settings);
                                   with a link to a comment, that one thread, resolved or not
+                                   --max N: the N newest threads; --since 2026-12-01: only threads with activity from that day
 
 Change
   figaro exec …                   run a script (see Scripts below)
