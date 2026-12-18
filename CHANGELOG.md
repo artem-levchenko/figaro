@@ -9,6 +9,20 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+### Changed
+
+- **`figaro comments` keeps the newest threads, not the oldest, when a file has more than the limit.** It used to
+  list the first 200 open threads and drop the rest, so in a file with more than 200 the designer's fresh answers
+  were the ones missing. Now the threads with the latest news stay (a new reply in an old thread counts), still
+  oldest first, and the answer says plainly how many older threads were left out and how to see them.
+
+### Added
+
+- **A setting for how many comment threads an agent reads** (the Figaro window's settings, 20 to 1000, 200 until
+  changed), and two flags of `figaro comments`: `--max N` for one call, and `--since YYYY-MM-DD` (or a full ISO
+  time, UTC unless it names a zone) for only the threads with activity on or after that moment. The limit applies
+  to what `--since` leaves. A bridge older than this release ignores both flags, and the command says so.
+
 ## [1.15.1] — 2026-12-11
 
 ### Fixed

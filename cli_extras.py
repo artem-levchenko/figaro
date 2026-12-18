@@ -824,7 +824,9 @@ def cmd_comments(args):
     import comments_text
     if args.file and not CLI.TARGET:
         CLI.TARGET = args.file
-    payload = {k: v for k, v in (("target", CLI.TARGET), ("agent", CLI.AGENT)) if v}
+    payload = {k: v for k, v in (("target", CLI.TARGET), ("agent", CLI.AGENT), ("since", args.since)) if v}
+    if args.max is not None:
+        payload["max"] = args.max
     status, resp = CLI._request("POST", "/comments", payload, timeout=45)
     if status == 404:  # an older bridge has no such route (this one answers a missing file with 409)
         resp = {"ok": False, "error": "the bridge runs code older than `figaro comments`",
@@ -838,6 +840,8 @@ def cmd_comments(args):
         return 1
     threads = resp.get("comments") or []
     answers, note = None, None
+    if (args.since or args.max is not None) and "limit" not in resp:
+        say("  ⚠ the bridge runs code older than --max and --since: they were ignored")
     code = comments_text.pin_code(threads) if resp.get("connected") else None
     if code:
         _, got = CLI._exec(code, args.timeout, quick=True)
@@ -1142,6 +1146,12 @@ def add_parsers(sub, common):
     common(p)
     p.add_argument("file", nargs="?", default=None,
                    help="a Figma link or file key; default: the connected file, or -T")
+    p.add_argument("--max", type=int, default=None, metavar="N",
+                   help="list at most the N newest open threads (1 to 1000) instead of the number set in the "
+                        "Figaro window's settings (200 until changed)")
+    p.add_argument("--since", default=None, metavar="DATE",
+                   help="only threads with activity (the comment or a reply) on or after YYYY-MM-DD, "
+                        "or a full ISO time; UTC unless it names a zone")
 
     p = sub.add_parser("comment", help="write in the file's Figma comments: a new one on a layer, a reply "
                                        "(--reply), a reaction (--react), or delete one Figaro posted "

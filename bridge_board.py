@@ -527,7 +527,10 @@ async def handle(conn_id, m):
         if bridge.skip_release(m.get("version")):
             bridge_update.forget_failed("update")
     elif mtype == "set":
-        bridge_settings.switch(m.get("name"), m.get("on"))
+        if "value" in m:
+            bridge_settings.set_number(m.get("name"), m.get("value"))
+        else:
+            bridge_settings.switch(m.get("name"), m.get("on"))
     elif mtype == "check-update":
         bridge.look_now()
     elif bridge_review.window_message(m):

@@ -227,6 +227,12 @@ function load({ calm = false, layout = null, figma = null } = {}) {
       const el = { dataset: { field: "figma-token" }, value };
       for (const fn of listeners.input || []) fn({ target: el });
     },
+    // The comments number typed in its settings field and left.
+    limit(value) {
+      const el = { dataset: { field: "comments-limit" }, value };
+      for (const fn of listeners.change || []) fn({ target: el });
+      return el.value;
+    },
     enter() {
       const el = { dataset: { field: "figma-token" } };
       for (const fn of listeners.keydown || []) fn({ key: "Enter", target: el });
@@ -1049,6 +1055,16 @@ const RELEASE = "https://github.com/artem-levchenko/figaro/releases/tag/v1.2.0";
            /class="sw on" role="switch" aria-checked="true" aria-label="Sign agents' comments" data-act="set" data-name="sign"/.test(env.app())], [true, true]);
     env.click("set", null, { name: "sign" });
     check("…which tells the bridge", env.sent("set").slice(-1), [{ type: "set", name: "sign", on: false }]);
+    env.ws().sent.length = 0;
+    check("…no comments number from a bridge that has none", /data-field="comments-limit"/.test(env.app()), false);
+    env.board(files, { settings: Object.assign({ comments: 200 }, settings), notes, folder: "~/figaro", checked: 990 });
+    await env.clock.advance(400);
+    check("…and with one, a field with the number and its range",
+          [/data-field="comments-limit" min="20" max="1000" step="1" value="200"/.test(env.app())], [true]);
+    check("…a number typed in it tells the bridge", [env.limit("350"), env.sent("set").slice(-1)], ["350", [{ type: "set", name: "comments", value: 350 }]]);
+    env.ws().sent.length = 0;
+    check("…one out of range is kept inside it", [env.limit("5000"), env.sent("set").slice(-1)], ["1000", [{ type: "set", name: "comments", value: 1000 }]]);
+    check("…and nonsense changes nothing", [env.limit("abc"), env.sent("set").length], ["1000", 1]);
     env.ws().sent.length = 0;
     env.board(files, { settings: Object.assign({ reviewer: true }, settings), notes, folder: "~/figaro", checked: 990 });
     await env.clock.advance(400);

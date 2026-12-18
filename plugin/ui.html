@@ -465,6 +465,7 @@ div.tg { cursor: default; }  /* the version's row: nothing to open */
 .inp::placeholder { color: var(--is-faint); opacity: 1; }
 .inp.err, .inp.err:focus { box-shadow: inset 0 0 0 1.5px var(--err); }
 .inp.dim, .inp:disabled { color: var(--is-dim); }
+.inp.num { flex: none; width: 56px; font-family: var(--sys); text-align: right; }
 .fld .go { height: 24px; border-radius: 12px; padding: 0 12px; }
 .go:disabled { background: var(--is-fill-2); color: var(--is-faint); cursor: default; }
 .go .spin { --c: var(--is-dim); }
@@ -1617,6 +1618,16 @@ const SETS = [
   ["versions", "Save versions as agents work", "Before an agent first changes a file, then hourly. Everyone with access sees them in its version history"],
   ["sign", "Sign agents' comments", "Agents post comments in Figma under your account. This starts each one with [AI agent]"],
 ];
+// A number, not a switch: how many comment threads `figaro comments` lists (the newest).
+// The bridge refuses a number outside this range; a bridge without it has no `comments` on the board.
+const COMMENTS_LIMIT = { min: 20, max: 1000 };
+function limitRow(can) {
+  const n = board && board.settings && board.settings.comments;
+  if (typeof n !== "number") return "";
+  return '<div class="set"><span class="t"><b>Comments an agent reads</b><span>How many of a file\'s newest open comment threads `figaro comments` lists; '
+    + `${COMMENTS_LIMIT.min} to ${COMMENTS_LIMIT.max}. An agent can ask for more with --max</span></span>`
+    + `<input type="number" class="inp num" data-field="comments-limit" min="${COMMENTS_LIMIT.min}" max="${COMMENTS_LIMIT.max}" step="1" value="${n}" aria-label="Comments an agent reads"${can ? "" : " disabled"}></div>`;
+}
 function settingsView() {
   const can = conn === "ok" && !!(board && board.settings);
   const value = (k) => (board && board.settings ? board.settings[k] !== false : k === "sounds" ? !(board && !board.sounds) : true);
@@ -1630,7 +1641,7 @@ function settingsView() {
   }).join("");
   const off = can ? "" : `<p class="sets-off">${conn !== "ok" ? "They can change once the bridge is up." : "Restart the bridge to change them: it runs an older Figaro."}</p>`;
   return `<div class="head"><button type="button" class="back" data-act="back" aria-label="Back to the files">${ICON.left}<span>Back</span></button></div>`
-    + `<div class="slot"><div class="island">${sets}${off}</div></div>`
+    + `<div class="slot"><div class="island">${sets}${limitRow(can)}${off}</div></div>`
     + tokenCard()
     + versionCard();
 }
@@ -2312,6 +2323,18 @@ document.addEventListener("input", (e) => {
   const save = app.querySelector ? app.querySelector('[data-act="token-save"]') : null;
   if (save) save.disabled = !tokenDraft.trim();
   lastHtml = settingsView();  // the redraw that follows changes nothing
+});
+// The comments number: set when the field is left or Enter is pressed, kept inside its range.
+document.addEventListener("change", (e) => {
+  const el = e.target;
+  if (!el || !el.dataset || el.dataset.field !== "comments-limit" || !board || !board.settings) return;
+  const typed = Math.round(Number(el.value));
+  const n = Math.min(COMMENTS_LIMIT.max, Math.max(COMMENTS_LIMIT.min, Number.isFinite(typed) ? typed : board.settings.comments));
+  el.value = String(n);
+  if (n === board.settings.comments) return;
+  board.settings.comments = n;  // at once; the bridge's board says it again
+  send({ type: "set", name: "comments", value: n });
+  lastHtml = settingsView();
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && e.target && e.target.dataset && e.target.dataset.field === "figma-token") act("token-save", null, e.target);
