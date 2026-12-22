@@ -192,6 +192,42 @@ def test_a_changed_part_of_a_mixed_text_names_its_characters():
     assert [c["text"] for c in entry["changes"]] == ['size 14 → 20 on "Buy"']
 
 
+def tinted(overridden, opacity=0.12):
+    """The design with a dot in the chip. `overridden`: the chip's text and the dot's fill are
+    changed in this instance, and listed in the form Figma gives: the layers' own ids, a text
+    with both "characters" and "styledTextSegments"."""
+    spec = design()
+    card = spec["pages"][0]["children"][0]["children"][0]
+    chip = next(c for c in card["children"] if c["id"] == "1:30")
+    text, dot = "New", paint("#ffffff")
+    chip["overrides"] = []
+    if overridden:
+        # a colour and its opacity as one variable: Figma reads both, with one bound variable
+        text, dot = "Sale", paint("#000000", "V:tint", opacity=opacity)
+        chip["overrides"] = [{"id": "I1:30;5:4", "overriddenFields": ["fills"]},
+                             {"id": "I1:30;5:3", "overriddenFields": ["characters", "styledTextSegments"]}]
+    chip["children"][0].update(characters=text, segments=[seg(text, fill="#ffffff")])
+    chip["children"].append(layer("I1:30;5:4", "Dot", "RECTANGLE", fills=[dot]))
+    spec["library"][0]["children"][0]["children"].append(
+        layer("5:4", "Dot", "RECTANGLE", fills=[paint("#ffffff")]))
+    spec["vars"]["V:tint"] = "Ink/12"
+    return spec
+
+
+@needs_node
+def test_overrides_as_figma_lists_them_and_a_colour_with_its_opacity_in_one_variable():
+    def lines(a, b):
+        trees = [read(spec)[0]["results"][0]["tree"] for spec in (a, b)]
+        return [snapshots.entry_line(e) for e in snapshots.compare(*trees)]
+
+    assert lines(tinted(False), tinted(True)) == [
+        "Card > Chip > Dot (I1:30;5:4): fill #ffffff → Ink/12",
+        'Card > Chip > Badge (I1:30;5:3): text "New" → "Sale"',
+    ]
+    assert lines(tinted(True), tinted(True, opacity=0.2)) == [
+        "Card > Chip > Dot (I1:30;5:4): fill Ink/12: value #000000 12% → #000000 20%"]
+
+
 @needs_node
 def test_done_reads_the_frames_of_the_changed_layers_within_its_limits():
     spec = design()
