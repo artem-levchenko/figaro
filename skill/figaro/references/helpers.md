@@ -112,6 +112,39 @@ A component the file already has (its own or a library's; `inspect` prints its i
 A text's font to a variable: `text.setBoundVariable("fontSize", v)` — and the same for `fontFamily`,
 `fontStyle`, `fontWeight`, `lineHeight`, `letterSpacing` and `paragraphSpacing`.
 
+## Libraries
+
+**`figaro ds`** reads Figma's REST API with the designer's token (`library_content:read`): no plugin, no open
+file. The words must each be in an entry's name, page, frame or description; names come first. A component set
+is one entry: its axes and values, the set's key, and the key of the variant that fits the words, else of a
+plain one. 30 entries at most (`--limit N`). A library is read again after a day (the kept copy answers when
+that fails), `--refresh` reads it now; `--json` gives data. It lists no variables: see "Recipes". Use a key with
+`h.importComp(key)`, `importComponentSetByKeyAsync` or `importStyleByKeyAsync`. An import needs the library
+enabled in your file, and can hang (`pitfalls.md`, "Connection and the queue").
+
+**`figaro libs`** prints the libraries the layers use, with counts of components, styles and variables, then up
+to two lists, each line with up to three layers. `file` reads every page (slow in a big one), a layer or `sel`
+just that; 30 lines a list (`--all`), `--json` gives data.
+
+- **To check** (no problem by itself): components and styles from a library not seen as enabled here. A library
+  of styles or icons alone may be enabled all the same: say so to the user.
+- **Problems:** local components deleted but still used; components and styles published no more (or never in
+  a library REST can see); ones from a library the token's account can't open; variables of a collection that is
+  in no enabled library (a hidden one is named as maybe one).
+
+Overrides and swapped icons inside instances count. What a library's component holds or its style binds is the
+library's. Of what is put into a slot, only the instances are read. Which library a component or a style is
+from, and whether it is still published, only the REST API says: that takes the token with
+`library_assets:read` (40 keys a run, kept: run it again when it says some weren't checked), and
+`file_metadata:read` names a library that isn't open. Without a token it uses what `ds` read and says what it
+couldn't tell. Never import a key to find such a thing out: an import can hang for minutes, and puts a copy of
+the newest version in the file.
+
+**`figaro libs --publish`** lists the file's components, styles, variables and collections that are new or
+changed since the last publish, new components under their pages; one line when it was never published. A kit
+often keeps sandbox or draft pages unpublished on purpose: name those pages and ask, don't call them a mistake.
+Deleted things can't be listed (Figma's Publish dialog shows them). Publishing is the designer's.
+
 ## Control
 
 `h.ck()` throws as soon as the script's `--timeout` has passed. Call it on every iteration of a long
