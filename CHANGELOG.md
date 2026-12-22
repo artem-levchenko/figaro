@@ -9,6 +9,8 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+## [1.18.0] — 2026-12-22
+
 ### Added
 
 - **Two flags of `figaro comments`:** `--max N` lists up to N threads for one call (1 to 1000, 200 without it),
