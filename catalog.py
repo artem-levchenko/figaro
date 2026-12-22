@@ -227,16 +227,23 @@ def _points(word, variant):
     return 1 if word in low else 0
 
 
+def _left_off(words, variant):
+    """How many False (No, Off) values a variant has on the axes no word is about."""
+    return sum(value.casefold() in FALSE and not any(w in axis.casefold() or w in value.casefold() for w in words)
+               for axis, value in _props(variant))
+
+
 def _variant(entry, words, missing):
     """(name, key) of the variant of a set that has every word of `missing`, the one the words
-    speak for most, then with most "Default" values, then the first listed."""
+    speak for most, then with most "Default" values, then with most switched off among the axes
+    nobody asked about, then the first listed."""
     best, score = None, None
     for name, key in entry.get("variants", []):
         low = name.casefold()
         if any(w not in low for w in missing):
             continue
         values = [v.casefold() for _, v in _props(name)]
-        mine = (sum(_points(w, name) for w in words), values.count("default"))
+        mine = (sum(_points(w, name) for w in words), values.count("default"), _left_off(words, name))
         if score is None or mine > score:
             best, score = (name, key), mine
     return best

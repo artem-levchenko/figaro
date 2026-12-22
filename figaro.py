@@ -1350,7 +1350,12 @@ def main():
     # `figaro -T KEY "<js>"`: the flags moved behind the script, so the script is the command now
     if len(sys.argv) >= 2 and sys.argv[1] not in DISPATCH and not sys.argv[1].startswith("-"):
         sys.argv.insert(1, "exec")
-    args = ap.parse_args()
+    args, extra = ap.parse_known_args()
+    if extra:
+        # argparse stops taking a command's words at the first flag: `ds <library> --refresh button`
+        if args.cmd != "ds" or any(len(t) > 1 and t.startswith("-") for t in extra):
+            ap.error("unrecognized arguments: " + " ".join(extra))
+        args.words += extra
 
     if args.cmd is None:
         ap.print_help()

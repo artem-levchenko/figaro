@@ -734,3 +734,64 @@ def test_a_refusal_for_one_library_does_not_stop_the_others(monkeypatch, capsys)
 def test_every_text_that_names_a_new_tokens_scopes_names_the_librarys():
     for text in (bridge_comments.WRITE_REFUSED, bridge_comments.FAILS["rejected"][1], bridge_library.SCOPES):
         assert "library_content:read" in text and "file_versions:read" in text
+
+
+# ─── flags among the words ────────────────────────────────────────────────
+
+FLAG_CASES = {"limit": (["--limit", "7"], "limit", 7), "limit-equals": (["--limit=7"], "limit", 7),
+              "json": (["--json"], "json", True), "refresh": (["--refresh"], "refresh", True),
+              "target": (["-T", "Draft"], "target", "Draft"), "agent": (["-A", "me"], "agent", "me")}
+
+
+@pytest.mark.parametrize("place", [0, 1, 2, 3], ids=["before", "after-library", "between-words", "after"])
+@pytest.mark.parametrize("case", list(FLAG_CASES))
+def test_a_flag_goes_anywhere_among_the_words(monkeypatch, case, place):
+    flag, name, want = FLAG_CASES[case]
+    words = [KEY, "button", "primary"]
+    got = []
+    monkeypatch.setitem(figaro.DISPATCH, "ds", lambda args: got.append(args) or 0)
+    monkeypatch.setattr(sys, "argv", ["figaro", "ds", *words[:place], *flag, *words[place:]])
+    with pytest.raises(SystemExit) as done:
+        figaro.main()
+    assert done.value.code == 0
+    assert got[0].words == words and getattr(got[0], name) == want
+
+
+def test_several_flags_between_the_words_reach_the_search(monkeypatch, capsys):
+    async def body(figma, b):
+        await b.ds(LINK)
+        code, out, _ = await b.ds(LINK, "--refresh", "button", "--json", "primary", "--limit", "1", "-A", "me")
+        data = json.loads(out)
+        assert code == 0 and data["words"] == ["button", "primary"] and len(data["matches"]) == 1
+        assert len(figma.seen) == 6  # read again
+
+    scenario(monkeypatch, capsys, body)
+
+
+@pytest.mark.parametrize("argv", [["ds", KEY, "--bogus", "button"], ["ds", KEY, "--json", "button", "--bogus"],
+                                  ["sel", "button"], ["rm", "1:2", "--raw", "--bogus"]],
+                         ids=["between", "after", "another-command", "another-flag"])
+def test_what_is_no_word_is_still_refused(monkeypatch, capsys, argv):
+    monkeypatch.setattr(sys, "argv", ["figaro", *argv])
+    with pytest.raises(SystemExit) as done:
+        figaro.main()
+    assert done.value.code == 2 and "unrecognized arguments" in capsys.readouterr().err
+
+
+# ─── a tie between variants ───────────────────────────────────────────────
+
+ICONS = [["Type=Secondary, State=Default, Mini=True, Icon only=True", "mini"],
+         ["Type=Secondary, State=Default, Mini=False, Icon only=True", "full"],
+         ["Type=Secondary, State=Default, Mini=False, Icon only=False", "text"]]
+
+
+@pytest.mark.parametrize("words,variants,want", [
+    ("button icon only", ICONS, "full"),           # Mini, which nobody asked for, is off
+    ("button icon only", ICONS[:1], "mini"),       # …unless no such variant is listed
+    ("button icon only mini", ICONS, "mini"),      # asked for: on
+    ("button", ICONS, "text"),                     # no word about an axis: the most switched off
+    ("button icon only", [["State=Hover, Mini=False, Icon only=True", "hover"],
+                          ["State=Default, Mini=True, Icon only=True", "rest"]], "rest"),  # Default first
+], ids=["unasked-off", "only-listed", "asked", "plain", "default-first"])
+def test_a_tie_goes_to_the_variant_with_more_switched_off(words, variants, want):
+    assert fits(words, variants)[0] == want

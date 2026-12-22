@@ -236,7 +236,9 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   bridge. `catalog.py` is the CLI's side of `figaro ds`, lazy imported by `cli_extras.py`: the catalogue kept
   in `<STATE_DIR>/libraries/<file key>.json` (folder 0700, file 0600, `FRESH` a day; its mtime is when it
   was last used, and one unused for `KEEP_DAYS` goes when another is saved; a file that publishes nothing is
-  not kept), the search (the name of a True/False axis picks its True variant) and the text.
+  not kept), the search (the name of a True/False axis picks its True variant; an axis nobody asked about is
+  preferred False) and the text. `ds` takes its flags anywhere among its words (`main` joins what argparse
+  leaves over).
 - `bridge_review.py` — the Reviewer, a built-in agent in each file's Agents (`board.files[].reviewer`, only
   with the settings' Reviewer on). Its switch is per file, kept by file key in `reviewer.json` next to the token,
   off by default. `bridge_board.finished` hands it the layers a script changed (`track`: the ids of `changes.top`
