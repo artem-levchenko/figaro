@@ -162,6 +162,7 @@ function load({ calm = false, layout = null, figma = null } = {}) {
     ws: () => sockets[sockets.length - 1],
     // The window's tab comes back into view.
     show: () => { document.visibilityState = "visible"; for (const fn of listeners.visibilitychange || []) fn({}); },
+    hide: () => { document.visibilityState = "hidden"; for (const fn of listeners.visibilitychange || []) fn({}); },
     tone: () => { const c = contexts.find((x) => x.oscs.some((o) => o.frequency.value === 20)); return c ? c.state : "none"; },
     heard: () => voices.splice(0),  // the sounds' layers since the last look
     audio,
@@ -430,6 +431,13 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     env.identity("Dashboard", "KEY1");
     env.ws().open();
     check("hello carries the file", env.sent("hello").map((m) => m.name).pop(), "Dashboard");
+    // Figma loads from a library only while the file's tab is on the screen: the bridge is told
+    check("…and that the tab is hidden", env.sent("hello").map((m) => m.visible).pop(), false);
+    env.show();
+    env.hide();
+    check("a tab shown or hidden is told to the bridge", env.sent("visible").map((m) => m.visible), [true, false]);
+    env.identity("Dashboard", "KEY1");
+    check("…and a later hello says how it is then", env.sent("hello").map((m) => m.visible).pop(), false);
     env.board([file("KEY1", "Dashboard", { agents: [agent("designer", { since: ago(12), last: ago(1), busy: true })] })]);
     await env.clock.advance(400);
     const closed = env.html();

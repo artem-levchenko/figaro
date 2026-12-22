@@ -652,14 +652,14 @@ def test_two_documents_sharing_a_name_stay_ambiguous():
     ('in get_currentUser: "currentuser" permission not specified in manifest.json', "figma.currentUser"),
     ("Unable to find a variant matching", "h.variantsOf"),
     ("aborted: figma.importComponentByKeyAsync() did not answer before --timeout ran out — the script "
-     "was stopped", "library requests do not answer right now"),
+     "was stopped", "Figma loads from a library only while this file's tab is on the screen"),
     ("figma.importComponentByKeyAsync() did not answer in 20 s, the limit for library requests "
      "(--import-timeout)", "getMainComponentAsync()).createInstance()"),
     ("figma.importStyleByKeyAsync() did not answer in 3 s, the limit for library requests "
-     "(--import-timeout), cut short as one like it had just not answered", "open the Assets panel in this file"),
-    # doctor tries other keys than the script's, and the copy comes only after the library limit
+     "(--import-timeout), cut short as one like it had just not answered",
+     "Ask the designer to bring it to the front for a few seconds"),
     ("figma.importStyleByKeyAsync() did not answer in 20 s, the limit for library requests (--import-timeout)",
-     "`figaro doctor` says whether imports answer at all"),
+     "Keep imports in a short script of their own"),
     ("aborted: figma.importStyleByKeyAsync() did not answer before --timeout ran out — the script was stopped",
      "when the library limit ends the import, h.importComp"),
     ("aborted: --timeout ran out while the script waited for figma.importStyleByKeyAsync() — the script "
@@ -675,6 +675,77 @@ def test_find_hint(error_text, expected):
         assert hint is None
     else:
         assert expected in hint
+
+
+LIBRARY_ERRORS = [
+    "figma.importComponentByKeyAsync() did not answer in 20 s, the limit for library requests (--import-timeout)",
+    "aborted: figma.importComponentByKeyAsync() did not answer before --timeout ran out — the script was stopped",
+]
+
+
+@pytest.mark.parametrize("error", LIBRARY_ERRORS)
+@pytest.mark.parametrize("visible, cause", [
+    (False, "This file's tab is hidden. Figma loads"),
+    # a window that always says it is shown, and one that says nothing: a likely cause only
+    (True, "The likely cause: this file's tab is hidden. Figma loads"),
+    (None, "The likely cause: this file's tab is hidden. Figma loads"),
+])
+def test_the_hint_of_a_library_call_names_the_tab(error, visible, cause):
+    hint = bridge.find_hint(error, visible)
+    assert cause in hint
+    assert ("likely" in hint) is (visible is not False)
+    way = [hint.index(part) for part in (cause, "bring it to the front", "an instance on the page",
+                                         "nothing published in an enabled library")]
+    assert way == sorted(way)
+    assert "Assets" not in hint and "\0" not in hint
+
+
+def test_status_and_the_hint_follow_the_windows_tab():
+    """The window says in `hello` whether Figma shows its tab, and says when that changes."""
+    async def go():
+        c = await make_client()
+        plugin = await c.ws_connect("/plugin", headers={"Origin": "null"})
+
+        async def shown():
+            files = (await (await c.get("/status")).json())["files"]
+            return files[0].get("visible", "not said")
+
+        async def say(**m):
+            await plugin.send_str(json.dumps(m))
+
+        async def fail():
+            script = asyncio.create_task(c.post("/exec", json={"code": "x", "timeout": 10}))
+            msg = {}
+            while msg.get("type") != "exec":
+                msg = json.loads((await plugin.receive()).data)
+            await say(type="error", id=msg["id"], text=LIBRARY_ERRORS[0])
+            return (await (await script).json())["hint"]
+
+        def kept(value):
+            return lambda: [i.get("visible", "not said") for i in bridge.PLUGINS.values()] == [value]
+
+        await say(type="hello", name="A", docSig="aaa111")  # an older window
+        assert await until(lambda: any(i.get("hello") for i in bridge.PLUGINS.values()))
+        assert await shown() == "not said"
+        assert "The likely cause" in await fail()
+
+        await say(type="hello", name="A", docSig="aaa111", visible=False)
+        assert await until(kept(False))
+        assert await shown() is False
+        assert "This file's tab is hidden" in await fail()
+
+        await say(type="visible", visible=True)
+        assert await until(kept(True))
+        assert await shown() is True
+        assert "The likely cause" in await fail()
+
+        await say(type="visible", visible="no")  # neither yes nor no: kept as it was
+        assert await shown() is True
+        await say(type="visible", visible=False)
+        assert await until(kept(False))
+        await plugin.close()
+        await c.close()
+    run(go())
 
 
 # ─── result shape (the plugin ships each value once) ──────────────────────

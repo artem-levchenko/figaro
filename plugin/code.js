@@ -576,14 +576,14 @@ const GATES = new Map();  // exec id -> fail()
 // the deadline was not a call that hung.
 //
 // A library call (import by key, figma.teamLibrary) has a shorter limit of its
-// own, `importMs` (--import-timeout, IMPORT_LIMIT_MS by default): on 2026-11-28
-// importComponentByKeyAsync went 25 to 420 s without an answer in two files, for
-// a component the file already used, and 40 minutes later took 89 ms. At the
+// own, `importMs` (--import-timeout, IMPORT_LIMIT_MS by default): Figma loads
+// from a library only while the file's tab is on the screen, and on a hidden one
+// an import of what the session hasn't loaded waits until it is shown. At the
 // limit the call fails with an error the script can catch and go on without the
 // import; uncaught, the reply names the call and how long it waited, and the
 // change report says what the script had done before it. After one has hit its
 // limit, later ones of its kind get only `shortMs` until one of them answers: a
-// file where imports hang kept a script with nine of them three minutes. A call
+// file where imports waited kept a script with nine of them three minutes. A call
 // that was given up on and answers after all shows its kind is slow, not hung:
 // nothing of it is cut short again in that script (one key that hangs, then
 // healthy imports of a few seconds each, would else all fail).

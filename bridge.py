@@ -415,25 +415,23 @@ async def guard(request: web.Request, handler):
 FROZEN_HINT = ("node.fills, node.strokes, node.effects and their paints are frozen: copy the array "
                "(JSON.parse(JSON.stringify(node.fills))), change the copy and assign it whole, "
                "or use h.solid(), h.bF(), h.bS()")
-# Import by key and figma.teamLibrary go without an answer at times, for minutes
-# or hours (25 to 420 s on 2026-11-28), in one file and not in another, its
-# library enabled in both. On 2026-12-22 one file answered imports of variables
-# and styles and never those of components; another answered none of them; the
-# list of libraries answered in both. Opening the Assets panel was enough that
-# day to get them answering again, and a layer's own component needs no import.
-# A key no library published can hang too, in a file whose real imports answer.
-LIBRARY_HINT = ("library requests do not answer right now, or no enabled library publishes this key: such a "
-                "key can hang instead of failing, in a healthy file too (`figaro doctor` says whether imports "
-                "answer at all). A hang "
-                "can last minutes or hours, in one file and not in another, and components can hang while "
-                "variables and styles answer. The shortest way out, in this order: take it from an instance on "
-                "the page, (await inst.getMainComponentAsync()).createInstance(), and a style or a variable by "
-                "id (`figaro inspect` of a layer that uses it prints the id; when the library limit ends the import, "
+# Figma loads from a library only while the file's tab is on the screen: on a
+# hidden one an import of what the session hasn't loaded waits, and finishes about
+# 2 s after the tab is shown (checked live on 2026-12-22). The hangs seen before,
+# 25 to 420 s on 2026-11-28, fit it, though the tab wasn't checked then. A layer's
+# own component needs no import. find_hint puts in TAB what the window says of
+# the tab: certain only when it says hidden.
+TAB = "\0tab\0"
+TAB_HIDDEN = "This file's tab is hidden"
+TAB_LIKELY = "The likely cause: this file's tab is hidden"
+LIBRARY_HINT = (TAB + ". Figma loads from a library only while this file's tab is on the screen. Ask the "
+                "designer to bring it to the front for a few seconds, then run it again: the import goes on by "
+                "itself and answers at once. Or take the component from an instance on the page, "
+                "(await inst.getMainComponentAsync()).createInstance(), and a style or a variable by id "
+                "(`figaro inspect` of a layer that uses it prints the id; when the library limit ends the import, "
                 "h.importComp, h.var_ and the other helpers that import by key do this on their own for what the "
-                "open page uses, not when --timeout comes first); else ask the user "
-                "to open the Assets panel in this file and wait a few seconds, and only if that doesn't help to "
-                "insert any library component from it (and delete it); else go on without it (a script can catch "
-                "the error). Don't retry in a loop")
+                "open page uses, not when --timeout comes first). The key may also be of nothing published in an "
+                "enabled library: such a key can hang instead of failing. Don't retry in a loop")
 ERROR_HINTS = [
     # The errors agents hit most come first, so they win over the broader
     # matches below.
@@ -459,9 +457,8 @@ ERROR_HINTS = [
      "seconds: import each component, style or variable once, and take what the file already has "
      "by id"),
     ("the limit for library requests",  # a library call past --import-timeout (plugin/code.js makeGate)
-     LIBRARY_HINT + ". `figaro doctor`'s library line says which kinds of import answer. Keep imports "
-     "in a short script of their own before a large edit, so a hung one does not hold the file's queue "
-     "in the middle of the work"),
+     LIBRARY_HINT + ". Keep imports in a short script of their own before a large edit, so a waiting one "
+     "does not hold the file's queue in the middle of the work"),
     ("did not answer before --timeout ran out",
      "Figma never answered this call: the script was stopped and the file is free. If it was an "
      "import by key or figma.teamLibrary: " + LIBRARY_HINT),
@@ -545,13 +542,15 @@ ERROR_HINTS = [
 ]
 
 
-def find_hint(error_text):
+def find_hint(error_text, visible=None):
+    """The hint for an error of a script, or None. `visible`: whether the file's
+    tab is on the screen, as its window says; None from an older window."""
     if not error_text:
         return None
     low = error_text.lower()
     for needle, hint in ERROR_HINTS:
         if needle.lower() in low:
-            return hint
+            return hint.replace(TAB, TAB_HIDDEN if visible is False else TAB_LIKELY)
     return None
 
 
@@ -601,6 +600,12 @@ async def _broadcast_peers():
 def _text(value):
     """A field of a window's hello: a non-empty string, or None."""
     return value if isinstance(value, str) and value else None
+
+
+def _see(conn_id, visible):
+    """Keep whether a window's tab is on the screen; an older window never says."""
+    if conn_id in PLUGINS and isinstance(visible, bool):
+        PLUGINS[conn_id]["visible"] = visible
 
 
 def _in_flight(conn_id):
@@ -678,6 +683,7 @@ async def plugin_ws_handler(request: web.Request):
                 PLUGINS[conn_id]["docSig"] = doc_sig
                 PLUGINS[conn_id]["hello"] = True
                 PLUGINS[conn_id]["pluginVersion"] = version
+                _see(conn_id, m.get("visible"))
                 # What this build does beyond exec (undo, reload, …).
                 caps = m.get("caps")
                 PLUGINS[conn_id]["caps"] = (
@@ -705,6 +711,10 @@ async def plugin_ws_handler(request: web.Request):
                 fut = PLUGINS.get(conn_id, {}).pop("pong", None)
                 if fut is not None and not fut.done():
                     fut.set_result(True)
+                continue
+
+            if mtype == "visible":  # Figma shows the window's tab, or hid it
+                _see(conn_id, m.get("visible"))
                 continue
 
             # A button in the window: Stop, Update, Reload — from a window that
@@ -1076,7 +1086,7 @@ def _remember_late(orphan, m, mtype):
     if not ok:
         text = str(m.get("text") or "unknown error")
         rec["error"] = text if len(text) <= 1000 else text[:1000] + "…"
-        rec["hint"] = find_hint(text)
+        rec["hint"] = find_hint(text, (PLUGINS.get(orphan.get("conn")) or {}).get("visible"))
         for k in ("line", "source"):
             if m.get(k) is not None:
                 rec[k] = m[k]
@@ -1307,7 +1317,7 @@ def _reply_body(entry, result, meta=None):
         body = {
             "ok": False,
             "error": error_text,
-            "hint": find_hint(error_text),
+            "hint": find_hint(error_text, (PLUGINS.get(entry.get("conn")) or {}).get("visible")),
             "stack": result.get("stack"),
             "logs": entry["logs"],
             "elapsed_ms": elapsed_ms,
@@ -1439,6 +1449,8 @@ def _files_payload():
         entry = {"name": i.get("name"), "fileKey": i.get("fileKey"), "conn": cid[:8],
                  "doc": i.get("docSig"),
                  "plugin": i.get("pluginVersion"), "outdated": plugin_outdated(i)}
+        if "visible" in i:  # whether Figma shows the file's tab; an older window doesn't say
+            entry["visible"] = i["visible"]
         q = QUEUE.get(_doc_key(cid)) or {}
         running = q.get("running")
         entry["queue"] = {

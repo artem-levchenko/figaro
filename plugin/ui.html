@@ -586,6 +586,11 @@ let ws = null;
 let reconnectTimer = null;
 let identity = { fileKey: null, name: null, docSig: null, pluginVersion: null, caps: [] };
 
+// Whether Figma shows this file's tab: on a hidden one it loads nothing from a
+// library, which the bridge tells agents (find_hint, figaro doctor). Only
+// "hidden" counts as not shown.
+const tabShown = () => document.visibilityState !== "hidden";
+
 function sendHello() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   try {
@@ -594,6 +599,7 @@ function sendHello() {
       fileKey: identity.fileKey, name: identity.name, docSig: identity.docSig,
       caps: identity.caps,  // what the sandbox can do beyond exec
       awake: awakeState(),
+      visible: tabShown(),
     }));
   } catch (e) {}
 }
@@ -2699,7 +2705,8 @@ window.onmessage = (e) => {
 };
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState !== "visible") return;
+  send({ type: "visible", visible: tabShown() });  // while the socket isn't open, its hello will say
+  if (!tabShown()) return;
   if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
     log("[ws] tab visible again — reconnecting now");
     connect();
