@@ -71,8 +71,9 @@ figaro reload -T "<link>"                # load a changed plugin/ into the runni
 
 Tests run in parallel too, on a busy machine: a test waits for the state (`until`, `shows`, a fake plugin that
 answers when the test lets it), not for a fixed pause or under a tight time limit; it takes a free port and a
-folder of its own, writes nothing in the checkout, and leaves no process or file behind. `--dist loadgroup`
-keeps the tests that share the checkout's venv (`xdist_group("venv")`) on one worker.
+folder of its own, writes nothing in the checkout, and leaves no process or file behind. The exception is
+`tests/test_install_ps1.py`, which installs into the checkout's venv (`figaro.exe`); `--dist loadgroup` keeps
+the tests that share that venv (`xdist_group("venv")`) on one worker.
 
 On Windows, in PowerShell:
 

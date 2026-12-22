@@ -959,22 +959,27 @@ def test_a_second_start_waits_for_the_first_and_starts_nothing(tmp_path, monkeyp
     runs = fake_start(tmp_path, monkeypatch)
     port = free_port()
     lock = cli_extras._start_lock(port)  # another figaro call is starting it
-    server = http.server.HTTPServer(("127.0.0.1", port), Status)
+    servers = []
     released = threading.Event()
 
     def the_other_call_is_done():
         time.sleep(0.5)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # its bridge listens only now: a call that didn't wait finds nothing
+        servers.append(http.server.HTTPServer(("127.0.0.1", port), Status))
+        threading.Thread(target=servers[0].serve_forever, daemon=True).start()
         released.set()
         lock.unlink()
-    threading.Thread(target=the_other_call_is_done, daemon=True).start()
+    other = threading.Thread(target=the_other_call_is_done, daemon=True)
+    other.start()
     try:
         assert cli_extras.autostart("127.0.0.1", port) is True
         assert released.is_set() and not runs.exists()  # it waited for the lock
         assert "starting it" not in capsys.readouterr().err
     finally:
-        server.shutdown()
-        server.server_close()
+        other.join(10)
+        for server in servers:
+            server.shutdown()
+            server.server_close()
 
 
 def test_a_start_lock_left_by_a_call_that_died_is_taken_over():

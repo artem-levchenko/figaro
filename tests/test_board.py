@@ -354,10 +354,12 @@ def test_a_window_that_closes_mid_script_leaves_its_file_red_for_a_while(quick_r
             assert await until(lambda: hasattr(a, "hung"))  # the script is in the window
             if timed_out:
                 assert (await call).status == 504  # it gave up on its own; then the window goes
+            assert await until(lambda: len(boards(b)[-1]["files"]) == 2)
+            n = len(boards(b))  # only what comes after its going: at first b was alone too
             await a.__aexit__()
             r = await call
             assert r.status == (504 if timed_out else 500)
-            gone = lambda: [m for m in boards(b) if [f["name"] for f in m["files"]] == ["UI kit"]]  # noqa: E731
+            gone = lambda: [m for m in boards(b)[n:] if [f["name"] for f in m["files"]] == ["UI kit"]]  # noqa: E731
             assert await until(gone)
             assert gone()[0]["lost"] == []  # not yet: a restart (Hot reload) may yet come back
             assert await until(lambda: boards(b)[-1]["lost"] != [])
@@ -372,7 +374,9 @@ def test_a_window_that_closes_mid_script_leaves_its_file_red_for_a_while(quick_r
     run(go())
 
 
-def test_a_window_back_in_time_takes_the_red_off(quick_red):
+def test_a_window_back_in_time_takes_the_red_off(quick_red, monkeypatch):
+    monkeypatch.setattr(bridge_board, "LOST_KEEP", 60)  # so only the window coming back can clear it
+
     async def go():
         c = await make_client()
         async with FakePlugin(c, name="UI kit", key="KEY2", caps=CAPS) as b:
@@ -381,7 +385,9 @@ def test_a_window_back_in_time_takes_the_red_off(quick_red):
             assert await until(lambda: hasattr(a, "hung"))  # the script is in the window
             await a.__aexit__()
             assert (await call).status == 500
+            assert await until(lambda: bridge_board.LOST)
             async with FakePlugin(c, name="Dashboard", key="KEY1", caps=CAPS):
+                assert await until(lambda: not bridge_board.LOST)
                 assert await until(lambda: boards(b)[-1]["lost"] == [] and island(b, "Dashboard")["stuck"] is None)
             assert await until(lambda: [f["name"] for f in boards(b)[-1]["files"]] == ["UI kit"])
             assert boards(b)[-1]["lost"] == []  # closed with no script running: it just goes
