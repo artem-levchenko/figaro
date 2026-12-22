@@ -388,6 +388,10 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   `componentProperties` on the nested instance. A swapped instance keeps its id (`I<instance>;<layer>`); the
   layers inside it get new ids, and their overrides come along under those. So `snapshots.py` records every
   nested instance's component and properties.
+- **A library component's layers can't be found by the id after the `;`** of an instance's layer: it is the
+  id in the library's file. The component from `getMainComponentAsync()` has local ids, and the layer is the
+  one at the same index path in it (checked live), which `snapshots.py` takes only when types, names and
+  nested components match.
 - **`figma.skipInvisibleInstanceChildren` stays as a script left it**, for the next scripts too. While it is
   on, a hidden layer inside an instance can't be read at all, not even its `name` (`The node (instance
   sublayer or table cell) with id … does not exist`, checked live). The read script of `snapshots.py` turns it

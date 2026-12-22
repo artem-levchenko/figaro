@@ -29,19 +29,19 @@ STUB = r"""
 // through stdin: Windows cuts a command line at 32767 characters
 const [code, spec] = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const MIXED = Symbol("mixed");
-const byId = {};
+const byId = {}, all = {};  // `all`: what only getMainComponentAsync gives, too
 let checks = 0;
 const build = (s, parent) => {
   const n = Object.assign({}, s);
   n.parent = parent;
-  byId[n.id] = n;
+  byId[n.id] = all[n.id] = n;
   for (const k of Object.keys(n)) if (n[k] === "MIXED") n[k] = MIXED;
   if (s.children) n.children = s.children.map((c) => build(c, n));
   if ((spec.broken || []).includes(n.id)) {
     Object.defineProperty(n, "opacity", { get: () => { throw new Error("boom"); } });
   }
   if (n.type === "TEXT") n.getStyledTextSegments = () => n.segments || [];
-  if (n.type === "INSTANCE") n.getMainComponentAsync = async () => (n.main ? byId[n.main] : null);
+  if (n.type === "INSTANCE") n.getMainComponentAsync = async () => (n.main ? all[n.main] : null);
   n.findAllWithCriteria = (q) => {
     const out = [];
     const go = (m) => {
@@ -814,6 +814,106 @@ def test_the_script_records_every_nested_instance():
     assert nested["I1:40;8:3"]["ref"] == "Icon#9:1"
     # the plugin's switch is left as it was
     assert stub_run(snapshots.read_code(["1:10"]), spec)["skip"] is True
+
+
+# A library's component: its layers have ids of this file, the ids after the ";" are those of the
+# library's own file, and getNodeById finds nothing by them.
+def box(id, name="Bg", type="RECTANGLE", fill="#000000", **kw):
+    return layer(id, name, type, fills=[paint(fill)], **kw)
+
+
+def library_case(child, twin, fields=("fills",), library=()):
+    """An instance "1:50" of the library's "6:30", with `child` overridden; `twin`: the
+    component's layer at the same place."""
+    instance = layer("1:50", "Card", "INSTANCE", main="6:30", componentProperties={},
+                     children=[child], overrides=[override(child["id"], *fields)])
+    frame = layer("1:10", "Frame", children=[instance])
+    return {"pages": [{"id": "0:1", "name": "Page 1", "type": "PAGE", "children": [frame]}],
+            "library": [layer("6:30", "Card", "COMPONENT", componentProperties={}, children=[twin]),
+                        *library]}
+
+
+def base_of(spec, id, **kw):
+    """The component's values the script took for the override of `id`, or None."""
+    tree = read(spec, **kw)[0]["results"][0]["tree"]
+    return tree["kids"][0]["inst"]["over"][id].get("base")
+
+
+def fill_of(state):
+    return state["fills"][0]["color"] if state else None
+
+
+@needs_node
+def test_a_library_component_s_layer_is_found_by_its_place():
+    spec = library_case(box("I1:50;23:529", fill="#ff0000"), box("6:31"))
+    assert fill_of(base_of(spec, "I1:50;23:529")) == "#000000"
+    # the component can't be found by its own id either: the one the instance gives is read
+    assert fill_of(base_of(dict(spec, hideFromSync=["6:30", "6:31"]), "I1:50;23:529")) == "#000000"
+
+
+@needs_node
+def test_diff_tells_a_library_component_s_old_value_when_a_layer_is_overridden_or_reset():
+    before = library_case(box("I1:50;23:529"), box("6:31"))
+    before["pages"][0]["children"][0]["children"][0]["overrides"] = []
+    after = library_case(box("I1:50;23:529", fill="#ff0000"), box("6:31"))
+    [changed] = told(before, after)
+    assert "fill #000000 → #ff0000" in changed
+    [reset] = told(after, before)
+    assert "fill #ff0000 → #000000" in reset
+
+
+@needs_node
+def test_a_layer_in_a_library_component_s_nested_instance_is_the_component_s_own():
+    def row(id, at, fill):  # an instance of the library's "9:1"
+        return layer(id, "Row", "INSTANCE", main="9:1", componentProperties={}, overrides=[],
+                     children=[box(f"{at};45:406", fill=fill)])
+
+    nested = layer("9:1", "Row", "COMPONENT", componentProperties={}, children=[box("9:2", fill="#111111")])
+    spec = library_case(row("I1:50;387:5612", "I1:50;387:5612", "#ff0000"), row("6:33", "I6:33", "#00ff00"),
+                        library=[nested])
+    spec["pages"][0]["children"][0]["children"][0]["overrides"] = [override("I1:50;387:5612;45:406", "fills")]
+    # with the component's own override of it, not what "Row" has
+    assert fill_of(base_of(spec, "I1:50;387:5612;45:406")) == "#00ff00"
+    # "Row" swapped for another in this instance: what is at its place is no longer the same layer
+    spec["pages"][0]["children"][0]["children"][0]["children"][0]["main"] = "9:5"
+    spec["library"].append(layer("9:5", "Tab", "COMPONENT", componentProperties={}, children=[box("9:6")]))
+    assert base_of(spec, "I1:50;387:5612;45:406") is None
+
+
+@needs_node
+def test_an_override_of_a_library_component_s_nested_instance_has_its_base():
+    def row(id, **kw):
+        return layer(id, "Row", "INSTANCE", main="9:1", componentProperties={}, overrides=[],
+                     children=[box(f"{id};45:406")], **kw)
+
+    spec = library_case(row("I1:50;61956:119957", opacity=0.5), row("6:31"), fields=["opacity"], library=[
+        layer("9:1", "Row", "COMPONENT", componentProperties={}, children=[box("9:2")])])
+    base = base_of(spec, "I1:50;61956:119957")
+    assert base["id"] == "6:31" and "opacity" not in base
+
+
+@needs_node
+@pytest.mark.parametrize("child, twin, fields, found", [
+    # moved or renamed in the component since: not surely the same layer
+    ({"name": "Bg"}, {"name": "Line"}, ["fills"], False),
+    ({"name": "Bg"}, {"type": "ELLIPSE"}, ["fills"], False),
+    # renamed in the instance: the override says so
+    ({"name": "Mine"}, {"name": "Bg"}, ["fills", "name"], True),
+    # a text is named by its characters, unless the component's was named by hand
+    ({"name": "Pay", "type": "TEXT"}, {"name": "Buy", "type": "TEXT"}, ["characters"], True),
+    ({"name": "Pay", "type": "TEXT"}, {"name": "Buy", "type": "TEXT", "autoRename": False},
+     ["characters"], False),
+])
+def test_a_layer_that_may_be_another_gives_no_base(child, twin, fields, found):
+    spec = library_case(box("I1:50;23:529", **child), box("6:31", **twin), fields)
+    assert (base_of(spec, "I1:50;23:529") is not None) is found
+
+
+@needs_node
+def test_a_component_with_other_layers_than_the_instance_gives_no_base():
+    spec = library_case(box("I1:50;23:529"), box("6:31"))
+    spec["library"][0]["children"].insert(0, box("6:32"))  # one more, so the places don't pair
+    assert base_of(spec, "I1:50;23:529") is None
 
 
 @needs_node

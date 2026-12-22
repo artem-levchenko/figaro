@@ -181,11 +181,20 @@ const textOf = async (n) => {
   return o;
 };
 
+const mains = new Map();  // an instance's id -> its main component, or null
+const mainOf = async (n) => {
+  if (!mains.has(n.id)) {
+    let main = null;
+    try { main = await n.getMainComponentAsync(); } catch (e) { h.ck(); }
+    mains.set(n.id, main);
+  }
+  return mains.get(n.id);
+};
+
 // What an instance is: its main component, that one's set and its properties.
 const componentOf = async (n) => {
   const o = {};
-  let main = null;
-  try { main = await n.getMainComponentAsync(); } catch (e) { h.ck(); }
+  const main = await mainOf(n);
   if (main) {
     o.main = { id: main.id, name: main.name };
     const set = main.parent && main.parent.type === "COMPONENT_SET" ? main.parent : null;
@@ -331,9 +340,52 @@ const baseId = (id) => {
   const parts = id.slice(1).split(";");
   return parts.length < 2 ? null : parts.length === 2 ? parts[1] : "I" + parts.slice(1).join(";");
 };
+const within = (n, root) => {
+  for (let p = n; p; p = p.parent) if (p.id === root.id) return true;
+  return false;
+};
+// By id, and only a layer of that component: an id of another file may name anything here.
+const layerById = async (id, instance, type) => {
+  const main = id && (await mainOf(instance));
+  const n = main && safe(() => figma.getNodeById(id));
+  return n && n.type === type && within(n, main) ? n : null;
+};
+const childLists = new Map();  // a layer's id -> its children: every read builds an array
+const childrenOf = (n) => {
+  if (!childLists.has(n.id)) childLists.set(n.id, safe(() => n.children) || []);
+  return childLists.get(n.id);
+};
+// A library's component keeps the ids of its own file after the ";", and nothing is found by
+// those. Its layer is then the one at the place `layer` has in `outer`, taken only when it is
+// surely that one: as many siblings, the same type and name at every step (but a name set
+// here, or a text's, which follows its characters), and every instance on the way of the same
+// component. `overridden`: {a layer's id: the fields overridden there}.
+const atSamePlace = async (outer, layer, overridden) => {
+  const chain = [];
+  for (let p = layer; p && p.id !== outer.id; p = p.parent) chain.unshift(p);
+  let mine = outer, theirs = await mainOf(outer);
+  for (const n of chain) {
+    if (!theirs) return null;
+    const siblings = childrenOf(mine), twins = childrenOf(theirs);
+    const twin = siblings.length === twins.length ? twins[siblings.findIndex((c) => c.id === n.id)] : null;
+    if (!twin || twin.type !== n.type) return null;
+    const fields = overridden.get(n.id) || [];
+    if (twin.name !== n.name && !fields.includes("name") &&
+        !(n.type === "TEXT" && fields.includes("characters") && twin.autoRename !== false)) return null;
+    if (n.type === "INSTANCE") {
+      const a = await mainOf(n), b = await mainOf(twin);
+      if (!a || !b || a.id !== b.id) return null;
+    }
+    mine = n;
+    theirs = twin;
+  }
+  return theirs;
+};
 const overridesOf = async (n) => {
   const got = {};
-  for (const ov of safe(() => n.overrides) || []) {
+  const list = safe(() => n.overrides) || [];
+  const overridden = new Map(list.map((ov) => [ov.id, ov.overriddenFields]));
+  for (const ov of list) {
     check();
     if (ov.id === n.id) continue;  // the instance's own fields are compared as its own
     const layer = safe(() => figma.getNodeById(ov.id));
@@ -341,15 +393,16 @@ const overridesOf = async (n) => {
     const path = [];
     for (let p = layer; p && p.id !== n.id; p = p.parent) path.unshift(p.name);
     let up = null;  // the nearest nested instance above it
-    for (let p = layer.parent; p && !up && p.id !== n.id; p = p.parent) if (p.type === "INSTANCE") up = p.id;
+    for (let p = layer.parent; p && !up && p.id !== n.id; p = p.parent) if (p.type === "INSTANCE") up = p;
     // the component's own layer; after a swap in between, the one of the component it has now
-    let base = baseId(ov.id) && safe(() => figma.getNodeById(baseId(ov.id)));
-    if (!base && up && ov.id.startsWith(up + ";")) {
-      const rest = ov.id.slice(up.length + 1);
-      base = safe(() => figma.getNodeById(rest.includes(";") ? "I" + rest : rest));
+    let base = await layerById(baseId(ov.id), n, layer.type);
+    if (!base && up && ov.id.startsWith(up.id + ";")) {
+      const rest = ov.id.slice(up.id.length + 1);
+      base = await layerById(rest.includes(";") ? "I" + rest : rest, up, layer.type);
     }
+    if (!base) base = await atSamePlace(n, layer, overridden);
     const x = { path, fields: ov.overriddenFields, state: await state(layer) };
-    if (up) x.up = up;
+    if (up) x.up = up.id;
     if (base) x.base = await state(base);
     got[ov.id] = x;
   }
@@ -365,7 +418,7 @@ const walk = async (n) => {
     const nested = await nestedOf(n, job.own);
     if (nested) o.inst.nested = nested;
     if (job.own && safe(() => instancesIn(n).length)) {
-      const main = o.inst.main && safe(() => figma.getNodeById(o.inst.main.id));
+      const main = await mainOf(n);  // itself: a library's may not be found by its id
       const inside = main && (await nestedIn(main));
       if (inside) o.inst.ownNested = inside;
     }
