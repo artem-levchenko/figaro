@@ -340,8 +340,9 @@ def finished(entry, mtype, fields, result):
 
 
 def _unreported(fields, result):
-    """Whether a script may have changed layers its report doesn't name: a list that was cut,
-    or a script that failed, or lost its window, on the way. `done` then says so (snapshots.py)."""
+    """Whether a script may have changed layers its report doesn't name: a list cut short of
+    changed or removed ones, or a script that failed, or lost its window, on the way. `done`
+    then says so (snapshots.py)."""
     if fields.get("readOnly"):
         return False
     changes = result.get("changes")
@@ -349,7 +350,14 @@ def _unreported(fields, result):
     if result.get("type") == "error":
         return result.get("text") == bridge.DISCONNECTED or any(
             changes.get(k) for k in ("created", "deleted", "changed"))
-    return bool(changes.get("more") or changes.get("topMore"))
+    if changes.get("topMore"):
+        return True
+    if not changes.get("more"):
+        return False
+    # New layers cut from the list are inside the top-most new ones, which the report names.
+    named = sum(1 for i in changes.get("items") or []
+                if isinstance(i, dict) and i.get("op") in ("~", "-") and i.get("type") != "STYLE")
+    return int(changes.get("changed") or 0) + int(changes.get("deleted") or 0) > named
 
 
 def _removed(a, changes):

@@ -626,6 +626,35 @@ def test_an_override_moved_between_two_layers_of_one_name_is_two_changes():
     ]
 
 
+def two_rows(*over):
+    """A list with a row of variant A and a row of variant B, the same before and after."""
+    return a_list(dict(over), {"I1:9;1:1": a_record_of("Item", "6:0"), "I1:9;1:2": a_record_of("Item", "7:0")})
+
+
+def red_in(row, color="#ff0000"):
+    up = f"I1:9;1:{row}"
+    return f"{up};{5 + row}:1", layer_override(["Item", "Label"], color, up)
+
+
+@pytest.mark.parametrize("color", ["#ff0000", "#0000ff"])
+def test_rows_of_other_variants_are_other_layers_when_nothing_was_swapped(color):
+    out = snapshots.compare(two_rows(red_in(1)), two_rows(red_in(2, color)))
+    assert [snapshots.entry_line(e) for e in out] == [
+        f"List > Item > Label (I1:9;1:2;7:1): fill #111111 → {color}",
+        "List > Item > Label (I1:9;1:1;6:1): fill #ff0000 → #111111 (override reset)",
+    ]
+
+
+def test_a_reset_next_to_another_variant_is_not_called_a_swap():
+    def renamed(row):
+        x = {"path": ["Item"], "fields": ["name"], "state": node("s", "Item"), "base": node("b", "Item")}
+        return f"I1:9;1:{row}", x
+
+    kept = (renamed(1), renamed(2))
+    [line] = [snapshots.entry_line(e) for e in snapshots.compare(two_rows(*kept, red_in(1)), two_rows(*kept))]
+    assert line == "List > Item > Label (I1:9;1:1;6:1): fill #ff0000 → #111111 (override reset)"
+
+
 # ─── nested instances ─────────────────────────────────────────────────────
 
 # A card instance with a button (a text property and a boolean one; Size=M and L) and an icon
@@ -1210,9 +1239,15 @@ def test_done_answers_with_the_layers_changed_since_the_last_one():
 
 def test_done_is_told_when_a_report_did_not_name_everything():
     changes = {"created": 0, "deleted": 0, "changed": 1, "items": [{"id": "1:21", "op": "~", "type": "TEXT"}]}
+    built = {"created": 40, "deleted": 0, "changed": 0, "more": 10, "top": [{"id": "2:1"}],
+             "items": [{"id": f"2:{i}", "op": "+", "type": "FRAME"} for i in range(30)]}
     replies = {
-        "cut": {"value": 1, "changes": dict(changes, more=4)},
+        "cut": {"value": 1, "changes": dict(changes, changed=5, more=4)},
+        "cut removed": {"value": 1, "changes": dict(built, deleted=1, more=11)},
         "cut top": {"value": 1, "changes": dict(changes, topMore=1)},
+        # nothing lost: what was cut is inside the new layers the report names
+        "build": {"value": 1, "changes": built},
+        "build and edit": {"value": 1, "changes": dict(built, changed=1, items=changes["items"] + built["items"])},
         "failed": {"type": "error", "text": "boom", "changes": changes},
         "failed early": {"type": "error", "text": "boom"},
         "whole": {"value": 1, "changes": changes},
@@ -1226,11 +1261,12 @@ def test_done_is_told_when_a_report_did_not_name_everything():
                 await c.post("/exec", json=dict({"code": code, "agent": "a"}, **body))
                 return (await (await c.post("/done", json={"agent": "a"})).json()).get("snap")
 
-            for code in ("cut", "cut top", "failed"):
+            for code in ("cut", "cut removed", "cut top", "failed"):
                 assert (await done(code))["partial"] is True, code
                 assert "snap" not in await (await c.post("/done", json={"agent": "a"})).json()  # told once
             assert await done("failed early") is None
-            assert "partial" not in await done("whole")
+            for code in ("whole", "build", "build and edit"):
+                assert "partial" not in await done(code), code
             assert await done("cut", read_only=True) is None
             p.delay = 1.3  # longer than the script's time and the bridge's grace after it
             assert (await done("slow", timeout=0.1))["partial"] is True
