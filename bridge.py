@@ -423,12 +423,14 @@ FROZEN_HINT = ("node.fills, node.strokes, node.effects and their paints are froz
 # day to get them answering again, and a layer's own component needs no import.
 # A key no library published can hang too, in a file whose real imports answer.
 LIBRARY_HINT = ("library requests do not answer right now, or no enabled library publishes this key: such a "
-                "key can hang instead of failing, in a healthy file too (`figaro doctor` tells which). A hang "
+                "key can hang instead of failing, in a healthy file too (`figaro doctor` says whether imports "
+                "answer at all). A hang "
                 "can last minutes or hours, in one file and not in another, and components can hang while "
                 "variables and styles answer. The shortest way out, in this order: take it from an instance on "
                 "the page, (await inst.getMainComponentAsync()).createInstance(), and a style or a variable by "
-                "id (`figaro inspect` of a layer that uses it prints the id; h.importComp, h.var_ and the other "
-                "helpers that import by key do this on their own for what the open page uses); else ask the user "
+                "id (`figaro inspect` of a layer that uses it prints the id; when the library limit ends the import, "
+                "h.importComp, h.var_ and the other helpers that import by key do this on their own for what the "
+                "open page uses, not when --timeout comes first); else ask the user "
                 "to open the Assets panel in this file and wait a few seconds, and only if that doesn't help to "
                 "insert any library component from it (and delete it); else go on without it (a script can catch "
                 "the error). Don't retry in a loop")

@@ -657,6 +657,11 @@ def test_two_documents_sharing_a_name_stay_ambiguous():
      "(--import-timeout)", "getMainComponentAsync()).createInstance()"),
     ("figma.importStyleByKeyAsync() did not answer in 3 s, the limit for library requests "
      "(--import-timeout), cut short as one like it had just not answered", "open the Assets panel in this file"),
+    # doctor tries other keys than the script's, and the copy comes only after the library limit
+    ("figma.importStyleByKeyAsync() did not answer in 20 s, the limit for library requests (--import-timeout)",
+     "`figaro doctor` says whether imports answer at all"),
+    ("aborted: figma.importStyleByKeyAsync() did not answer before --timeout ran out — the script was stopped",
+     "when the library limit ends the import, h.importComp"),
     ("aborted: --timeout ran out while the script waited for figma.importStyleByKeyAsync() — the script "
      "was stopped; of the 181 s it ran, its calls to Figma took 178 s", "Split the work into several"),
     ("aborted: the loop on line 3 waited for Figma most of its time, and --timeout ran out — the script "

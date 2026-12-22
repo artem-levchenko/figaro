@@ -96,7 +96,7 @@ The auto-layout helpers load the text's fonts themselves and explain what Figma 
 |---|---|
 | `await h.variant(inst, props)` | `inst.setProperties(props)`. Property names short (`"Label"`, `"Size"`) or full (`"Label#12:0"`); `"true"`/`"false"` for a BOOLEAN become booleans |
 | `await h.variantsOf(inst)` | `{current, groups, all}` — which variants the set has |
-| `await h.importComp(key)` | a component of a **published** library, by key (`figaro ds` lists them). If Figma doesn't answer the import, the component with that key that the open page uses, with a `⚠` line (`h.importVar`, `h.var_`, `h.bF`, `h.bS`, `h.bN` with a key do the same for a variable) |
+| `await h.importComp(key)` | a component of a **published** library, by key (`figaro ds` lists them). When the library limit ends the import, the component with that key that the open page uses, with a `⚠` line (`h.importVar`, `h.var_`, `h.bF`, `h.bS`, `h.bN` with a key do the same for a variable) |
 | `h.cloneNext(node, {direction, gap, name})` | a copy right after the node in its parent, `gap` px (100) to the `right`, `left`, `up` or `down`; in auto-layout it takes the next place. Not for a page |
 
 A component the file already has (its own or a library's; `inspect` prints its id) needs no import:
