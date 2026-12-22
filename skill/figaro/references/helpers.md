@@ -14,7 +14,8 @@ A `figaro exec` script runs as the body of an async function with the parameters
   `figma.teamLibrary` — has a shorter limit, **`--import-timeout`** (20 s; `icomp`: 30 s): then it throws
   "did not answer in 20 s, the limit for library requests", which the script can catch to go on without
   the import (`try { … } catch (e) { … }`). After one, the next calls of its kind (components, styles,
-  variables, `teamLibrary`) get 3 s until one answers; your `--import-timeout` holds for every call. When many calls that each answered used
+  variables, `teamLibrary`) get 5 s until one answers, and none is cut short again once a call that was given up
+  on answers after all; your `--import-timeout` holds for every call. When many calls that each answered used
   the time up, the error says "--timeout ran out while the script waited for figma.…()" (or "the loop on line N
   waited for Figma most of its time") and where the time went: `of the 181 s it ran, its calls to Figma took 178 s: figma.importComponentByKeyAsync() ×41, 150 s`.
   A `while`, `do … while` or `for (;;)` loop ends at the deadline too: "the loop on line N was still running when --timeout ran out". Node methods

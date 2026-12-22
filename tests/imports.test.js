@@ -36,6 +36,7 @@ function load(page, more) {
   const calls = {};
   const counter = { looks: 0 };
   const answer = (kind, value) => () => {
+    if (Array.isArray(how[kind]) && how[kind][0] === "held") { how[kind].shift(); return figma.held(value); }
     calls[kind] = (calls[kind] || 0) + 1;
     const next = Array.isArray(how[kind]) ? how[kind].shift() || "hang" : how[kind] || "hang";
     if (next === "ok") return Promise.resolve(value);
@@ -59,6 +60,10 @@ function load(page, more) {
       setBoundVariableForPaint: (paint, field, v) => Object.assign({}, paint, { bound: v.id }),
     },
   };
+  // "held": answers only when the script calls figma.wake(), for the oldest such call.
+  const held = [];
+  figma.wake = () => held.shift()();
+  figma.held = (value) => new Promise((r) => held.push(() => r(value)));
   new Function("figma", "__html__", withLimits(more))(figma, html);
   let seq = 0;
   async function exec(code, opts) {
@@ -133,6 +138,36 @@ try { await figma.importComponentByKeyAsync("k"); } catch (e) { waits.push(/in (
 return waits;`);
     check("imports started together keep the limit they started with; the one after them is short",
       together.value, ["0.4 s", "0.4 s", "0.4 s", "0.1 s"]);
+  }
+
+  // ─── a call that answers after all: slow, not hung ───────────────────────
+  {
+    const env = load();
+    const WOKE = "figma.wake(); await new Promise((r) => setTimeout(r, 10));";
+    const turns = (after) => `const out = [];
+const one = async (kind) => {
+  try { await figma["import" + kind + "ByKeyAsync"]("k"); out.push("answered"); }
+  catch (e) { out.push(/in ([\\d.]+ s)/.exec(e.message)[1]); }
+};
+${after}
+return out;`;
+    env.how.component = ["hang", "held"];
+    env.how.style = ["hang"];
+    const short = await env.exec(turns(`await one("Component"); await one("Component");  // the second is cut short
+${WOKE}                                                     // and answers after all
+await one("Component"); await one("Component"); await one("Component");
+await one("Style"); await one("Style");`));
+    check("a call cut short that answers after all: nothing of its kind is cut short again, other kinds still are",
+      short.value, ["0.4 s", "0.1 s", "0.4 s", "0.4 s", "0.4 s", "0.4 s", "0.1 s"]);
+
+    env.how.component = ["held"];
+    const long = await env.exec(turns(`await one("Component");  // hits the whole limit
+${WOKE}
+await one("Component"); await one("Component");`));
+    check("…and so after one that hit the whole limit", long.value, ["0.4 s", "0.4 s", "0.4 s"]);
+    const next = await env.exec(IN_TURN([comp, comp]));
+    check("…in that script only", next.value, ["0.4 s", "0.1 s short"]);
+    check("the short limit is 5 s", /const IMPORT_SHORT_MS = (\d+);/.exec(src)[1], "5000");
   }
 
   // ─── h.importComp and figaro icomp: the component the page uses ──────────

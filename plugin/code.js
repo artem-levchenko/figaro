@@ -590,10 +590,13 @@ const GATES = new Map();  // exec id -> fail()
 // import; uncaught, the reply names the call and how long it waited, and the
 // change report says what the script had done before it. After one has hit its
 // limit, later ones of its kind get only `shortMs` until one of them answers: a
-// file where imports hang kept a script with nine of them three minutes.
+// file where imports hang kept a script with nine of them three minutes. A call
+// that was given up on and answers after all shows its kind is slow, not hung:
+// nothing of it is cut short again in that script (one key that hangs, then
+// healthy imports of a few seconds each, would else all fail).
 const LIBRARY_CALL = /^(?:import\w*ByKeyAsync|variables\.importVariableByKeyAsync|teamLibrary\.\w+)$/;
 const IMPORT_LIMIT_MS = 20000;
-const IMPORT_SHORT_MS = 3000;
+const IMPORT_SHORT_MS = 5000;  // 68 imports once took ~2.7 s each on average
 // The library calls that share a fate: Figma can stop answering imports of
 // components and still answer those of variables and styles.
 function libraryKind(name) {
@@ -612,6 +615,7 @@ function makeGate(id, deadline, importMs, shortMs) {
   const calls = new Map();  // name -> { n, ms, open: the calls not answered yet, each { t0 } }
   const limits = new Set();  // the library limits' timers still running
   const silent = new Set();  // the kinds of library call whose limit was last hit
+  const slowKinds = new Set();  // those where one that hit its limit answered after all
   GATES.set(id, fail);
   return {
     race(p, name) {
@@ -634,18 +638,23 @@ function makeGate(id, deadline, importMs, shortMs) {
       const racers = [p];
       if (importMs > 0 && importMs !== Infinity && LIBRARY_CALL.test(name)) {
         const kind = libraryKind(name);
-        const ms = silent.has(kind) ? Math.min(importMs, shortMs) : importMs;
+        const ms = silent.has(kind) && !slowKinds.has(kind) ? Math.min(importMs, shortMs) : importMs;
         const slow = new Error("figma." + name + "() did not answer in " + seconds(ms) +
           ", the limit for library requests (--import-timeout)" +
           (ms < importMs ? ", cut short as one like it had just not answered" : ""));
         slow.libraryTimeout = true;
-        const answered = () => silent.delete(kind);
+        let cut = false;  // given up on at its limit
+        const answered = () => {
+          silent.delete(kind);
+          if (cut) slowKinds.add(kind);
+        };
         Promise.resolve(p).then(answered, answered);
         racers.push(new Promise((_, reject) => {
           limit = setTimeout(() => {
             limits.delete(limit);
             limit = null;
             silent.add(kind);
+            cut = true;
             reject(slow);
           }, ms);
           limits.add(limit);
