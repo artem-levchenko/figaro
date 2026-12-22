@@ -136,8 +136,9 @@ const mainOf = async (n) => {
   return mains.get(n.id);
 };
 const onPage = (n) => { for (let p = n; p; p = p.parent) if (p.type === "PAGE") return true; return false; };
+// A file may hold two published versions of one thing under ids of their own: they are one by key.
 const component = (main, layer) => {
-  use(comps, main.id, layer, () => {
+  use(comps, (main.remote && main.key) || main.id, layer, () => {
     const set = safe(() => (main.parent && main.parent.type === "COMPONENT_SET" ? main.parent : null));
     const o = { key: main.key, name: main.name, remote: !!main.remote };
     if (set) o.set = { key: set.key, name: set.name };
@@ -253,13 +254,16 @@ for (const u of comps.values()) {
   if (!u.remote && !u.noPage) continue;
   components.push(said(u, { key: u.key, name: u.name, set: u.set, remote: u.remote, noPage: u.noPage }));
 }
-const styles = [];
+const byKey = new Map();
 for (const [id, u] of styleIds) {
   h.ck();
   let s = null;
   try { s = await figma.getStyleByIdAsync(id); } catch (e) { h.ck(); unread++; }
-  if (s && s.remote) styles.push(said(u, { key: s.key, name: s.name, type: s.type }));
+  if (!s || !s.remote) continue;
+  if (!byKey.has(s.key || id)) byKey.set(s.key || id, { key: s.key, name: s.name, type: s.type, seen: new Map() });
+  for (const [lid, layer] of u.seen) byKey.get(s.key || id).seen.set(lid, layer);
 }
+const styles = [...byKey.values()].map((g) => said(g, { key: g.key, name: g.name, type: g.type }));
 // The remote variables by their collection, and those Figma has no more. A collection is one by
 // its key: a file may hold several copies of it, under ids of their own, and a variable of each.
 const groups = new Map(), known = new Map();
@@ -417,17 +421,18 @@ def _listed():
 
 
 def _know(what, key, answers, listed, now):
-    """What is kept about a key: {file, fresh} or {gone: True, fresh}; None for nothing.
-    `fresh`: said within a day, so there is nothing to ask."""
+    """What is kept about a key: {file, fresh}, {gone: True, fresh} or {closed: True, fresh};
+    None for nothing. `fresh`: said within a day, so there is nothing to ask."""
     answer = answers.get(f"{what}:{key}")
     catalogue = listed.get((what, key))
     young = catalogue is not None and now - catalogue[1] < catalog.FRESH
     if answer:
         fresh = now - answer["at"] < catalog.FRESH
-        if answer.get("gone"):
-            if catalogue and catalogue[1] > answer["at"]:  # published again since
+        refused = next((word for word in ("gone", "closed") if answer.get(word)), None)
+        if refused:
+            if catalogue and catalogue[1] > answer["at"]:  # listed since
                 return {"file": catalogue[0], "fresh": young}
-            return {"gone": True, "fresh": fresh}
+            return {refused: True, "fresh": fresh}
         return {"file": answer["file"], "fresh": fresh or young}
     return {"file": catalogue[0], "fresh": young} if catalogue else None
 
@@ -467,13 +472,13 @@ def plan(groups, styles, answers, listed, now):
     return [pair for batch in (first, rest, old) for _, pair in sorted(batch, key=lambda x: -x[0])]
 
 
-def nameless(groups, styles, answers, listed, names, cached, now):
-    """The files of the used keys that have no name here, or one from more than a day ago."""
+def nameless(groups, styles, answers, listed, cached, now):
+    """The files of the used keys that Figma hasn't named, or did more than a day ago."""
     out = []
     used = [("components", c["key"]) for g in groups for c in g["items"]] + [("styles", s["key"]) for s in styles]
     for what, key in used:
         file_key = (_know(what, key, answers, listed, now) or {}).get("file")
-        if not file_key or file_key in names or file_key in out:
+        if not file_key or file_key in out:
             continue
         if file_key not in cached or now - cached[file_key]["at"] >= catalog.FRESH:
             out.append(file_key)
@@ -519,12 +524,25 @@ def look_up(cli, wanted, unnamed=()):
 
 def _problem(kind, text, items, **more):
     """A problem over one or more entries, with up to AT of the layers that use them."""
-    layers = [layer for item in items for layer in item["at"]][:AT]
+    layers = list({layer["id"]: layer for item in items for layer in item["at"]}.values())[:AT]
     return dict(more, kind=kind, text=text, layers=layers, count=sum(item["layers"] for item in items))
 
 
-def build(answer, answers, listed, names, now):
-    """(libraries, problems, keys not judged) from the script's answer and what is known."""
+def _several(kind, things, tail, **more):
+    """One problem for several components and styles: `things` is [(what, name, items)]."""
+    counts = [_count(sum(1 for w, _, _ in things if w == word), word)
+              for word in ("component", "style") if any(w == word for w, _, _ in things)]
+    names = [name for _, name, _ in things]
+    shown = ", ".join(f'"{n}"' for n in names[:NAMES]) + (f" +{len(names) - NAMES}" if len(names) > NAMES else "")
+    return _problem(kind, f"{' and '.join(counts)} {tail} ({shown})", [i for _, _, items in things for i in items],
+                    names=names, **more)
+
+
+def build(answer, answers, listed, names, now, told=None):
+    """(libraries, problems, keys not judged) from the script's answer and what is known. `names`
+    are shown; `told`, the ones Figma itself gave (all of `names` without it), are compared with
+    the enabled libraries': a name read off a link may differ from the library's."""
+    told = names if told is None else told
     enabled = answer.get("enabled")
     by_key = {c["key"]: c["library"] for c in enabled or []}
     enabled_names = set(by_key.values())
@@ -535,7 +553,7 @@ def build(answer, answers, listed, names, now):
         return libraries.setdefault(ident, {"name": name, "fileKey": file_key, "components": 0,
                                             "styles": 0, "variables": 0, "collections": []})
 
-    deleted, gone, foreign, hidden = [], [], [], []
+    deleted, gone, foreign, hidden, closed, elsewhere = [], [], [], [], [], {}
     for c in answer["components"]:
         if c.get("noPage"):
             name = (c.get("set") or c)["name"]
@@ -550,8 +568,13 @@ def build(answer, answers, listed, names, now):
         where = next((k["file"] for k, _ in known if k and "file" in k), None)
         if where:
             library(where, names.get(where), where)[what] += 1
+            if enabled is not None and where in told and told[where] not in enabled_names:
+                elsewhere.setdefault(where, []).append((what_name, name, items))
         else:
             unknown[what] += 1
+            shut = [i for k, i in known if k and k.get("closed") and k["fresh"]]
+            if shut:
+                closed.append((what_name, name, shut))
         if not dead:
             return
         variants = [i["name"] for i in dead if i.get("set")]
@@ -563,8 +586,8 @@ def build(answer, answers, listed, names, now):
             hidden.append(_problem("hidden", f"{label} isn't published: it may be a hidden {what_name} of "
                                    "a library", dead, name=name))
         else:
-            gone.append(_problem("unpublished", f"{label} is published no more, or is in a file the token's "
-                                 "account can't open", dead, name=name))
+            gone.append(_problem("unpublished", f"{label} is published no more (or never was)", dead,
+                                 name=name))
 
     for group in _groups(answer["components"]):
         place("components", "component", group["name"], group["items"])
@@ -606,7 +629,12 @@ def build(answer, answers, listed, names, now):
     out.sort(key=lambda x: (-(x["components"] + x["styles"] + x["variables"]), x["name"] or x["fileKey"] or ""))
     if any(unknown.values()):
         out.append(dict(unknown, name=None, fileKey=None, enabled=None, unknown=True))
-    return out, deleted + gone + foreign + hidden, unjudged
+    # Figma tells a plugin only of the enabled libraries that have variables, so this says no more.
+    other = [_several("elsewhere", things, f'from "{told[where]}", which is not among the libraries with '
+                      "variables enabled here", fileKey=where) for where, things in elsewhere.items()]
+    if closed:
+        closed = [_several("closed", closed, "from a library your account can't open")]
+    return out, other + deleted + gone + closed + foreign + hidden, unjudged
 
 
 def _where(scope):
@@ -665,20 +693,18 @@ def report(args, cli, answer):
     answers, (listed, names) = catalog.key_answers(), _listed()
     cached, groups, now = catalog.file_names(), _groups(answer["components"]), time.time()
     wanted = plan(groups, answer["styles"], answers, listed, now)
-    unnamed = nameless(groups, answer["styles"], answers, listed, names, cached, now)
+    unnamed = nameless(groups, answer["styles"], answers, listed, cached, now)
     new, said_names, notes = look_up(cli, wanted, unnamed)
     answers.update(new)
-    # what Figma says now, over a catalogue's, over what it said before
-    names = dict({k: a["name"] for k, a in cached.items()}, **dict(names, **said_names))
-    libraries, problems, unjudged = build(answer, answers, listed, names, time.time())
+    told = dict({k: a["name"] for k, a in cached.items()}, **said_names)
+    libraries, problems, unjudged = build(answer, answers, listed, dict(names, **told), time.time(), told)
     partial = _partial(answer)
     if not unjudged:
         notes = []
     elif not notes and len(wanted) > ASK_MAX:
         notes = [f"{_count(unjudged, 'key')} not checked, {ASK_MAX} are asked a run: run it again for the rest"]
     elif not notes:
-        notes = [f"Figma didn't say whether {_count(unjudged, 'key')} are published: the token's account may "
-                 "not be able to open their library"]
+        notes = [f"Figma didn't say whether {_count(unjudged, 'key')} are published: run it again"]
     if args.json:
         data = {"ok": True, "file": answer["file"], "fileKey": answer["fileKey"], "scope": answer["scope"],
                 "layers": answer["layers"], "libraries": libraries,
@@ -691,7 +717,8 @@ def report(args, cli, answer):
     if libraries:
         print(f"Libraries used {where}:")
         print("\n".join(_capped([_library_line(x) for x in libraries], args.all)))
-        if answer.get("enabled") is not None and any(not (x["enabled"] or x.get("unknown")) for x in libraries):
+        if (answer.get("enabled") is not None and any(not (x["enabled"] or x.get("unknown")) for x in libraries)
+                and not any(p["kind"] == "elsewhere" for p in problems)):
             print("  (Figma tells a plugin only which libraries with variables are enabled)")
     else:
         print(f"No library is used {where}.")

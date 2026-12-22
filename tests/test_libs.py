@@ -6,6 +6,7 @@ whose Figma REST API is a fake server, and its script runs on the same stub.
 
     pytest tests/test_libs.py
 """
+import asyncio
 import json
 import shutil
 import subprocess
@@ -389,10 +390,9 @@ def test_problems_are_what_is_dead_or_foreign():
     assert kinds == ["deleted", "unpublished", "unpublished", "unpublished", "foreign", "hidden"]
     said = [p["text"] for p in problems]
     assert said[0] == 'local component "Old header" was deleted (it is on no page) but is still used'
-    closed = "is published no more, or is in a file the token's account can't open"
-    assert said[1] == f'component "Button" (variant "Size=M") {closed}'
-    assert said[2] == f'component "Toast" {closed}'
-    assert said[3] == f'style "Heading/H1" {closed}'
+    assert said[1] == 'component "Button" (variant "Size=M") is published no more (or never was)'
+    assert said[2] == 'component "Toast" is published no more (or never was)'
+    assert said[3] == 'style "Heading/H1" is published no more (or never was)'
     assert said[4] == '1 variable of collection "Legacy" (old/bg): in no enabled library'
     assert said[5] == ('1 variable of collection "_internal" (inner): may be a hidden collection of an '
                        'enabled library')
@@ -489,6 +489,8 @@ class FakeAssets:
         self.names = {}     # file key -> name, for /meta
         self.named = []
         self.meta_fail = (403, "Invalid scope(s): requires file_metadata:read")  # with no names
+        self.closed = set()  # keys in files the account can't open
+        self.flying = self.most = 0
         self.fail = None    # (status, message, headers)
         self.fail_after = 0
         self.monkeypatch = monkeypatch
@@ -518,7 +520,14 @@ class FakeAssets:
         key, what = request.match_info["key"], request.match_info["what"]
         assert request.headers.get("X-Figma-Token") == TOKEN
         self.seen.append((what, key))
-        if self.fail and len(self.seen) > self.fail_after:
+        nth = len(self.seen)
+        self.flying += 1
+        self.most = max(self.most, self.flying)
+        await asyncio.sleep(0.01)
+        self.flying -= 1
+        if key in self.closed:
+            return web.json_response({"status": 403, "err": "Forbidden"}, status=403)
+        if self.fail and nth > self.fail_after:
             status, message, headers = self.fail
             return web.json_response({"status": status, "err": message}, status=status, headers=headers)
         if key not in self.files:
@@ -551,7 +560,6 @@ def scenario(monkeypatch, capsys, body, spec=None, files=None):
         async with FakeAssets(monkeypatch, FILES if files is None else files) as figma:
             async with Bridge(monkeypatch, capsys) as b:
                 async def libs(*argv):
-                    import asyncio
                     return await asyncio.get_running_loop().run_in_executor(None, b._cli, ["libs", *argv])
                 await body(figma, b, libs, sent)
     run(go())
@@ -568,8 +576,7 @@ def test_the_report_asks_figma_and_keeps_the_answers(monkeypatch, capsys):
                                       ("styles", "stfill"), ("styles", "sth1")]
         assert 'Libraries used on the page "Page 1"' in out
         assert f"file https://www.figma.com/design/{LIB} (name unknown): 2 components, 2 styles" in out
-        assert ('component "Toast" is published no more, or is in a file the token\'s account can\'t open: '
-                '"Toast" 1:40') in out
+        assert 'component "Toast" is published no more (or never was): "Toast" 1:40' in out
         assert '1 variable of collection "Legacy" (old/bg): in no enabled library' in out
         assert "No problems" not in out and "needs a Figma token" not in out
         asked = len(figma.seen)
@@ -673,17 +680,6 @@ def test_a_limit_reached_midway_keeps_what_was_answered(monkeypatch, capsys):
         code, out, _ = await libs()
         assert code == 0 and "wasn't all asked: Figma's limit" in out
         assert len(catalog.key_answers()) == 2
-
-    scenario(monkeypatch, capsys, body)
-
-
-@needs_node
-def test_a_library_the_account_may_not_read_is_unknown_and_not_dead(monkeypatch, capsys):
-    async def body(figma, b, libs, sent):
-        figma.fail = (403, "Forbidden", {})
-        code, out, _ = await libs()
-        assert code == 0 and len(figma.seen) == 6 and catalog.key_answers() == {}
-        assert "published no more" not in out and "may not be able to open their library" in out
 
     scenario(monkeypatch, capsys, body)
 
@@ -853,6 +849,118 @@ def test_post_library_takes_the_name_from_figma_and_never_fails_for_it(monkeypat
         r = await b.client.post("/library", json={"file": KEY})
         data = await r.json()
         assert r.status == 200 and data["ok"] and data["name"] == name and figma.named == [KEY]
+
+    scenario(monkeypatch, capsys, body)
+
+
+@needs_node
+def test_a_library_the_account_may_not_open_is_said_and_kept(monkeypatch, capsys):
+    async def body(figma, b, libs, sent):
+        figma.closed = {"vmed", "stfill", "sth1"}
+        code, out, _ = await libs()
+        assert code == 0 and len(figma.seen) == 6 and figma.most <= 3
+        assert "1 component and 2 styles from a library your account can't open (\"Button\", " in out, out
+        assert 'component "Toast" is published no more (or never was)' in out
+        assert '"Button" is published' not in out and "not checked" not in out and "didn't say" not in out
+        assert bridge_comments.STATE["rejected"] is False
+        assert catalog.key_answers()["styles:sth1"]["closed"] is True
+        asked = len(figma.seen)
+        await libs()
+        assert len(figma.seen) == asked
+
+    scenario(monkeypatch, capsys, body)
+
+
+@needs_node
+def test_a_403_about_the_token_itself_ends_the_asking_and_is_not_kept(monkeypatch, capsys):
+    async def body(figma, b, libs, sent):
+        figma.fail = (403, "Invalid token", {})
+        code, out, _ = await libs()
+        assert code == 0 and "didn't accept the token" in out and len(figma.seen) == 1
+        assert catalog.key_answers() == {} and bridge_comments.STATE["rejected"] is False
+
+    scenario(monkeypatch, capsys, body)
+
+
+@needs_node
+def test_what_is_from_a_library_that_is_not_enabled_is_named(monkeypatch, capsys):
+    async def body(figma, b, libs, sent):
+        figma.names = {LIB: "Tokens", OTHER: "Old marks"}  # "Tokens" is the enabled one
+        _, out, _ = await libs()
+        first = out.split("Problems:\n")[1].splitlines()[0]
+        assert first == ('  1 component from "Old marks", which is not among the libraries with variables enabled '
+                         'here ("icon/star"): "icon swapped" I1:10;swap'), out
+        assert 'from "Tokens"' not in out and "Figma tells a plugin only" not in out
+        data = json.loads((await libs("--json"))[1])
+        assert data["problems"][0]["kind"] == "elsewhere" and data["problems"][0]["fileKey"] == OTHER
+
+    scenario(monkeypatch, capsys, body)
+
+
+@needs_node
+def test_a_name_read_off_a_link_is_not_compared(monkeypatch, capsys):
+    catalog.save({"version": 1, "fileKey": OTHER, "name": "Tokens kit", "read": time.time(), "styles": [],
+                  "sets": [], "components": [{"key": "icon2", "name": "i"}]})
+
+    async def body(figma, b, libs, sent):
+        _, out, _ = await libs()
+        assert '"Tokens kit": 1 component' in out and "not among the libraries" not in out
+        figma.names = {LIB: "Core UI", OTHER: "Tokens"}  # what Figma calls them, once the token may ask
+        _, out, _ = await libs()
+        assert 'from "Core UI"' in out and 'from "Tokens' not in out and '"Tokens kit"' not in out
+
+    scenario(monkeypatch, capsys, body)
+
+
+@needs_node
+def test_two_versions_of_one_style_or_component_are_one_by_key():
+    spec = design()
+    screen = spec["pages"][0]["children"][0]["children"]
+    screen.append(node("1:50", "Again", "RECTANGLE", strokeStyleId="S:primary,2"))
+    screen.append(node("1:51", "Toast 2", "INSTANCE", main="R:toast2", children=[]))
+    spec["styles"]["S:primary,2"] = dict(spec["styles"]["S:primary"])
+    spec["library"].append(remote_comp("R:toast2", "Toast", "toast1"))
+    got = script(spec)
+    [style] = [s for s in got["styles"] if s["key"] == "stfill"]
+    [toast] = [c for c in got["components"] if c["key"] == "toast1"]
+    assert layers(style) == ["Old bg", "Again"] and layers(toast) == ["Toast", "Toast 2"]
+
+
+def test_a_layer_is_named_once_however_many_things_it_uses():
+    at = [{"id": "1:1", "name": "a"}]
+    p = library_report._several("closed", [("style", "A", [{"at": at, "layers": 1}]),
+                                           ("component", "B", [{"at": at, "layers": 1}])], "from somewhere")
+    assert p["layers"] == at and p["text"] == '1 component and 1 style from somewhere ("A", "B")'
+
+
+def no_answer(monkeypatch, times):
+    """bridge_comments._call gets no answer the first `times` calls of each path."""
+    real, tried = bridge_comments._call, {}
+
+    async def call(method, path, token, body=None, timeout=None):
+        tried[path] = tried.get(path, 0) + 1
+        if tried[path] <= times:
+            raise bridge_comments.FigmaError(0, "network")
+        return await real(method, path, token, body, timeout)
+
+    monkeypatch.setattr(bridge_comments, "_call", call)
+    monkeypatch.setattr(bridge_library, "RETRY_AFTER", 0)
+    return tried
+
+
+@pytest.mark.parametrize("times,answered", [(1, True), (2, False)], ids=["once", "twice"])
+def test_a_lookup_with_no_answer_is_made_once_more(monkeypatch, capsys, times, answered):
+    async def body(figma, b, libs, sent):
+        figma.names = {LIB: "Core UI"}
+        tried = no_answer(monkeypatch, times)
+        r = await b.client.post("/library/keys", json={"components": ["vmed"]})
+        data = await r.json()
+        assert tried["/v1/components/vmed"] == 2
+        if answered:
+            assert data["components"] == {"vmed": {"file": LIB}} and data["names"] == {LIB: "Core UI"}
+            assert data["stopped"] is None and tried[f"/v1/files/{LIB}/meta"] == 2
+        else:
+            assert data["components"] == {} and data["stopped"]["why"] == "network"
 
     scenario(monkeypatch, capsys, body)
 

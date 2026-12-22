@@ -17,12 +17,13 @@ plugin and no open file.
 
     POST /library/keys  {components?: [key], styles?: [key], files?: [file key]}
         at most KEYS_MAX keys together, and as many files
-        -> {ok, components: {key: {file} | {gone: true}}, styles: {…}, names: {file key: name},
+        -> {ok, components: {key: {file} | {gone: true} | {closed: true}}, styles: {…}, names: {file key: name},
             stopped: null | {why, error, retry_after?}}
         Which file each published key is from, for `figaro libs`: the Plugin API can't say.
-        `gone`: Figma has no such published component or style (404). A key the account may not
-        read, and every key after a refusal that would meet the rest too (`stopped`: the scope,
-        the token, the limit, no answer), is in neither. `names` has what is known of the files
+        `gone`: Figma has no such published component or style (404). `closed`: it is in a file
+        the token's account can't open (403). Every key after a refusal that would meet the rest
+        too (`stopped`: the scope, the token, the limit, no answer) is in neither. A request that
+        got no answer at all is made once more. `names` has what is known of the files
         found and of `files`, asked about as the `name` above is.
 
     Errors: 400 a `file` that is no link or key; 403 `needs_token`, `token_rejected`
@@ -49,7 +50,9 @@ VARIANT_MAX = 400      # a variant's name holds every property and its value
 DESCRIPTION_MAX = 200
 LISTS = ("component_sets", "components", "styles")
 KEYS_MAX = 40          # keys one request asks about: each is a request to Figma, and they have a limit
-KEYS_AT_ONCE = 4
+KEYS_AT_ONCE = 3       # a burst of six once failed to look Figma's name up
+LOOKUP_TIMEOUT = 10    # s for one key, so that a second try still fits
+RETRY_AFTER = 0.5      # s before it
 KEYS_WITHIN = 45       # s: after it no more keys are asked, so the reply still reaches the CLI
 NAME_TIMEOUT = 8       # s for a file's name: the reply is as good without it
 ASSETS = ("components", "styles")
@@ -214,9 +217,21 @@ def _open_name(key):
     return None
 
 
-async def _meta_name(key, token):
+async def _lookup(path, token, timeout, until=None):
+    """A GET of one small thing; one that got no answer at all (a name lookup fails now and then)
+    is made once more, while there is time."""
+    try:
+        return await bridge_comments._call("GET", path, token, timeout=timeout)
+    except bridge_comments.FigmaError as e:
+        if e.status or (until is not None and time.monotonic() > until):
+            raise
+    await asyncio.sleep(RETRY_AFTER)
+    return await bridge_comments._call("GET", path, token, timeout=timeout)
+
+
+async def _meta_name(key, token, until=None):
     """A file's name from `GET /v1/files/:key/meta` (the scope file_metadata:read), or None."""
-    data = await bridge_comments._call("GET", f"/v1/files/{key}/meta", token, timeout=NAME_TIMEOUT)
+    data = await _lookup(f"/v1/files/{key}/meta", token, NAME_TIMEOUT, until)
     file = data.get("file") if isinstance(data, dict) else None
     name = file.get("name") if isinstance(file, dict) else None
     return _text(name, NAME_MAX) or None
@@ -231,7 +246,7 @@ async def _names(keys, token, ask=True, until=None):
         name = _open_name(key)
         if not name and ask and (until is None or time.monotonic() < until):
             try:
-                name = await _meta_name(key, token)
+                name = await _meta_name(key, token, until)
             except bridge_comments.FigmaError as e:
                 ask = e.status in (403, 404) and "scope" not in e.said.lower()  # about this file only
         if name:
@@ -269,8 +284,8 @@ async def library_handler(request: web.Request) -> web.Response:
 
 # ─── POST /library/keys ──────────────────────────────────────────────────
 
-async def _file_of(what, key, token):
-    data = await bridge_comments._call("GET", f"/v1/{what}/{key}", token)
+async def _file_of(what, key, token, until):
+    data = await _lookup(f"/v1/{what}/{key}", token, LOOKUP_TIMEOUT, until)
     meta = data.get("meta") if isinstance(data, dict) else None
     file_key = meta.get("file_key") if isinstance(meta, dict) else None
     if not isinstance(file_key, str) or not figma_links.FILE_KEY.match(file_key):
@@ -281,9 +296,10 @@ async def _file_of(what, key, token):
 def _stops(e):
     """(why, text, more fields) of a refusal that the other keys would meet too; None for one
     that is about this key alone."""
-    if e.status in (401, 403) and "scope" in e.said.lower():
+    said = e.said.lower()
+    if e.status in (401, 403) and "scope" in said:
         return "needs_scope", f"the Figma token lacks the scope library_assets:read. {NEW_TOKEN}", {}
-    if e.status == 401:
+    if e.status == 401 or e.status == 403 and "token" in said:
         return "token_rejected", f"Figma didn't accept the token Figaro has: it may have expired. {NEW_TOKEN}", {}
     if e.status in (400, 403, 404):
         return None
@@ -323,17 +339,19 @@ async def keys_handler(request: web.Request) -> web.Response:
             if stopped or time.monotonic() > until:
                 return
             try:
-                found[what][key] = {"file": await _file_of(what, key, token)}
+                found[what][key] = {"file": await _file_of(what, key, token, until)}
             except bridge_comments.FigmaError as e:
                 if e.status == 404:
                     found[what][key] = {"gone": True}
                     return
                 stop = _stops(e)
+                if not stop and e.status == 403:
+                    found[what][key] = {"closed": True}
                 if stop and not stopped:
                     why, text, extra = stop
                     print(f"[figma] library keys: {e.why} (HTTP {e.status})")
                     stopped.append(dict(extra, why=why, error=text.replace(token, "…")))
-                    if why == "token_rejected":
+                    if e.status == 401:
                         bridge_comments._refused(e, None, None, "read")
                 return
             bridge_comments._accepted()

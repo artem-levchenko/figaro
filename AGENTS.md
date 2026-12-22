@@ -241,8 +241,9 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   preferred False) and the text. `ds` takes its flags anywhere among its words (`main` joins what argparse
   leaves over).
   `POST /library/keys {components, styles}` asks Figma which file single published keys are from (40 at most;
-  404 is `gone`, which is also a file the account can't open; a refusal of the scope, the token or the limit
-  ends the asking, `stopped`). Its `files`, and `POST /library` for a file that isn't open, get their names from
+  404 is `gone`, published no more; 403 is `closed`, a file the account can't open; a refusal of the scope, the
+  token or the limit ends the asking, `stopped`; a request with no answer at all is made once more, and at most
+  `KEYS_AT_ONCE` go at a time). Its `files`, and `POST /library` for a file that isn't open, get their names from
   `GET /v1/files/:key/meta` (the scope `file_metadata:read`), best effort: it never fails a reply.
 - `library_report.py` — `figaro libs`, lazy imported by `cli_extras.py`: two read-only quick scripts (the
   layers' components, styles and variables, with a layer limit, a time budget and a limit on the library
@@ -252,8 +253,11 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   is walked once, wherever it is. Variables are placed by their collection's key among
   `figma.teamLibrary`'s (a file may hold one collection under several ids, and under its old name);
   components and styles by the catalogues and `POST /library/keys`, whose answers `catalog.py` keeps, with
-  the files' names, in `libraries/_keys.json` ("published no more" is asked again after a day, a file key
-  only with what is left of the 40). Nothing is ever published.
+  the files' names, in `libraries/_keys.json` ("gone" and "closed" are asked again after a day, a file key
+  only with what is left of the 40). Two versions of one thing, under ids of their own, are one by key. What
+  is from a library that isn't among `figma.teamLibrary`'s names is told apart by the name Figma gave its
+  file, never by one read off a link; that list has only libraries with variables, and the line says so.
+  Nothing is ever published, and nothing is imported.
 - `bridge_review.py` — the Reviewer, a built-in agent in each file's Agents (`board.files[].reviewer`, only
   with the settings' Reviewer on). Its switch is per file, kept by file key in `reviewer.json` next to the token,
   off by default. `bridge_board.finished` hands it the layers a script changed (`track`: the ids of `changes.top`
