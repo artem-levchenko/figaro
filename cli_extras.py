@@ -914,6 +914,9 @@ def _thread_root(cid):
 def _layer_of(value):
     """The layer a new comment goes on: an id, a link (its file becomes the target) or `sel`."""
     link = figma_links.parse(value)
+    if value.startswith("#") or (link and link.comment):  # a new public comment where a reply was meant
+        sys.exit(f'figaro: {value} names a comment, so nothing was posted: answer its thread with '
+                 f'--reply "{value}", or give a layer link or id for a new comment')
     if link:
         if not link.node:
             sys.exit(f"figaro: the link has no node-id — use a link to a layer (Copy link to selection): {value}")

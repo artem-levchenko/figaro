@@ -1312,3 +1312,12 @@ def test_a_link_to_another_file_than_dash_t_is_refused(monkeypatch, capsys, argv
     for target in (other, link("10", key=other)):
         code, out, err, calls = run_cli(monkeypatch, capsys, POSTED, argv=(*argv, "-T", target))
         assert f"the comment is from file {LINK_KEY}, but -T is {other}" in str(code) and calls == []
+
+
+@pytest.mark.parametrize("comment", [link("10"), "#10"])
+def test_a_comment_in_place_of_the_layer_posts_nothing(monkeypatch, capsys, comment):
+    # it would pin a new public comment to the layer the link names, instead of answering the thread
+    monkeypatch.setattr(figaro, "TARGET", None)
+    code, out, err, calls = run_cli(monkeypatch, capsys, POSTED, argv=("comment", comment, "Done"))
+    assert calls == [] and out == ""
+    assert f'--reply "{comment}"' in str(code) and "a layer link or id for a new comment" in str(code)
