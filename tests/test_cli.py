@@ -2330,3 +2330,29 @@ def test_the_report_names_edited_variables_and_what_only_repainted():
     # an older plugin sends none of the new keys
     old = {"created": 1, "deleted": 0, "changed": 2, "styles": 0, "props": {"fills": 2}}
     assert figaro._change_lines({"changes": old}) == ["  changed: +1 ~2 (fills)"]
+
+
+# A link to a comment also names the layer it is pinned to, often a whole frame.
+
+COMMENT_URL = f"https://www.figma.com/design/{KEY}/Sandbox?node-id=1-11#2037271803"
+
+
+@pytest.mark.parametrize("argv", [
+    ("rm", COMMENT_URL), ("rm", "1:2", COMMENT_URL), ("rm", COMMENT_URL + "."),
+    ("text", COMMENT_URL, "New"), ("variant", COMMENT_URL, "Size=L"), ("image", COMMENT_URL, "pic.png"),
+])
+def test_a_link_to_a_comment_changes_no_layer(monkeypatch, capsys, argv):
+    code, out, err, calls = cli(monkeypatch, capsys, *argv)
+    assert calls == [] and f"`figaro {argv[0]}` would change the layer it is pinned to" in str(code)
+
+
+@pytest.mark.parametrize("cmd", [("inspect",), ("shot",), ("tree",), ("link",)])
+def test_reading_commands_take_a_link_to_a_comment_as_the_layer(cmd):
+    args, target = args_of(*cmd, COMMENT_URL)
+    assert target == COMMENT_URL
+    assert (getattr(args, "node_id", None) or args.node_ids[0]) == "1:11"
+
+
+def test_find_takes_a_link_to_a_comment_as_the_layer():
+    args, target = args_of("find", COMMENT_URL, "name=X")
+    assert (args.node_id, target) == ("1:11", COMMENT_URL)

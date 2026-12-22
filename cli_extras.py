@@ -88,7 +88,8 @@ def target_and_ids(args):
     """Links in -T and in node ids. A layer link's node-id becomes the id, and
     the link itself the target unless -T names one — the bridge takes a link
     as a target, and says to open that very link when its file is not
-    connected. '1-11' becomes '1:11'. Returns the target to use."""
+    connected. '1-11' becomes '1:11'. A link to a comment is refused where the
+    command would change its layer. Returns the target to use."""
     target = getattr(args, "target", None)
     t_link = figma_links.parse(target) if target else None
     t_key = t_link.key if t_link else target if target and figma_links.FILE_KEY.match(target) else None
@@ -97,6 +98,10 @@ def target_and_ids(args):
     def fix(value):
         link = figma_links.parse(value)
         if link:
+            cmd = getattr(args, "cmd", None)
+            if "#" in link.url and cmd in ("rm", "text", "image", "variant"):
+                sys.exit(f"figaro: {value} is a link to a comment, and `figaro {cmd}` would change the layer it is "
+                         f"pinned to, often a whole frame, so nothing was done: give a layer link or id")
             if not link.node:
                 sys.exit(f"figaro: the link has no node-id — use a link to a layer "
                          f"(Copy link to selection): {value}")
@@ -875,13 +880,15 @@ def _pin_point(text):
 
 
 def _link_file(link, what):
-    """The file of a link becomes the target; a -T that names another one is a mistake."""
+    """The file of a link becomes the target, over a -T by name or doc id too: that can't be
+    compared with the link, and the link names its file exactly. A -T that is a key or a link
+    to another file is a mistake."""
     t_link = figma_links.parse(CLI.TARGET) if CLI.TARGET else None
     t_key = t_link.key if t_link else CLI.TARGET if CLI.TARGET and figma_links.FILE_KEY.match(CLI.TARGET) else None
-    if CLI.TARGET is None:
-        CLI.TARGET = link.url
-    elif t_key and t_key != link.key:
+    if t_key and t_key != link.key:
         sys.exit(f"figaro: the {what} is from file {link.key}, but -T is {t_key}")
+    if not t_key:  # no -T, or a name
+        CLI.TARGET = link.url
 
 
 def _asked_comment(file):
@@ -896,9 +903,9 @@ def _asked_comment(file):
 
 
 def _thread_root(cid):
-    """(where a reply to comment `cid` goes, None): Figma takes replies only to the comment that
-    starts a thread. (None, the bridge's answer) when the file has no such comment. `cid` itself
-    when the bridge can't say: the write then says what is wrong."""
+    """(the comment that starts the thread of `cid`, None): Figma takes replies only to that one.
+    (None, the bridge's answer) when the file has no such comment; (None, None) when the bridge
+    can't say."""
     import comments_text
     payload = {k: v for k, v in (("target", CLI.TARGET), ("agent", CLI.AGENT), ("comment", cid)) if v}
     _, resp = CLI._request("POST", "/comments", payload, timeout=45)
@@ -908,15 +915,17 @@ def _thread_root(cid):
         one = resp if resp.get("comment") else comments_text.pick(resp, cid)
         if one:
             return one["comments"][0]["id"], None
-    return cid, None
+    return None, None
 
 
 def _layer_of(value):
     """The layer a new comment goes on: an id, a link (its file becomes the target) or `sel`."""
     link = figma_links.parse(value)
-    if value.startswith("#") or (link and link.comment):  # a new public comment where a reply was meant
+    # any "#" part: a stray character after the id must not post a new public comment either
+    if value.startswith("#") or (link and "#" in link.url):
+        answer = value if not link or link.comment else "<the comment's link, with nothing after its #<id>>"
         sys.exit(f'figaro: {value} names a comment, so nothing was posted: answer its thread with '
-                 f'--reply "{value}", or give a layer link or id for a new comment')
+                 f'--reply "{answer}", or give a layer link or id for a new comment')
     if link:
         if not link.node:
             sys.exit(f"figaro: the link has no node-id — use a link to a layer (Copy link to selection): {value}")
@@ -934,7 +943,7 @@ def cmd_comment(args):
     words = list(args.words or [])
     cid = next((v for v in (args.reply, args.react, args.delete) if v is not None), None)
     payload = {"agent": CLI.AGENT} if CLI.AGENT else {}
-    layer, linked = None, None
+    layer, linked, root = None, None, None
     if cid is not None:
         cid = cid.lstrip("#")
         if args.at:
@@ -967,7 +976,7 @@ def cmd_comment(args):
                     return CLI._emit(gone, raw=True)
                 say(f"figaro: {gone.get('error')}")
                 return 1
-            payload["reply"] = root
+            payload["reply"] = root or linked
     else:
         if len(words) < 2:
             sys.exit('figaro: comment <layer> "<text>": the layer (an id, a link or sel), then the text')
@@ -994,6 +1003,11 @@ def cmd_comment(args):
     if status == 404 and not resp.get("missing"):  # an older bridge has no such route
         resp = {"ok": False, "error": "the bridge runs code older than `figaro comment`",
                 "hint": "restart it when no other agent is using it:  " + start_hint(restart=True)}
+    if (linked and args.reply is not None and not root and not resp.get("ok") and not resp.get("hint")
+            and not (resp.get("needs_token") or resp.get("token_rejected"))):  # the token is another matter
+        resp["hint"] = ("the bridge couldn't name the thread's first comment, and Figma takes a reply only on "
+                        "that one: try again, give a link to the thread's first comment, or restart the bridge "
+                        "when no other agent is using it:  " + start_hint(restart=True))
     if args.raw:
         return CLI._emit(resp, raw=True)
     if not resp.get("ok"):

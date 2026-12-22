@@ -1286,8 +1286,6 @@ def test_react_and_delete_take_a_link_to_exactly_that_comment(monkeypatch, capsy
     code, out, err, calls = run_cli(monkeypatch, capsys, done, argv=("comment", flag, link("12")))
     assert code == 0, err
     assert calls == [{field: "12", "target": link("12")}]  # no lookup: the reply itself, not its thread
-    code, out, err, calls = run_cli(monkeypatch, capsys, done, argv=("comment", flag, link("12"), "-T", "Draft"))
-    assert calls == [{field: "12", "target": "Draft"}]  # a name can't be compared with the link: -T stays
 
 
 @pytest.mark.parametrize("argv", [
@@ -1314,10 +1312,72 @@ def test_a_link_to_another_file_than_dash_t_is_refused(monkeypatch, capsys, argv
         assert f"the comment is from file {LINK_KEY}, but -T is {other}" in str(code) and calls == []
 
 
-@pytest.mark.parametrize("comment", [link("10"), "#10"])
+@pytest.mark.parametrize("comment", [link("10"), "#10", *(link("10") + tail for tail in (".", ")", "/", ",", "&t=x"))])
 def test_a_comment_in_place_of_the_layer_posts_nothing(monkeypatch, capsys, comment):
     # it would pin a new public comment to the layer the link names, instead of answering the thread
     monkeypatch.setattr(figaro, "TARGET", None)
     code, out, err, calls = run_cli(monkeypatch, capsys, POSTED, argv=("comment", comment, "Done"))
     assert calls == [] and out == ""
-    assert f'--reply "{comment}"' in str(code) and "a layer link or id for a new comment" in str(code)
+    stray = comment != "#10" and not comment.endswith("#10")  # --reply wouldn't take that one either
+    assert (f'--reply "{comment}"' in str(code)) is not stray
+    assert "--reply" in str(code) and "a layer link or id for a new comment" in str(code)
+
+
+# a -T that can't be compared with a link: the link names its file exactly, so it wins
+
+@pytest.mark.parametrize("named", ["Design B", "doc:K2aaaaaaaaaaaaaaaaaaaa"])
+@pytest.mark.parametrize("argv, replies", [
+    (("comments", link("10")), [one("10"), {"ok": True, "value": ANSWERS[:1]}]),
+    (("comment", "--reply", link("10"), "Done"), [one("10"), REPLIED]),
+    (("comment", "--react", link("10")), [dict(POSTED, action="react", id="10")]),
+    (("comment", "--delete", link("10")), [dict(POSTED, action="delete", id="10")]),
+    (("comment", f"https://www.figma.com/design/{LINK_KEY}/Sandbox?node-id=4-21", "Fix"),
+     [{"ok": True, "value": LAYER}, POSTED]),
+])
+def test_a_link_wins_over_a_dash_t_that_cant_be_compared(monkeypatch, capsys, argv, replies, named):
+    monkeypatch.setattr(figaro, "TARGET", None)
+    code, out, err, calls = run_cli(monkeypatch, capsys, *replies, argv=(*argv, "-T", named))
+    assert code == 0, err
+    url = next(a for a in argv if a.startswith("https://"))
+    sent = [c["target"] for c in calls if "target" in c]  # the plugin's script carries its file as `target` too
+    assert len(sent) == len(calls) and set(sent) == {url}
+
+
+@pytest.mark.parametrize("target", [LINK_KEY, f"https://www.figma.com/design/{LINK_KEY}/Sandbox"])
+def test_a_dash_t_of_the_links_own_file_stays(monkeypatch, capsys, target):
+    monkeypatch.setattr(figaro, "TARGET", None)
+    done = dict(POSTED, action="react", id="10")
+    code, out, err, calls = run_cli(monkeypatch, capsys, done, argv=("comment", "--react", link("10"), "-T", target))
+    assert code == 0 and calls == [{"react": "10", "target": target}], err
+
+
+# a linked reply whose thread the bridge couldn't name
+
+FIGMA_400 = {"ok": False, "error": "Figma refused it: Invalid comment_id."}
+NO_ROOT = "couldn't name the thread's first comment"
+
+
+@pytest.mark.parametrize("looked", [LISTED, {"ok": False, "error": "Figma is busy: try again in a minute"}])
+def test_a_reply_that_fails_without_a_root_says_why(monkeypatch, capsys, looked):
+    code, out, err, calls = run_cli(monkeypatch, capsys, looked, dict(FIGMA_400),
+                                    argv=("comment", "--reply", link("999"), "Done"))
+    assert code == 1 and "Invalid comment_id" in err and calls[1]["reply"] == "999"
+    assert NO_ROOT in err and "start-bridge" in err and "link to the thread's first comment" in err
+    code, out, err, _ = run_cli(monkeypatch, capsys, looked, dict(FIGMA_400),
+                                argv=("comment", "--reply", link("999"), "Done", "--raw"))
+    assert code == 1 and NO_ROOT in json.loads(out)["hint"]
+
+
+@pytest.mark.parametrize("looked, written, argv", [
+    (one("12"), FIGMA_400, ("comment", "--reply", link("12"), "Done")),        # the root was named
+    (LISTED, REPLIED, ("comment", "--reply", link("999"), "Done")),            # Figma took it
+    (LISTED, FIGMA_400, ("comment", "--reply", "999", "Done")),                # no link, no lookup
+    (LISTED, {"ok": False, "needs_token": True, "error": "no Figma token yet"}, ("comment", "--reply", link("999"), "x")),
+    (LISTED, {"ok": False, "token_rejected": True, "error": "Figma didn't accept the token"},
+     ("comment", "--reply", link("999"), "x")),
+])
+def test_the_no_root_line_is_only_for_a_failed_reply_without_one(monkeypatch, capsys, looked, written, argv):
+    written = dict(written)  # the CLI adds its hint to the answer it got
+    replies = (written,) if argv[2] == "999" else (looked, written)
+    code, out, err, _ = run_cli(monkeypatch, capsys, *replies, argv=argv)
+    assert NO_ROOT not in out + err

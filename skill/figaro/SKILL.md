@@ -93,7 +93,9 @@ The references next to this file — read each one when you reach its step:
 | `figaro clear` | unblock a file after a 504 (`pitfalls.md`) |
 
 `comments` takes a Figma link or a file key for a file that isn't open in Figma (the layers then come as ids only);
-so do `comment --reply`, `--react` and `--delete`, by `-T` or by a link to a comment.
+so do `comment --reply`, `--react` and `--delete`, by `-T` or by a link to a comment. A link names its file exactly, so
+it wins over a `-T` given as a file name; a `-T` key or link of another file is refused. `rm`, `text`, `image` and
+`variant` refuse a link to a comment (it would change the layer the comment is pinned to): give the layer's own link or id.
 `<layer>` is an id (`12:34` or `12-34`), a layer link, `sel` (the first selected layer; `shot`, `link` and `rm`
 take every selected one) or `page` (the current page). Quote ids with a `;` (`I12:3;4:5`). Every command but
 `targets` and `status` takes `-T` and `-A`; those that run a script (`exec`, the readers and the writers below,
