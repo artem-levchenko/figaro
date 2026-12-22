@@ -2,10 +2,11 @@
 
 It is the last row of every file's Agents in the window. When an agent runs
 `figaro done`, the bridge checks the layers that agent changed since its last
-check, and what is on the pages it made, with `h.audit` (a read-only script in
-the file's queue, no agent's work) and shows the notes to the designer, not to
-the agent. The designer ticks the notes the agent should fix and sends them; the
-agent waits for that answer with `figaro notes --wait`, up to EXPIRE seconds.
+check (and, when a change report was cut, what is on the pages it made) with
+`h.audit` (a read-only script in the file's queue, no agent's work) and shows the
+notes to the designer, not to the agent. The designer ticks the notes the agent
+should fix and sends them; the agent waits for that answer with
+`figaro notes --wait`, up to EXPIRE seconds.
 
     POST /notes   {target?, agent?, wait?}  -> the designer's answer, once
 
@@ -79,11 +80,15 @@ RULES = list(TITLES)
 
 ON: dict = {}        # file key (else doc key) -> the file's switch
 STATE: dict = {}     # doc key -> the Reviewer's row: see _row
-TRACK: dict = {}     # doc key -> {agent: {layer id: is a page it made}}: changed since its last check
+TRACK: dict = {}     # doc key -> {agent: {layer id: PLAIN|MADE|WHOLE}}: changed since its last check
 ASKING: dict = {}    # doc key -> notes waiting for the designer: {agent, notes, at, expired, layers}
 ANSWERS: dict = {}   # doc key -> {agent: the designer's answer, until the agent reads it}
 LOCKS: dict = {}     # doc key -> a check at a time per file
 MARKED: dict = {}    # file key (else doc key) -> {rule: {layer id: None}}: on purpose, not raised again
+
+# What TRACK keeps per id: a layer, a page the agent made, or such a page of which the reports may
+# not name everything, so its top-level layers are checked too.
+PLAIN, MADE, WHOLE = 0, 1, 2
 
 
 def reset():
@@ -177,24 +182,31 @@ def switch(doc, on):
 
 def track(doc, agent, changes):
     """A script of `agent` changed layers: remember them for the next check, and which of
-    them are pages it made. A page only renamed or recoloured is a `~` item and no more."""
+    them are pages it made. A page only renamed or recoloured is a `~` item and no more. A
+    report that was cut doesn't name all its script changed, so it makes every page the agent
+    has made so far a WHOLE one, as the script may have built on any of them."""
     if not isinstance(changes, dict):
         return
-    ids = {}  # id -> a page this script made
+    ids = {}
     for t in changes.get("top") or []:  # only made layers are listed there
         if isinstance(t, dict) and isinstance(t.get("id"), str):
-            ids[t["id"]] = t.get("type") == "PAGE"
+            ids[t["id"]] = MADE if t.get("type") == "PAGE" else PLAIN
     for i in changes.get("items") or []:
         if (isinstance(i, dict) and i.get("op") in ("+", "~") and isinstance(i.get("id"), str)
                 and i.get("type") not in ("STYLE", "DOCUMENT")):
-            ids[i["id"]] = ids.pop(i["id"], False) or (i["op"] == "+" and i.get("type") == "PAGE")
-    if not ids:
+            ids.setdefault(i["id"], MADE if i["op"] == "+" and i.get("type") == "PAGE" else PLAIN)
+    cut = bool(changes.get("more") or changes.get("topMore"))  # items or top-most layers left out
+    if not ids and not cut:
         return
     mine = TRACK.setdefault(doc, {}).setdefault(agent, {})
-    for i, made in ids.items():
-        mine[i] = mine.pop(i, False) or made  # the newest at the end
-    while len(mine) > TRACK_MAX:
-        mine.pop(next(iter(mine)))
+    for i, kind in ids.items():
+        mine[i] = max(mine.pop(i, PLAIN), kind)  # the newest at the end
+    if cut:
+        mine.update({i: WHOLE for i, kind in mine.items() if kind == MADE})
+    over = len(mine) - TRACK_MAX
+    if over > 0:  # the oldest layers go; a made page never does
+        for i in [i for i, kind in mine.items() if kind == PLAIN][:over]:
+            del mine[i]
 
 
 # ─── the board ────────────────────────────────────────────────────────────
@@ -240,7 +252,8 @@ def _recent(doc, event):
 # ─── the check ────────────────────────────────────────────────────────────
 
 def _script(ids, pages=()):
-    """The check of the layers `ids`; `pages` are those among them that the agent made."""
+    """The check of the layers `ids`; of the `pages` among them the top-level layers are
+    checked too."""
     return _SCRIPT.replace("__IDS__", json.dumps(list(ids))) \
                   .replace("__PAGES__", json.dumps(list(pages))) \
                   .replace("__MS__", str(CHECK_MS)).replace("__ROOTS__", str(ROOTS_MAX))
@@ -248,35 +261,45 @@ def _script(ids, pages=()):
 
 # The top-most changed layers that still exist, audited; each note carries the
 # first layers it names, with their names and types. A page is no layer and hides
-# none; one the agent made brings its top-level layers, as the change report may
-# name the page alone, or only some of what was built on it (it lists 30 items).
+# none; of one in `pages` the top-level layers are checked as well, after those
+# the reports named. One that can't be read fails the check: it is not gone.
 _SCRIPT = """
 const ids = __IDS__;
+const tracked = new Set(ids);
 const pages = new Set(__PAGES__);
 const nodes = new Map();
 for (const id of ids) {
   h.ck();
   let n = null;
-  try { n = await h.node(id); } catch (e) { n = null; }
   try {
-    if (!n || n.removed || n.type === "DOCUMENT") continue;
-    if (n.type !== "PAGE") nodes.set(n.id, n);
-    else if (pages.has(id)) {
+    n = await h.node(id);
+    if (n && (n.removed || n.type === "DOCUMENT")) n = null;
+  } catch (e) { n = null; }
+  if (!n) continue;
+  if (n.type !== "PAGE") nodes.set(n.id, n);
+  else if (pages.has(id)) {
+    try {
       if (typeof n.loadAsync === "function") await n.loadAsync();
       for (const k of n.children) nodes.set(k.id, k);
+    } catch (e) {
+      throw new Error("couldn't read a page you made: " + ((e && e.message) || e));
     }
-  } catch (e) { /* gone */ }
+  }
 }
+const named = new Set();  // the top-most layers that are, or hold, one the reports named
 const top = Array.from(nodes.values()).filter((n) => {
-  let p = null;
+  let p = null, over = null;
   try { p = n.parent; } catch (e) { p = null; }
   while (p) {
-    if (nodes.has(p.id)) return false;
+    if (nodes.has(p.id)) over = p.id;
     try { p = p.parent; } catch (e) { p = null; }
   }
-  return true;
+  if (tracked.has(n.id)) named.add(over || n.id);
+  return !over;
 });
-const roots = top.slice(0, __ROOTS__);
+// the named ones first: the cap never cuts a changed layer for an untouched one
+const roots = top.filter((n) => named.has(n.id)).concat(top.filter((n) => !named.has(n.id)))
+  .slice(0, __ROOTS__);
 const per = Math.max(1500, Math.floor(__MS__ / Math.max(1, roots.length)));
 const notes = [], info = {};
 let partial = null, errors = 0, audited = 0;
@@ -459,7 +482,7 @@ def _public(notes):
 
 
 async def _check(request, conn_id, doc, ids):
-    """Run the check of `ids` ({layer id: is a page the agent made}) in the file's queue.
+    """Run the check of `ids` ({layer id: PLAIN|MADE|WHOLE}) in the file's queue.
     (found, why): the script's value, or None and the reason it gave no answer."""
     row = STATE.get(doc)
 
@@ -469,7 +492,7 @@ async def _check(request, conn_id, doc, ids):
         ws = (bridge.PLUGINS.get(conn_id) or {}).get("ws")
         if ws is None:
             return web.json_response({"ok": False, "error": "the file's window closed"})
-        pages = [i for i, made in ids.items() if made]
+        pages = [i for i, kind in ids.items() if kind == WHOLE]
         return await bridge._dispatch(
             ws, conn_id, _script(ids, pages), CHECK_TIMEOUT, False, meta=meta,
             board=False, fields={"readOnly": True, "quick": True, "agent": AGENT})
@@ -507,8 +530,8 @@ async def on_done(request, conn_id, info, doc, agent):
 def _give_back(doc, agent, ids):
     """Layers that were not reviewed wait for the agent's next done."""
     mine = TRACK.setdefault(doc, {}).setdefault(agent, {})
-    for i, made in ids.items():
-        mine[i] = mine.get(i) or made
+    for i, kind in ids.items():
+        mine[i] = max(mine.get(i, PLAIN), kind)
 
 
 def _restore(doc, agent, ids):
@@ -548,14 +571,14 @@ async def _on_done(request, conn_id, doc, agent, ids):
             _set(doc, "waiting", agent=agent, layers=0)
             bridge_board.changed()
             return None
-        checked = f"the {_n(layers, 'layer')} you changed"
-        if found.get("skipped"):
-            checked = (f"{found['roots']} of the {found['roots'] + found['skipped']} top-most layers "
-                       f"you changed")
+        checked, summary = f"the {_n(layers, 'layer')} you changed", f"Checked {_n(layers, 'layer')}"
+        if found.get("skipped"):  # claim no more than was audited: here, in the row and in Recent
+            layers, total = found["roots"], found["roots"] + found["skipped"]
+            checked = f"{layers} of the {total} top-most layers you changed"
+            summary = f"Checked {layers} of {total} top-most layers"
         if not notes:
             _set(doc, "good", agent=agent, layers=layers)
-            _recent(doc, {"agent": AGENT, "summary": f"Checked {_n(layers, 'layer')}",
-                          "note": "all good"})
+            _recent(doc, {"agent": AGENT, "summary": summary, "note": "all good"})
             bridge_board.changed()
             return {"state": "good", "layers": layers, "notes": 0,
                     "text": f"Done. The reviewer checked {checked}: all good."}
@@ -564,8 +587,7 @@ async def _on_done(request, conn_id, doc, agent, ids):
                        "ids": {n["id"]: n["_ids"] for n in notes}, "marked": [], "found": found}
         _set(doc, "notes", agent=agent, layers=layers)
         STATE[doc]["at"] = at  # the window sends it back with its answer: which notes it answers
-        _recent(doc, {"agent": AGENT, "summary": f"Checked {_n(layers, 'layer')}",
-                      "note": _n(len(notes), "note")})
+        _recent(doc, {"agent": AGENT, "summary": summary, "note": _n(len(notes), "note")})
         _expire_later(doc, at)
         bridge_board.changed()
         return {"state": "notes", "layers": layers, "notes": len(notes),

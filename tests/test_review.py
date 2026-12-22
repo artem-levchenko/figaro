@@ -708,6 +708,7 @@ function build(spec, parent) {
       fontWeight: 400, textStyleId: "", fillStyleId: "" }];
   }
   n.absoluteBoundingBox = n.absoluteRenderBounds = { x: n.x, y: n.y, width: n.width, height: n.height };
+  if (spec.unreadable) n.loadAsync = async () => { throw new Error("no such page"); };
   if (spec.children) n.children = spec.children.map((k) => build(k, n));
   byId.set(n.id, n);
   return n;
@@ -719,7 +720,7 @@ h.ck = () => true;  // the plugin gives a script its own
 const AsyncFunction = (async () => {}).constructor;
 new AsyncFunction("h", "figma", script)(h, figma)
   .then((value) => console.log(JSON.stringify(value)))
-  .catch((e) => { console.error(e); process.exit(1); });
+  .catch((e) => { console.error(e.message || e); process.exit(1); });
 """
 
 
@@ -738,7 +739,7 @@ def on_stub(tmp_path, *pages, broken=False):
                             str(tmp_path / "check.js"), str(tmp_path / "data.json")],
                            capture_output=True, encoding="utf-8", timeout=30)
         if r.returncode:
-            return {"type": "error", "text": r.stderr[-500:]}
+            return {"type": "error", "text": r.stderr.strip()[-500:]}
         return {"value": json.loads(r.stdout)}
     return found
 
@@ -755,18 +756,19 @@ def text(i, missing=False, name="Total balance"):
     return {"id": i, "type": "TEXT", "name": name, "hasMissingFont": missing}
 
 
-def report(*items):
+def report(*items, **left_out):
     """A change report as the plugin makes it, from (id, op, type): `top` has the made layers
-    whose parent was not made, which for a new page with layers on it is the page alone."""
+    whose parent was not made, which for a new page with layers on it is the page alone. A cut
+    one says what it left out: `more` items, `topMore` top-most layers."""
     out = {"items": [{"id": i, "op": op, "type": kind, "name": "x"} for i, op, kind in items]}
     made = [{"id": i, "type": kind, "name": "x"} for i, op, kind in items if op == "+"]
     if made:
         out["top"] = made[:1]
-    return out
+    return dict(out, **left_out)
 
 
 NEW_PAGE = report(("9:1", "+", "PAGE"), ("9:2", "+", "FRAME"), ("9:3", "+", "TEXT"))
-PAGE_ALONE = report(("9:1", "+", "PAGE"))
+PAGE_CUT = report(("9:1", "+", "PAGE"), more=40)  # what was built on the page did not fit
 RENAMED = report(("9:1", "~", "PAGE"))
 
 
@@ -798,16 +800,65 @@ def test_the_layers_on_a_page_the_agent_made_are_checked(tmp_path):
     assert found_on(notes) == {"missing-font": ["9:3"]}
 
 
-def test_a_made_page_named_alone_has_its_top_level_layers_checked(tmp_path):
+def test_a_made_page_of_a_cut_report_has_its_top_level_layers_checked(tmp_path):
     pages = [page("9:1", frame("9:2", text("9:3")), frame("9:4", text("9:5", missing=True)))]
-    review, notes, _ = checked(tmp_path, pages, PAGE_ALONE)
+    review, notes, _ = checked(tmp_path, pages, PAGE_CUT)
     assert (review["state"], review["layers"]) == ("notes", 2)
     assert found_on(notes) == {"missing-font": ["9:5"]}
 
 
+def test_a_made_page_that_only_top_names_is_a_made_page(tmp_path):
+    pages = [page("9:1", frame("9:2"), frame("9:4", text("9:5", missing=True)))]
+    only_top = dict(report(("9:2", "+", "FRAME"), more=40),
+                    top=[{"id": "9:1", "type": "PAGE", "name": "x"}])
+    _, notes, _ = checked(tmp_path, pages, only_top)
+    assert found_on(notes) == {"missing-font": ["9:5"]}
+
+
+@pytest.mark.parametrize("earlier", [[], [report(("1:2", "~", "FRAME"), more=5)]], ids=["none", "before"])
+def test_complete_reports_leave_others_frames_on_a_made_page_alone(tmp_path, earlier):
+    pages = [page("1:0", frame("1:2")),
+             page("9:1", frame("9:2", text("9:3")), frame("9:4", text("9:5", missing=True)))]
+    review, notes, _ = checked(tmp_path, pages, *earlier, NEW_PAGE)  # a cut before it is not its own
+    assert review["state"] == "good" and notes == []
+
+
+@pytest.mark.parametrize("left_out", [{"more": 5}, {"topMore": 2}], ids=["more", "topMore"])
+def test_a_later_cut_report_counts_for_the_pages_already_made(tmp_path, left_out):
+    pages = [page("9:1", frame("9:2", text("9:3")), frame("9:4", text("9:5", missing=True)))]
+    _, notes, _ = checked(tmp_path, pages, NEW_PAGE, report(("9:2", "~", "FRAME"), **left_out))
+    assert found_on(notes) == {"missing-font": ["9:5"]}
+
+
+@pytest.mark.parametrize("named", [("1:2", "~", "FRAME"), ("9:7", "+", "TEXT")], ids=["itself", "inside"])
+def test_the_cap_never_cuts_a_named_layer_for_a_made_pages_other_frames(tmp_path, monkeypatch, named):
+    monkeypatch.setattr(bridge_review, "ROOTS_MAX", 2)
+    missing = named[0] == "1:2"
+    pages = [page("1:0", frame("1:2", text("1:3", missing=missing))),
+             page("9:1", frame("9:2"), frame("9:4"), frame("9:6", text("9:7", missing=not missing)))]
+    _, notes, _ = checked(tmp_path, pages, PAGE_CUT, report(named))
+    assert found_on(notes) == {"missing-font": ["1:3" if missing else "9:7"]}
+
+
+def test_a_made_page_that_cannot_be_read_is_a_failed_check(tmp_path):
+    pages = [page("1:0", frame("1:2")), dict(page("9:1", frame("9:2")), unreadable=True)]
+    review, _, kept_ids = checked(tmp_path, pages, PAGE_CUT, report(("1:2", "~", "FRAME")))
+    assert review["state"] == "none"
+    assert "couldn't check your layers this time (couldn't read a page you made: no such page)" \
+        in review["text"]
+    assert kept_ids == ["9:1", "1:2"]
+
+
+def test_the_cap_on_tracked_layers_keeps_the_made_pages(monkeypatch):
+    monkeypatch.setattr(bridge_review, "TRACK_MAX", 3)
+    bridge_review.track("doc:K", "anna", PAGE_CUT)
+    bridge_review.track("doc:K", "anna", report(*[(f"1:{i}", "~", "FRAME") for i in range(5)]))
+    assert list(bridge_review.TRACK["doc:K"]["anna"]) == ["9:1", "1:3", "1:4"]
+
+
 def test_a_made_page_stays_made_when_a_later_script_renames_it(tmp_path):
     pages = [page("9:1", frame("9:2", text("9:3", missing=True)))]
-    review, notes, _ = checked(tmp_path, pages, PAGE_ALONE, RENAMED)
+    review, notes, _ = checked(tmp_path, pages, PAGE_CUT, RENAMED)
     assert found_on(notes) == {"missing-font": ["9:3"]}
 
 
@@ -849,7 +900,7 @@ def test_a_check_that_fails_keeps_the_made_page_for_the_next_done(tmp_path):
     async def go():
         c = await make_client()
         async with plugin(c, lambda m: {"type": "error", "text": "boom"} if fail["on"] else stub(m),
-                          reports=[PAGE_ALONE]) as p:
+                          reports=[PAGE_CUT]) as p:
             await turn_on(p)
             await write(c)
             assert (await done(c))["review"]["state"] == "none"
@@ -863,9 +914,27 @@ def test_a_check_that_fails_keeps_the_made_page_for_the_next_done(tmp_path):
 def test_layers_past_the_cap_are_told_to_the_agent(tmp_path, monkeypatch, missing, state):
     monkeypatch.setattr(bridge_review, "ROOTS_MAX", 2)
     pages = [page("9:1", frame("9:2", text("9:3", missing=missing)), frame("9:4"), frame("9:5"))]
-    review, _, _ = checked(tmp_path, pages, PAGE_ALONE)
+    review, _, _ = checked(tmp_path, pages, PAGE_CUT)
     assert review["state"] == state
     assert "checked 2 of the 3 top-most layers you changed" in review["text"]
+
+
+def test_the_window_and_recent_claim_no_more_than_was_audited(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge_review, "ROOTS_MAX", 2)
+    stub = on_stub(tmp_path, page("9:1", frame("9:2"), frame("9:4"), frame("9:5")))
+
+    async def go():
+        c = await make_client()
+        async with plugin(c, stub, reports=[PAGE_CUT]) as p:
+            await turn_on(p)
+            await write(c)
+            assert (await done(c))["review"]["layers"] == 2
+            assert await until(lambda: row(p)["state"] == "good")
+            assert row(p)["layers"] == 2
+            recent = island(p, "Draft")["recent"][0]
+            assert (recent["summary"], recent["note"]) == ("Checked 2 of 3 top-most layers", "all good")
+        await c.close()
+    run(go())
 
 
 # ─── the CLI ──────────────────────────────────────────────────────────────

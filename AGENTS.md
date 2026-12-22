@@ -204,10 +204,12 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   and the `+` and `~` items, per agent, and which of them are pages the agent made); `figaro done` (`POST /done`)
   then runs `h.audit` on the top-most ones that still exist in a read-only built-in script through the file's
   queue (`board: False`, `quick`; the code is ours and only the layer ids are put in it), and answers with
-  `review`. A page hides none of the layers on it, and one the agent made brings its top-level layers too, as the
-  report lists 30 items and may name the page alone; a page only renamed or recoloured (`~`) brings none. A check
-  that audited none of the layers is a failed one, never all good, and the answer says how many of the top-most
-  ones were checked when not all were (`ROOTS_MAX`). Its notes wait for the designer; the
+  `review`. A page hides none of the layers on it. The reports name what the agent changed, so that is what is
+  checked; only when one was cut (`more`, `topMore`) do the pages the agent had made by then bring all their
+  top-level layers, after the named ones. A page only renamed or recoloured (`~`) is never one of them. A check
+  that audited none of the layers, or couldn't read such a page, is a failed one, never all good. When
+  `ROOTS_MAX` left some top-most layers out, the answer, the row and Recent count only the audited ones. Its notes
+  wait for the designer; the
   window's `reviewer`, `review-answer` (with the notes' `at`, so an answer to replaced notes is ignored) and the row's Stop (`stop` with agent `reviewer`) come through
   `bridge_board.handle`. `POST /notes` hands the designer's answer to the agent once (long-poll, `HOLD` per
   call); after `EXPIRE` the notes show `expired`, and a later answer still reaches `figaro notes`.
