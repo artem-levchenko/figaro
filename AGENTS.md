@@ -472,16 +472,19 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   an auto-layout frame that grows or shrinks (checked live).
 - **A paint bound to a colour variable has the colour's alpha as its opacity.** `setBoundVariableForPaint`
   and the layer give it that, and Figma's UI has no other. A bound paint written again with an opacity of its
-  own is drawn so, but only until Figma takes the alpha again: when the variable's value changes (checked
-  live, #11), at a copy and paste (seen by a designer), in an instance (seen by an agent). The tint turns
-  solid long after the script, so `finishRun` looks at the paints of the layers a script that may write made
-  or repainted (`ownOpacity`, a paint style's paint too, and the layers of a new instance that it painted) and
-  puts what it finds in the reply's `notice`. Not for `-R`, a quick read, or a script that was aborted or ran
-  out of time; it looks at 500 layers for 500 ms at most and never past the deadline. It comes after the run
-  is closed (`RUNS`, `HISTORY`): it waits for Figma, and a designer's edit in that wait must not count as the
-  script's. A composed colour variable (a colour and an opacity, `VariableComposedColor`) has the alpha
-  `resolveForConsumer` gives; a value that comes back as no colour is passed over (`colourAlpha`). That is
-  from the Plugin API's docs, not checked live.
+  own is drawn so, and `clone()` keeps it, but an instance of a component holding it reads the variable's alpha
+  at once, written once or twice (checked live), and so does the layer when the variable's value changes
+  (checked live, #11) or at a copy and paste (seen by a designer). The tint turns solid long after the script,
+  so `finishRun` looks at the paints of the layers a script that may write made or repainted (`ownOpacity`, the
+  layers of a new instance that it painted too) and puts what it finds in the reply's `notice`. Not for `-R`, a
+  quick read, or a script that was aborted or ran out of time; it looks at 500 layers for 500 ms at most and
+  never past the deadline. It comes after the run is closed (`RUNS`, `HISTORY`): it waits for Figma, and a
+  designer's edit in that wait must not count as the script's. A composed colour variable (`{ color, opacity }`,
+  the opacity in percent) reads that opacity on the paint and in `resolveForConsumer(node).value.a`, and keeps
+  it through `clone()`, instances and changes of its base colour; another opacity written over it is read back,
+  and warned of (checked live). A value that comes back as no colour is passed over (`colourAlpha`). Paint
+  styles need no look: writing `fills` over a style's paint detaches the style, and where it bound a variable
+  the paint reads 100% with the binding kept (checked live).
 - **`documentchange` does report annotations**, as a `PROPERTY_CHANGE` with `annotations` in `properties`,
   though the Plugin API typings don't list that property: `-R` and `undo` work for them (checked live). Groups,
   sections and boolean layers have no `annotations`, and a script's write there does nothing, silently.

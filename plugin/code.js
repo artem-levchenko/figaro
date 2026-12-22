@@ -225,7 +225,7 @@ function copyPaints(node, prop, who) {
 // once it is on the layer: a fill at 10% bound to an opaque colour comes out at
 // 100% (#11). An opacity written on the bound paint afterwards holds only until
 // Figma takes the alpha again: when the variable's value changes (checked
-// live), at a copy and paste, in an instance (ownOpacity). So the helpers
+// live), in an instance (at once), at a copy and paste (ownOpacity). So the helpers
 // don't keep it: they say what changed, that putting it back won't last, and
 // what holds instead.
 function opacityNote(who, node, prop, idx, had) {
@@ -236,10 +236,10 @@ function opacityNote(who, node, prop, idx, had) {
   const what = prop === "fills" ? "fill" : "stroke";
   CURRENT_PRINT("⚠ " + who + ": the " + what + " of \"" + node.name + "\" was at " + pct(had) + ", now " + pct(now) +
     ": a " + what + " bound to a colour variable takes the colour's alpha. Don't put " + pct(had) + " back on " +
-    "the paint: Figma takes the alpha again at the next copy and paste. For " + pct(had) + ", bind a variable " +
-    "that is this colour at " + pct(had) + " (its value has that alpha, or it is a composed colour: an alias " +
-    "and an opacity), or give the opacity to a layer that holds only this " + what + " (a layer's opacity " +
-    "fades all of it)");
+    "the paint: an instance has the variable's alpha at once, and Figma takes it again at a copy and paste. For " +
+    pct(had) + ", bind a colour variable that is this colour at " + pct(had) + " (composed: an alias and an " +
+    "opacity; one in the file, which the design system's owner adds to a library), or give the opacity to a " +
+    "layer that holds only this " + what + " (a layer's opacity fades all of it)");
 }
 
 function opacityOf(paint) {
@@ -2255,17 +2255,19 @@ function afterRead(id, budget) {
   });
 }
 
-// A paint bound to a colour variable, or taken from a paint style, has the
-// colour's alpha as its opacity, and Figma's UI offers no other. A script can
-// still give it one of its own (the bound paint written again, so that it
-// holds) and Figma draws it, but only until it takes the colour's alpha again:
-// at the next copy and paste, in an instance, when the variable changes. The
-// designer's tint turns solid then, long after the script. So after a script
-// that may write, the layers it made or repainted are looked at, and such a
-// paint is told in the reply's notice while the agent is still at work.
+// A paint bound to a colour variable has the colour's alpha as its opacity,
+// and Figma's UI offers no other. A script can still give it one of its own
+// (the bound paint written again) and Figma draws it, but only until it takes
+// the colour's alpha again: an instance of it has it at once (clone() keeps
+// the opacity), and so it goes at a copy and paste or when the variable
+// changes. The designer's tint turns solid then, long after the script. So
+// after a script that may write, the layers it made or repainted are looked
+// at, and such a paint is told in the reply's notice while the agent is still
+// at work. A paint style needs no look of its own: writing over its paint
+// detaches the style, and what stays is the paint and its binding.
 const OWN_PAINT_PROPS = new Set(["fills", "strokes", "fillStyleId", "strokeStyleId"]);
 const OWN_OPACITY_LOOK = 500;  // layers looked at, at most
-const OWN_OPACITY_MS = 500;    // the whole look, Figma giving the variables and styles too, at most
+const OWN_OPACITY_MS = 500;    // the whole look, Figma giving the variables too, at most
 const OWN_OPACITY_SHOWN = 3;   // paints named in the notice
 
 // The alpha of a variable's resolved value, or null when the value isn't a
@@ -2286,10 +2288,13 @@ async function ownOpacity(run) {
     const ids = Array.from(new Set(Array.from(run.created).concat(Array.from(run.painted))))
       .slice(0, OWN_OPACITY_LOOK);
     const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), until - Date.now()); });
-    const asked = new Map();  // a variable or style is asked for once
-    const ask = (key, call) => {
-      if (!asked.has(key)) asked.set(key, Promise.race([Promise.resolve().then(call), late]).catch(() => null));
-      return asked.get(key);
+    const asked = new Map();  // a variable is asked for once
+    const variable = (vid) => {
+      if (!asked.has(vid)) {
+        const call = Promise.resolve().then(() => figma.variables.getVariableByIdAsync(vid));
+        asked.set(vid, Promise.race([call, late]).catch(() => null));
+      }
+      return asked.get(vid);
     };
     const found = [];
     for (const id of ids) {
@@ -2297,32 +2302,20 @@ async function ownOpacity(run) {
       const node = nodeHere(id);
       if (!node || node.removed) continue;
       for (const prop of ["fills", "strokes"]) {
-        let paints, styleId;
-        try {
-          paints = node[prop];
-          styleId = node[prop === "fills" ? "fillStyleId" : "strokeStyleId"];
-        } catch (e) { continue; }
+        let paints;
+        try { paints = node[prop]; } catch (e) { continue; }
         if (!Array.isArray(paints)) continue;  // none, or mixed in a text
-        for (let i = 0; i < paints.length; i++) {
-          const p = paints[i];
+        for (const p of paints) {
           if (!p || p.type !== "SOLID" || p.visible === false) continue;
-          const own = typeof p.opacity === "number" ? p.opacity : 1;
           const bound = p.boundVariables && p.boundVariables.color;
-          let token, alpha;
-          if (bound && bound.id) {
-            const v = await ask("v" + bound.id, () => figma.variables.getVariableByIdAsync(bound.id));
-            if (!v) continue;
-            try { alpha = colourAlpha(v.resolveForConsumer(node).value); } catch (e) { continue; }
-            token = v.name;
-          } else if (typeof styleId === "string" && styleId) {
-            const s = await ask("s" + styleId, () => figma.getStyleByIdAsync(styleId));
-            const sp = s && Array.isArray(s.paints) ? s.paints[i] : null;
-            if (!sp) continue;
-            alpha = typeof sp.opacity === "number" ? sp.opacity : 1;
-            token = s.name;
-          } else continue;
+          if (!bound || !bound.id) continue;
+          const v = await variable(bound.id);
+          if (!v) continue;
+          let alpha;
+          try { alpha = colourAlpha(v.resolveForConsumer(node).value); } catch (e) { continue; }
+          const own = typeof p.opacity === "number" ? p.opacity : 1;
           if (alpha === null || Math.abs(own - alpha) < 0.005) continue;
-          found.push({ id, name: node.name, what: prop === "fills" ? "fill" : "stroke", token, own, alpha });
+          found.push({ id, name: node.name, what: prop === "fills" ? "fill" : "stroke", token: v.name, own, alpha });
         }
       }
     }
@@ -2332,11 +2325,11 @@ async function ownOpacity(run) {
       f.id + ") is at " + pct(f.own) + " on " + f.token + ", whose alpha is " + pct(f.alpha));
     const more = found.length > OWN_OPACITY_SHOWN ? " and " + (found.length - OWN_OPACITY_SHOWN) + " more" : "";
     const tint = found.every((f) => pct(f.own) === pct(found[0].own)) ? pct(found[0].own) : "that opacity";
-    return named.join(", ") + more + ": Figma's UI can't give a colour token's paint an opacity of its own, and " +
-      "Figma takes the token's alpha again at the next copy and paste, in an instance, or when the token changes. " +
-      "For a tint use a variable that is this colour at " + tint + " (its value has that alpha, or it is a " +
-      "composed colour: an alias and an opacity), or the opacity of a layer that holds only that colour (its " +
-      "paint at 100%), or a colour with no token";
+    return named.join(", ") + more + ": Figma's UI can't give a colour token's paint an opacity of its own. An " +
+      "instance of it has the token's alpha at once, and Figma takes it again at a copy and paste or when the " +
+      "token changes. Instead, a colour variable that is this colour at " + tint + " (composed: an alias and an " +
+      "opacity; one in the file, which the design system's owner adds to a library), or the opacity of a layer " +
+      "that holds only that colour (its paint at 100%), or a colour with no token";
   } catch (e) {
     return null;  // the check never fails a script
   } finally {

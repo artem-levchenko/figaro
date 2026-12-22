@@ -127,18 +127,20 @@ order. If you write it by hand:
 - **`setBoundVariableForPaint` returns a new paint** — it has to be assigned; `h.bF` does that itself.
 - **A colour token's paint has the token's opacity, and no other.** On the layer, a paint bound to a colour
   variable takes the colour's alpha as its opacity: a fill at 10% bound to an opaque colour is at 100%
-  (`h.bF` and `h.bS` print a `⚠` line when that happens). A paint style's paint has the style's opacity.
-  Figma's own UI can't give such a paint an opacity of its own. Don't give it one either
-  (`{ ...bound, opacity: 0.1 }`, written twice so that it holds): Figma draws it for now, then takes the
-  token's alpha again at the next copy and paste, in an instance, or when the variable changes, and the
-  designer's tint turns solid. After a script that leaves one, `exec` says so (`⚠`). For a fill at 10%:
-  first a variable that is this colour at 10% — one whose value has that alpha, or a composed colour, an
-  alias of the token with an opacity of its own, in percent
-  (`v.setValueForMode(mode, { color: figma.variables.createVariableAlias(token), opacity: 10 })`; a new
-  variable is the designer's call, ask first), or a style with that alpha; else the opacity on a layer that
-  holds only that colour (`node.opacity`, the paint at 100%): a rectangle, an empty frame, or a rectangle
-  behind a frame's content; else a colour with no token (`h.solid("#1a2b3c", 0.1)`), and say which token is
-  missing.
+  (`h.bF` and `h.bS` print a `⚠` line when that happens). Figma's own UI can't give such a paint an opacity
+  of its own. Don't give it one either (`{ ...bound, opacity: 0.1 }`): Figma draws it on that layer and its
+  `clone()`, but an instance has the token's alpha at once, and a copy and paste or a change of the variable
+  brings that alpha back too, so the designer's tint turns solid. After a script that leaves one, `exec` says so
+  (`⚠`). For a fill at 10%, first: a colour variable that is this colour at 10%. A composed colour keeps the
+  link to the token — an alias with an opacity of its own, in percent
+  (`v.setValueForMode(mode, { color: figma.variables.createVariableAlias(token), opacity: 10 })`) — and stays
+  through `clone()`, instances and changes of the token. It is a variable of the file: making one is the
+  designer's call, so ask first, and the design system's owner adds it to a library. Else the opacity on a
+  layer that holds only that colour (`node.opacity`, the paint at 100%): a rectangle, an empty frame, or a
+  rectangle behind a frame's content; else a colour with no token (`h.solid("#1a2b3c", 0.1)`), and say which
+  token is missing.
+- **Writing over a paint style's paint detaches the style** (`fillStyleId` becomes `""`); where the style
+  binds a variable, the binding stays and an opacity written with it doesn't take.
 - **Empty `fills`** — nothing to bind: first `node.fills = h.solid("#000")`, then `h.bF(node, 0, v)`.
 - **A fill with no token keeps its opacity in `paint.opacity`**: don't lose it when you overwrite the fill.
 - **What the file already has — by id, not by key.** The components, styles and variables (its own and its

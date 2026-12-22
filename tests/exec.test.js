@@ -1625,9 +1625,9 @@ function check(label, actual, expected) {
   }
 
   // ─── an opacity of its own on a colour token ────────────────────────────
-  // A paint bound to a colour variable, or from a paint style, has the colour's alpha as its
-  // opacity. One a script gave another opacity is drawn so until Figma takes the alpha again —
-  // at a copy and paste, in an instance — so the reply's notice tells it.
+  // A paint bound to a colour variable has the colour's alpha as its opacity. One a script gave
+  // another opacity is drawn so until Figma takes the alpha again — in an instance, at a copy
+  // and paste — so the reply's notice tells it.
   {
     const env = load();
     const vars = {
@@ -1639,8 +1639,8 @@ function check(label, actual, expected) {
       const v = vars[id];
       return v ? { name: v.name, resolveForConsumer: () => ({ value: { r: 0, g: 0, b: 0, a: v.a } }) } : null;
     };
-    env.figma.getStyleByIdAsync = async (id) => id === "S:1"
-      ? { name: "Blue 500", paints: [{ type: "SOLID", opacity: 1 }] } : null;
+    let styles = 0;
+    env.figma.getStyleByIdAsync = async () => { styles++; return { name: "Blue 500", paints: [{ type: "SOLID" }] }; };
     const paint = (opacity, varId, extra) => Object.assign({ type: "SOLID", color: { r: 0, g: 0, b: 0 }, opacity },
       varId ? { boundVariables: { color: { type: "VARIABLE_ALIAS", id: varId } } } : {}, extra);
     const layer = (id, name, fills, more) => env.nodes.set(id, Object.assign({ id, name, type: "FRAME", fills,
@@ -1652,7 +1652,7 @@ function check(label, actual, expected) {
       [r.type, (r.notice || "").split(":")[0] + ":" + (r.notice || "").split(":")[1].split(",")[0]],
       ["result", "the fill of \"Tile\" (1:1) is at 12% on Color/Green/500"]);
     check("…with its alpha, and why it won't last", [/whose alpha is 100%: Figma's UI can't give a colour token/.test(
-      r.notice), /at the next copy and paste, in an instance/.test(r.notice)], [true, true]);
+      r.notice), /An instance of it has the token's alpha at once/.test(r.notice)], [true, true]);
 
     layer("1:1", "Tile", [paint(1, "VariableID:9:1"), paint(0.12, "VariableID:9:2")]);
     const fine = await exec(env, 'figma.edit("~1:1 Tile fills"); return 1;');
@@ -1662,10 +1662,13 @@ function check(label, actual, expected) {
     const raw = await exec(env, 'figma.edit("~1:1 Tile fills"); return 1;');
     check("…and so are a colour with no token and a hidden paint", raw.notice, undefined);
 
+    // A style's paint: written over, the style is detached and the bound paint reads 100% again, so
+    // the opacity never took; a style still on the layer gives its paint as it is.
+    layer("1:1", "Card", [paint(1, "VariableID:9:1")]);
+    const detached = await exec(env, 'figma.edit("~1:1 Card fills fillStyleId"); return 1;');
     layer("1:1", "Card", [paint(0.5, null)], { fillStyleId: "S:1" });
-    const styled = await exec(env, 'figma.edit("~1:1 Card fills"); return 1;');
-    check("a paint style's paint at an opacity of its own is told",
-      /^the fill of "Card" \(1:1\) is at 50% on Blue 500, whose alpha is 100%/.test(styled.notice || ""), true);
+    const styled = await exec(env, 'figma.edit("~1:1 Card fills fillStyleId"); return 1;');
+    check("a paint style needs no look of its own", [detached.notice, styled.notice, styles], [undefined, undefined, 0]);
 
     const dot = JSON.stringify(paint(0.4, "VariableID:9:1"));
     const made = await exec(env, 'figma.edit("+5:1 Dot"); const n = figma.getNodeById("5:1");\n' +
@@ -1727,7 +1730,7 @@ function check(label, actual, expected) {
     const over = await exec(env, paintIt + "return 1;");
     check("…but an opacity that is not its own is", /is at 12% on Tok\/5, whose alpha is 60%/.test(over.notice || ""), true);
     check("…with a variable of this colour at that opacity named first",
-      / For a tint use a variable that is this colour at 12% \(.*composed colour.*, or the opacity of a layer/.test(over.notice), true);
+      / Instead, a colour variable that is this colour at 12% \(composed: .*, or the opacity of a layer/.test(over.notice), true);
 
     asked = 0;
     odd();
@@ -1777,7 +1780,6 @@ function check(label, actual, expected) {
       [mixed.type, /^the stroke of "Text" \(1:1\) is at 12%/.test(mixed.notice || "")], ["result", true]);
     layer("1:1", "Sky", [{ type: "GRADIENT_LINEAR", opacity: 0.5, gradientStops: [] }, { type: "IMAGE", opacity: 0.5 }],
       { fillStyleId: "S:1" });
-    env.figma.getStyleByIdAsync = async () => ({ name: "Sky", paints: [{ type: "GRADIENT_LINEAR" }] });
     const gradient = await exec(env, 'figma.edit("~1:1 Sky fills"); return 1;');
     check("…and gradient and image paints", [gradient.type, gradient.notice], ["result", undefined]);
     layer("3:1", "Gone", [paint(0.12, "VariableID:9:1")], { removed: true });
