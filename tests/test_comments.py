@@ -31,6 +31,9 @@ from test_exec import FakePlugin
 TOKEN = "figd_" + "x" * 30 + "a1c4"
 MASKED = "figd_…a1c4"
 KEY = "K1aaaaaaaaaaaaaaaaaaaa"
+# Port 9 is free and stays so: a port a server let go may be the next one's, this test's
+# bridge or another worker's.
+NOBODY = "http://127.0.0.1:9"
 
 
 def frame_pin(**extra):
@@ -217,12 +220,9 @@ def test_the_check_says_why_figma_didnt_take_it(monkeypatch, status, why):
 
 
 def test_the_check_says_when_figma_doesnt_answer(monkeypatch):
+    monkeypatch.setattr(bridge_comments, "API", NOBODY)
+
     async def go():
-        server = TestServer(web.Application())
-        await server.start_server()
-        url = str(server.make_url("")).rstrip("/")
-        await server.close()  # nothing listens there now
-        monkeypatch.setattr(bridge_comments, "API", url)
         c = await make_client()
         async with FakePlugin(c, name="A", key=KEY, caps=CAPS) as p:
             await save(p)
@@ -526,12 +526,9 @@ def test_a_token_figma_stops_taking_is_said_to_the_designer_not_the_agent(monkey
 
 
 def test_comments_when_figma_doesnt_answer_is_502(monkeypatch):
+    monkeypatch.setattr(bridge_comments, "API", NOBODY)
+
     async def go():
-        server = TestServer(web.Application())
-        await server.start_server()
-        url = str(server.make_url("")).rstrip("/")
-        await server.close()
-        monkeypatch.setattr(bridge_comments, "API", url)
         c = await make_client()
         async with FakePlugin(c, name="Draft", key=KEY, caps=CAPS):
             bridge_comments.STATE["token"] = TOKEN
