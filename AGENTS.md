@@ -388,6 +388,10 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   `componentProperties` on the nested instance. A swapped instance keeps its id (`I<instance>;<layer>`); the
   layers inside it get new ids, and their overrides come along under those. So `snapshots.py` records every
   nested instance's component and properties.
+- **`figma.skipInvisibleInstanceChildren` stays as a script left it**, for the next scripts too. While it is
+  on, a hidden layer inside an instance can't be read at all, not even its `name` (`The node (instance
+  sublayer or table cell) with id … does not exist`, checked live). The read script of `snapshots.py` turns it
+  off for its whole run and puts it back.
 - **The plugin's window connects with `Origin: null`** and a User-Agent that names the app (Electron):
   `Figma/<version>`, `FigmaBeta/` and `FigmaGov/` in those builds, `figma-linux/<version>` in lowercase in
   figma-linux. A web page can make its Origin "null" (a sandboxed iframe) but can't change its User-Agent,

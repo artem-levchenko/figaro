@@ -55,6 +55,11 @@ WHO = "these may be the designer's changes or another agent's: Figaro can't tell
 # The body of an async function in the plugin, with `figma` and `h`; it only reads.
 _SCRIPT = r"""
 const job = __JOB__;
+// A script before may have left this on, and then a hidden layer inside an instance can't even
+// be named: off for this whole read, and back as it was at its end.
+const skipping = figma.skipInvisibleInstanceChildren;
+figma.skipInvisibleInstanceChildren = false;
+try {
 const started = Date.now();
 const LATE = {};
 const late = () => job.budget !== null && Date.now() - started > job.budget;
@@ -203,18 +208,10 @@ const componentOf = async (n) => {
   return { o, main };
 };
 
-// Every instance inside a layer, the hidden ones too: a script before may have left them off.
+// Every instance inside a layer, the hidden ones too.
 const found = new Map();
 const instancesIn = (n) => {
-  if (!found.has(n.id)) {
-    const was = figma.skipInvisibleInstanceChildren;
-    figma.skipInvisibleInstanceChildren = false;
-    try {
-      found.set(n.id, safe(() => n.findAllWithCriteria({ types: ["INSTANCE"] })) || []);
-    } finally {
-      figma.skipInvisibleInstanceChildren = was;
-    }
-  }
+  if (!found.has(n.id)) found.set(n.id, safe(() => n.findAllWithCriteria({ types: ["INSTANCE"] })) || []);
   return found.get(n.id);
 };
 // Figma lists no swap or variant switch of a nested instance in `overrides`, so what each one
@@ -490,6 +487,7 @@ for (const id of job.count) {
 }
 return { fileKey: figma.fileKey || null, file: figma.root.name, results: results.concat(errors),
          more: targets.length - kept.length, pageTops, counts };
+} finally { figma.skipInvisibleInstanceChildren = skipping; }
 """
 
 # The open page's top-level layers (children of the page and of its sections), read only.

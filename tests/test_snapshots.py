@@ -54,7 +54,25 @@ const build = (s, parent) => {
     go(n);
     return out;
   };
+  const name = n.name;
+  Object.defineProperty(n, "name", { enumerable: true, get() {
+    if (unseen(n)) {
+      throw new Error('in get_name: The node (instance sublayer or table cell) with id "' + n.id +
+        '" does not exist');
+    }
+    return name;
+  } });
   return n;
+};
+// With the flag on, Figma can't read a hidden layer inside an instance, nor what it holds.
+const unseen = (n) => {
+  if (!figma.skipInvisibleInstanceChildren) return false;
+  let hidden = false;
+  for (let p = n; p; p = p.parent) {
+    if (p !== n && p.type === "INSTANCE" && hidden) return true;
+    if (p.visible === false) hidden = true;
+  }
+  return false;
 };
 const root = { id: "0:0", name: "Draft", type: "DOCUMENT", parent: null };
 const pages = spec.pages.map((p) => build(p, root));
@@ -64,7 +82,7 @@ for (const id of spec.hideFromSync || []) delete byId[id];
 const figma = {
   skipInvisibleInstanceChildren: !!spec.skip,
   mixed: MIXED, fileKey: spec.fileKey === undefined ? "KEY" : spec.fileKey, root,
-  getNodeById: (id) => byId[id] || null,
+  getNodeById: (id) => (byId[id] && !unseen(byId[id]) ? byId[id] : null),
   variables: { getVariableByIdAsync: async (id) => (spec.vars && spec.vars[id] ? { name: spec.vars[id] } : null) },
   getStyleByIdAsync: async (id) => (spec.styles && spec.styles[id] ? { name: spec.styles[id] } : null),
 };
@@ -81,12 +99,13 @@ const h = {
 };
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 new AsyncFunction("figma", "h", '"use strict";\n' + code)(figma, h)
-  .then((r) => console.log(JSON.stringify({ r, checks, skip: figma.skipInvisibleInstanceChildren })));
+  .then((r) => ({ r, checks }), (e) => ({ error: String(e.message) }))
+  .then((got) => console.log(JSON.stringify(Object.assign(got, { skip: figma.skipInvisibleInstanceChildren }))));
 """
 
 
 def stub_run(code, spec):
-    """The script on the stub: {r: its value, checks, skip}."""
+    """The script on the stub: {r: its value, checks} or {error}, and the flag it left, skip."""
     out = subprocess.run(["node", "-e", STUB], input=json.dumps([code, spec]), capture_output=True,
                          text=True, encoding="utf-8", timeout=30)
     assert out.returncode == 0, out.stderr
@@ -95,6 +114,7 @@ def stub_run(code, spec):
 
 def run_script(code, spec):
     got = stub_run(code, spec)
+    assert "r" in got, got
     return got["r"], got["checks"]
 
 
@@ -794,6 +814,25 @@ def test_the_script_records_every_nested_instance():
     assert nested["I1:40;8:3"]["ref"] == "Icon#9:1"
     # the plugin's switch is left as it was
     assert stub_run(snapshots.read_code(["1:10"]), spec)["skip"] is True
+
+
+@needs_node
+def test_a_script_before_that_left_hidden_layers_off_doesn_t_fail_the_read():
+    spec = card(inner="A", nested={"visible": False},
+                overrides=[override("I1:40;8:2", "visible"), override("I1:40;8:2;7:12;6:11", "fills")])
+    spec["skip"] = True
+    for code in (snapshots.read_code(["1:10"]), snapshots.read_code(["1:10"], own=True),
+                 snapshots.read_code(["1:40"], frames=True, max_roots=10)):
+        got = stub_run(code, spec)
+        [result] = got["r"]["results"]
+        assert "error" not in result, result
+        inst = result["tree"]["kids"][0]["inst"]
+        assert sorted(inst["nested"]) == ["I1:40;8:2", "I1:40;8:2;7:12", "I1:40;8:3"]
+        assert sorted(inst["over"]) == ["I1:40;8:2", "I1:40;8:2;7:12;6:11"]
+        assert got["skip"] is True  # as the script before left it
+    # a script that ends with a throw puts it back too
+    got = stub_run(snapshots.read_code(["1:10", "1:10"]), dict(spec, deadline=1))
+    assert got["error"].startswith("aborted:") and got["skip"] is True
 
 
 @needs_node
