@@ -3,7 +3,8 @@
 figaro.py calls in here for:
 - Figma links in place of `-T` and of node ids (figma_links);
 - starting the bridge when nothing answers on its port;
-- `inspect`, `shot`, `link`, `image`, `exec --shot`, `exec --lib`, `exec --image`.
+- `inspect`, `shot`, `link`, `image`, `exec --shot`, `exec --lib`, `exec --image`;
+- `snap`, `diff` and the snapshots `done` keeps (snapshots.py).
 
 It reaches figaro.py's own functions (`_exec`, `_emit`, `node_expr`)
 through `CLI`, which figaro.py sets with attach() — importing it from here
@@ -28,7 +29,7 @@ import figma_links
 
 # This module loads on every call of the CLI, so what only some commands need is imported
 # where it is used: subprocess, tempfile (starting the bridge), http.client (`fetch`; email
-# and ssl come with it) and the text of `inspect`, `comments` and `notes`.
+# and ssl come with it), the text of `inspect`, `comments` and `notes`, and snapshots.py.
 
 HERE = Path(__file__).resolve().parent
 START = HERE / "start-bridge.sh"
@@ -821,6 +822,29 @@ def cmd_link(args):
     return 0
 
 
+# ─── snap and diff ───────────────────────────────────────────────────────
+
+def cmd_snap(args):
+    import snapshots
+    return snapshots.run_snap(args, CLI)
+
+
+def cmd_diff(args):
+    import snapshots
+    return snapshots.run_diff(args, CLI)
+
+
+def snap_after_done(snap):
+    """`done` keeps how the frames the agent changed look now. Nothing here may fail `done`."""
+    try:
+        import snapshots
+        lines = snapshots.after_done(snap, CLI._request, CLI.AGENT, CLI.TARGET)
+    except Exception as e:  # a snapshot is a convenience: the designer's note is what `done` is for
+        lines = [f"  ⚠ couldn't keep how the frames look now: {e or type(e).__name__}"]
+    for line in lines:
+        say(line)
+
+
 # ─── comments ────────────────────────────────────────────────────────────
 
 def cmd_comments(args):
@@ -1183,6 +1207,20 @@ def add_parsers(sub, common):
     p.add_argument("--hidden", action="store_true", help="list hidden layers too")
     p.add_argument("--json", action="store_true", help="print the data as JSON")
     p.add_argument("-o", "--out", metavar="FILE", help="write the JSON to FILE")
+
+    p = sub.add_parser("snap", help="remember how layers look now, for `figaro diff` (`done` does it "
+                                    "by itself for the frames you changed)")
+    common(p)
+    p.add_argument("node_ids", nargs="+", help="node ids, Figma links, `sel` for every selected layer, "
+                                               "`page` for each top-level layer of the open page")
+
+    p = sub.add_parser("diff", help="what changed in a layer since it was snapped: each layer and "
+                                    "what differs, such as a fill, padding or a text")
+    common(p)
+    p.add_argument("node_id", help="node id, Figma link, `sel`, or `page` for every snapped top-level "
+                                   "layer of the open page")
+    p.add_argument("--all", action="store_true", help="list every changed layer (60 at most without it)")
+    p.add_argument("--json", action="store_true", help="print the data as JSON")
 
     p = sub.add_parser("shot", help="pictures of layers, saved as files an agent can open")
     common(p)

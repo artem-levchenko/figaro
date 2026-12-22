@@ -130,6 +130,16 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   once the script is over, and the next non-quick reply to the same `-A` name (calls without one share one name) carries one `notice` line (`_ended_notice`: never on a probe or a quick read, the CLI's own
   lookups print no notice; once a script has finished after it the account is dropped; `figaro wait` acks it with `GET /status?ack=<rid>&agent=<name>`). An older
   bridge sends no `ended`, and `figaro wait` then behaves as before.
+- `snapshots.py` — `figaro snap` and `figaro diff`, lazy imported by `cli_extras.py`: the built-in quick
+  script that reads a layer and everything in it (not into an instance: its component, properties and
+  overrides), the snapshot files in `<STATE_DIR>/snapshots/<file key>/` (folders 0700, files 0600, at most 60 a
+  file, gone after 90 days; `FIGARO_STATE_DIR` moves them), the comparison of two trees (`compare`: noise
+  rules, tokens) and the text. `figaro done` keeps the frames the agent changed: the bridge's answer to
+  `POST /done` has `snap` `{fileKey, changed, removed}` (the Reviewer's `TRACK` ids before its check takes
+  them, and the layers the agent's scripts removed), and `after_done` reads their top-level frames within
+  `DONE_BUDGET`; a failure is one ⚠ line and `done` succeeds. A report lists 30 changed layers per script
+  (`plugin/code.js` `ITEMS_MAX`), so a frame changed only past them is not named. An older bridge sends no
+  `snap`.
 - `bridge_board.py` — what every plugin window shows (the `board`: each file's agents — at work from their
   first script until five quiet minutes or `figaro done`, its note, a failed last script, the user's Stop —
   and recent changes; a read leaves a done or a Stop on show, and `figaro doctor`'s checks (`probe`) stay

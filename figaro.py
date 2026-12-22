@@ -22,6 +22,8 @@ Commands:
     figaro wait                     # until the file is ready: connected, nothing stuck in it
     figaro inspect <id> [--json | -o f.json]   # layout, styles, text, keys of what it uses
     figaro shot <id> ...            # picture(s) saved to files; tall ones cut in parts
+    figaro snap <id> ...            # remember how layers look now (done does it for what you changed)
+    figaro diff <id|page>           # what changed in a layer since it was snapped
     figaro link <id|sel> ...        # clickable links to layers, for reports
     figaro image <id> <file> [--mode fill|fit|crop|tile]   # fill a layer with a PNG, JPEG or GIF
     figaro comments [<link>]        # the file's open Figma comments, each with the layer it is pinned to; a link to a comment: its thread
@@ -29,8 +31,8 @@ Commands:
     figaro "<js>"                   # shorthand for `exec`
 
 -R / --read-only: the script must not change the file; if it does, the plugin
-rolls the change back and the call fails. sel, tree, find, inspect, shot, link
-and doctor run as quick reads: their own code changes nothing, so they skip the
+rolls the change back and the call fails. sel, tree, find, inspect, shot, link,
+snap, diff and doctor run as quick reads: their own code changes nothing, so they skip the
 undo step and the ~150 ms wait for Figma's change report. Any other script
 whose code only reads skips the wait too: the plugin reads the code, and the
 script answers when it ends. Only a script that may write waits for the report.
@@ -518,7 +520,10 @@ def cmd_done(args):
                 "hint": ("restart it when no other agent is using it:  "
                          + cli_extras.start_hint(restart=True))}
     if args.raw:
-        return _emit(resp, raw=True)
+        rc = _emit(resp, raw=True)
+        if rc == 0:
+            _keep_frames(resp)
+        return rc
     if not resp.get("ok"):
         print(f"figaro: {resp.get('error', 'done failed')}", file=sys.stderr)
         if resp.get("hint"):
@@ -530,7 +535,16 @@ def cmd_done(args):
     review = resp.get("review")
     if isinstance(review, dict) and review.get("text"):  # the Reviewer checked what you changed
         print(review["text"])
+    _keep_frames(resp)
     return 0
+
+
+def _keep_frames(resp):
+    """After done: keep how the frames the agent changed look now, for `figaro diff`. An older
+    bridge names none."""
+    if isinstance(resp.get("snap"), dict):
+        sys.stdout.flush()
+        cli_extras.snap_after_done(resp["snap"])
 
 
 WAIT_FOR = 90      # figaro wait's default: under the two minutes an agent's shell gives a command
@@ -1308,6 +1322,8 @@ DISPATCH = {
     "wait": cmd_wait,
     "notes": cli_extras.cmd_notes,
     "inspect": cli_extras.cmd_inspect,
+    "snap": cli_extras.cmd_snap,
+    "diff": cli_extras.cmd_diff,
     "shot": cli_extras.cmd_shot,
     "link": cli_extras.cmd_link,
     "image": cli_extras.cmd_image,

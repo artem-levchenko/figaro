@@ -16,7 +16,8 @@ something changes:
 - the update in progress, or why it failed (bridge_update);
 - the settings, and what they show about the version (bridge_settings).
 
-    POST /done    {target?, agent?, text?}  -> the agent is done in the file, for now
+    POST /done    {target?, agent?, text?}  -> the agent is done in the file, for now; `snap` in the
+                  answer names what it changed since its last one, for the CLI's snapshot
     POST /forget  {target?, agents: [name]}  -> those agents leave the file's board
 
 A window's buttons come back over its WebSocket: `stop` (one agent in a file:
@@ -332,7 +333,20 @@ def finished(entry, mtype, fields, result):
             if made:
                 _add(f, dict(made, agent=name, at=now, kind="ok"))
             bridge_review.track(key, name, result.get("changes"))
+            _removed(a, result.get("changes"))
     changed()
+
+
+def _removed(a, changes):
+    """The layers a script of the agent removed, until its next done (`snap` there): the changed
+    ones are the Reviewer's (bridge_review.TRACK)."""
+    items = changes.get("items") if isinstance(changes, dict) else None
+    for i in items or []:
+        if isinstance(i, dict) and i.get("op") == "-" and i.get("type") != "STYLE" and isinstance(i.get("id"), str):
+            gone = a.setdefault("removed", {})
+            gone[i["id"]] = None
+            while len(gone) > bridge_review.TRACK_MAX:
+                gone.pop(next(iter(gone)))
 
 
 def timed_out(entry, mtype, fields, timeout):
@@ -562,13 +576,20 @@ async def done_handler(request: web.Request) -> web.Response:
                       f"update it first: figaro reload"),
         }, status=409)
     note = " ".join((text or "").split())[:TEXT_MAX] or None
-    a = _agent(_file(bridge._doc_key(conn_id)), _who(agent))
+    doc = bridge._doc_key(conn_id)
+    a = _agent(_file(doc), _who(agent))
     a.update(done={"text": note, "at": time.time()}, stopped=None, error=None, hold=None)
     changed()
     reply = {"ok": True, "file": info.get("name"), "text": note}
-    review = await bridge_review.on_done(request, conn_id, info, bridge._doc_key(conn_id), _who(agent))
+    # What the agent changed since its last done: the CLI then keeps how those frames look now, for
+    # `figaro diff` (snapshots.py). Read before the Reviewer's check takes the ids.
+    ids = list(bridge_review.TRACK.get(doc, {}).get(_who(agent)) or {})
+    removed = list(a.pop("removed", {}))
+    review = await bridge_review.on_done(request, conn_id, info, doc, _who(agent))
     if review:
         reply["review"] = review
+    if ids or removed:
+        reply["snap"] = {"fileKey": info.get("fileKey"), "changed": ids, "removed": removed}
     return web.json_response(reply)
 
 

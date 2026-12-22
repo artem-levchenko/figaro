@@ -23,6 +23,7 @@ import bridge_review  # noqa: E402
 import bridge_settings  # noqa: E402
 import bridge_update  # noqa: E402
 import cli_extras  # noqa: E402
+import snapshots  # noqa: E402
 
 
 TEST_TOKEN = "test-token"
@@ -51,6 +52,9 @@ def clean_state(tmp_path, tmp_path_factory, monkeypatch):
     # Checkpoint times are kept in ~/.cache/figaro — never touch the real one.
     monkeypatch.setattr(bridge_exec, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(bridge_exec, "CHECKPOINTS_FILE", tmp_path / "state" / "checkpoints.json")
+    # Nor the snapshots `done` keeps, in this process or a CLI it starts.
+    monkeypatch.setenv("FIGARO_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(snapshots, "STATE_DIR", tmp_path / "state")
 
     def reset():
         for registry in (bridge.PENDING, bridge.PLUGINS, bridge.LOCKS, bridge.ABANDONED, bridge.ENDED,

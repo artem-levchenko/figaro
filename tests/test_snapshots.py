@@ -1,0 +1,751 @@
+"""`figaro snap`, `figaro diff` and the snapshots `figaro done` keeps (snapshots.py).
+
+The script that reads the layers runs by node on a stub of Figma, with instances and mixed
+text; the comparison is plain functions over two of its trees; the commands run through
+figaro.main with a stand-in for the bridge.
+
+    pytest tests/test_snapshots.py
+"""
+import copy
+import json
+import os
+import shutil
+import subprocess
+import time
+
+import pytest
+
+import snapshots
+from test_bridge import make_client, run
+from test_cli import FakeBridge, cli, no_autostart  # noqa: F401  (the fixture)
+from test_exec import CAPS as OLD_CAPS, FakePlugin
+
+needs_node = pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
+
+# ─── the script, on a stub of Figma ──────────────────────────────────────
+
+STUB = r"""
+const [code, specText] = [process.argv[1], process.argv[2]];
+const spec = JSON.parse(specText);
+const MIXED = Symbol("mixed");
+const byId = {};
+let checks = 0;
+const build = (s, parent) => {
+  const n = Object.assign({}, s);
+  n.parent = parent;
+  byId[n.id] = n;
+  for (const k of Object.keys(n)) if (n[k] === "MIXED") n[k] = MIXED;
+  if (s.children) n.children = s.children.map((c) => build(c, n));
+  if (n.type === "TEXT") n.getStyledTextSegments = () => n.segments || [];
+  if (n.type === "INSTANCE") n.getMainComponentAsync = async () => (n.main ? byId[n.main] : null);
+  return n;
+};
+const root = { id: "0:0", name: "Draft", type: "DOCUMENT", parent: null };
+const pages = spec.pages.map((p) => build(p, root));
+root.children = pages;
+for (const s of spec.library || []) build(s, null);
+for (const id of spec.hideFromSync || []) delete byId[id];
+const figma = {
+  mixed: MIXED, fileKey: spec.fileKey === undefined ? "KEY" : spec.fileKey, root,
+  getNodeById: (id) => byId[id] || null,
+  variables: { getVariableByIdAsync: async (id) => (spec.vars && spec.vars[id] ? { name: spec.vars[id] } : null) },
+  getStyleByIdAsync: async (id) => (spec.styles && spec.styles[id] ? { name: spec.styles[id] } : null),
+};
+pages[0].selection = (spec.selection || []).map((i) => byId[i]);
+// reading only: the script must never switch the designer's page
+Object.defineProperty(figma, "currentPage", { get: () => pages[0] });
+const h = {
+  ck: () => { checks++; },
+  resolve: async (id) => {
+    if (id === "page") return figma.currentPage;
+    if (!byId[id]) throw new Error("no node " + id);
+    return byId[id];
+  },
+};
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+new AsyncFunction("figma", "h", '"use strict";\n' + code)(figma, h)
+  .then((r) => console.log(JSON.stringify({ r, checks })));
+"""
+
+
+def run_script(code, spec):
+    out = subprocess.run(["node", "-e", STUB, code, json.dumps(spec)], capture_output=True,
+                         text=True, encoding="utf-8", timeout=30)
+    assert out.returncode == 0, out.stderr
+    got = json.loads(out.stdout)
+    return got["r"], got["checks"]
+
+
+def paint(color, var=None, **kw):
+    r, g, b = (int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    p = dict({"type": "SOLID", "color": {"r": r, "g": g, "b": b}}, **kw)
+    if var:
+        p["boundVariables"] = {"color": {"id": var}}
+    return p
+
+
+def seg(chars, size=14, style="Regular", fill="#111111", **kw):
+    return dict({"characters": chars, "fontName": {"family": "Inter", "style": style}, "fontSize": size,
+                 "lineHeight": {"unit": "AUTO"}, "letterSpacing": {"unit": "PERCENT", "value": 0},
+                 "textCase": "ORIGINAL", "textDecoration": "NONE", "fills": [paint(fill)],
+                 "textStyleId": "", "fillStyleId": ""}, **kw)
+
+
+def layer(id, name, type="FRAME", x=0, y=0, w=100, h=40, **kw):
+    return dict({"id": id, "name": name, "type": type, "x": x, "y": y, "width": w, "height": h,
+                 "visible": True, "opacity": 1, "blendMode": "PASS_THROUGH", "rotation": 0,
+                 "fills": [], "strokes": [], "effects": []}, **kw)
+
+
+def design(padding=12, fill="#999999", fill_var="V:gray", label="Buy", size="M", badge=14,
+           nested_fill="#ffffff", price_size=14, order=("1:20", "1:30")):
+    """A page: a card with an auto-layout button (a text, mixed) and an instance of a chip."""
+    button = layer("1:20", "Button", x=16, y=16, w=120, h=40, layoutMode="HORIZONTAL", layoutWrap="NO_WRAP",
+                   paddingTop=padding, paddingRight=padding, paddingBottom=padding, paddingLeft=padding,
+                   itemSpacing=8, primaryAxisAlignItems="MIN", counterAxisAlignItems="CENTER",
+                   layoutSizingHorizontal="HUG", layoutSizingVertical="FIXED",
+                   fills=[paint(fill, fill_var)], cornerRadius=8, clipsContent=False,
+                   children=[layer("1:21", "Label", "TEXT", x=12, y=10, w=40, h=20, characters=label + " now",
+                                   textAlignHorizontal="LEFT", textAlignVertical="TOP",
+                                   textAutoResize="WIDTH_AND_HEIGHT",
+                                   segments=[seg(label, price_size), seg(" now", 14, "Bold", "#ff0000")])])
+    chip = layer("1:30", "Chip", "INSTANCE", x=16, y=70, w=80, h=24, main="5:2",
+                 componentProperties={
+                     "Size": {"type": "VARIANT", "value": size},
+                     "Text#5:0": {"type": "TEXT", "value": "New"},
+                     "Icon#5:1": {"type": "INSTANCE_SWAP", "value": "6:1"}},
+                 overrides=[{"id": "1:30", "overriddenFields": ["name"]},
+                            {"id": "I1:30;5:3", "overriddenFields": ["fontSize", "fills"]},
+                            {"id": "I1:30;9:9", "overriddenFields": ["fills"]}],
+                 children=[layer("I1:30;5:3", "Badge", "TEXT", characters="New", textAlignHorizontal="LEFT",
+                                 textAlignVertical="TOP", textAutoResize="NONE",
+                                 segments=[seg("New", badge, fill=nested_fill)])])
+    kids = {"1:20": button, "1:30": chip}
+    card = layer("1:10", "Card", x=0, y=0, w=320, h=200, children=[kids[i] for i in order],
+                 minWidth=None, maxWidth=None, minHeight=None, maxHeight=None,
+                 constraints={"horizontal": "MIN", "vertical": "MIN"})
+    component = {"id": "5:0", "name": "Chip", "type": "COMPONENT_SET", "children": [
+        layer("5:2", "Size=M", "COMPONENT", children=[
+            layer("5:3", "Badge", "TEXT", characters="New", textAlignHorizontal="LEFT", textAlignVertical="TOP",
+                  textAutoResize="NONE", segments=[seg("New", 14, fill="#ffffff")])])]}
+    section = {"id": "1:5", "name": "Flows", "type": "SECTION", "children": [card]}
+    return {"pages": [{"id": "0:1", "name": "Page 1", "type": "PAGE", "children": [section]}],
+            "library": [component, layer("6:1", "star", "COMPONENT")],
+            "vars": {"V:gray": "Gray/500", "V:blue": "Blue/600"}}
+
+
+def read(spec, *ids, **kw):
+    value, checks = run_script(snapshots.read_code(ids or ["1:10"], **kw), spec)
+    return value, checks
+
+
+@needs_node
+def test_the_script_reads_a_frame_with_an_instance_and_mixed_text():
+    value, checks = read(design())
+    assert value["fileKey"] == "KEY" and value["file"] == "Draft"
+    [got] = value["results"]
+    assert (got["id"], got["top"], got["parent"]["type"]) == ("1:10", True, "SECTION")
+    assert got["page"] == {"id": "0:1", "name": "Page 1"}
+    assert value["pageTops"] == {"0:1": ["1:5", "1:10"]}
+    card = got["tree"]
+    button, chip = card["kids"]
+    assert button["al"] == {"mode": "HORIZONTAL", "pad": [12, 12, 12, 12], "wrap": False, "gap": 8,
+                            "main": "MIN", "cross": "CENTER"}
+    assert button["fills"] == [{"type": "SOLID", "color": "#999999", "var": {"id": "V:gray", "name": "Gray/500"}}]
+    assert button["radius"] == [8, 8, 8, 8]
+    text = button["kids"][0]["text"]
+    assert [s["n"] for s in text["segs"]] == [3, 4]
+    assert text["segs"][1]["font"] == "Inter Bold" and text["segs"][1]["fills"][0]["color"] == "#ff0000"
+    assert button["kids"][0]["flow"] is True and "fills" not in button["kids"][0]
+    inst = chip["inst"]
+    assert inst["main"] == {"id": "5:2", "name": "Size=M"} and inst["set"] == {"id": "5:0", "name": "Chip"}
+    assert inst["props"]["Icon#5:1"] == {"v": "star", "id": "6:1"}
+    # the instance's own override is left to its own fields; an id Figma no longer has is left out
+    assert list(inst["over"]) == ["I1:30;5:3"]
+    badge = inst["over"]["I1:30;5:3"]
+    assert badge["path"] == ["Badge"] and badge["base"]["id"] == "5:3"
+    assert "kids" not in chip  # an instance is not walked
+    assert checks >= 3 + 1
+
+
+@needs_node
+def test_two_readings_of_the_script_give_the_changes_in_words():
+    before = read(design())[0]["results"][0]["tree"]
+    after = read(design(padding=16, fill="#0055ff", fill_var="V:blue", label="Pay", size="L",
+                        nested_fill="#000000", badge=16))[0]["results"][0]["tree"]
+    lines = [snapshots.entry_line(e) for e in snapshots.compare(before, after)]
+    assert lines == [
+        'Card > Button (1:20): fill Gray/500 → Blue/600, padding 12 → 16',
+        'Card > Button > Label (1:21): text "Buy now" → "Pay now"',
+        'Card > Chip (1:30): Size "M" → "L"',
+        'Card > Chip > Badge (I1:30;5:3): size 14 → 16, fill #ffffff → #000000',
+    ]
+    same = read(design())[0]["results"][0]["tree"]
+    assert snapshots.compare(before, same) == []
+
+
+@needs_node
+def test_a_changed_part_of_a_mixed_text_names_its_characters():
+    before = read(design())[0]["results"][0]["tree"]
+    after = read(design(price_size=20))[0]["results"][0]["tree"]
+    [entry] = snapshots.compare(before, after)
+    assert [c["text"] for c in entry["changes"]] == ['size 14 → 20 on "Buy"']
+
+
+@needs_node
+def test_done_reads_the_frames_of_the_changed_layers_within_its_limits():
+    spec = design()
+    value, _ = run_script(snapshots.read_code(["1:21", "1:30", "0:1", "9:99"], frames=True), spec)
+    assert [r["id"] for r in value["results"]] == ["1:10"]  # the card, once; a gone layer is skipped
+    over, _ = run_script(snapshots.read_code(["1:21"], frames=True, max_layers=2), spec)
+    assert over["results"] == [{"id": "1:10", "name": "Card", "type": "FRAME", "over": True}]
+    late, _ = run_script(snapshots.read_code(["1:21"], frames=True, budget=-1), spec)
+    assert late["results"] == [{"id": "1:10", "name": "Card", "type": "FRAME", "late": True}]
+    gone, _ = run_script(snapshots.read_code([], frames=True, also=["1:10", "8:8"]), spec)
+    assert [r["id"] for r in gone["results"]] == ["1:10", "8:8"] and gone["results"][1]["gone"]
+
+
+@needs_node
+def test_done_keeps_at_most_ten_frames():
+    frames = [layer(f"2:{i}", f"F{i}", children=[layer(f"3:{i}", "r", "RECTANGLE")]) for i in range(12)]
+    spec = {"pages": [{"id": "0:1", "name": "P", "type": "PAGE", "children": frames}]}
+    value, _ = run_script(snapshots.read_code([f"3:{i}" for i in range(12)], frames=True, max_roots=10), spec)
+    assert len(value["results"]) == 10 and value["more"] == 2
+
+
+@needs_node
+def test_page_and_sel_expand_and_a_count_is_taken():
+    spec = design()
+    value, _ = run_script(snapshots.read_code(["page"], expand=True), spec)
+    assert [r["id"] for r in value["results"]] == ["1:10"]  # the section's frames, not the section
+    spec["selection"] = ["1:20", "1:30"]
+    value, _ = run_script(snapshots.read_code(["sel"], count=["1:10"]), spec)
+    assert [r["id"] for r in value["results"]] == ["1:20", "1:30"] and value["counts"] == {"1:10": 3}
+    value, _ = run_script(snapshots.read_code(["7:7"]), spec)
+    assert value["results"][0]["gone"] is True and "7:7" in value["results"][0]["error"]
+    top, _ = run_script(snapshots.page_code(), spec)
+    assert [(t["id"], t["parent"]) for t in top["top"]] == [("1:5", "0:1"), ("1:10", "1:5")]
+
+
+# ─── the comparison ──────────────────────────────────────────────────────
+
+def node(id, name=None, type="FRAME", **kw):
+    return dict({"id": id, "name": name or id, "type": type, "x": 0, "y": 0, "w": 100, "h": 40}, **kw)
+
+
+def solid(color, var=None):
+    p = {"type": "SOLID", "color": color}
+    if var:
+        p["var"] = {"id": var[0], "name": var[1]}
+    return p
+
+
+def texts(before, after, **kw):
+    """The changes of one layer, as text."""
+    got = snapshots.compare(dict(node("1:1", "A"), **before), dict(node("1:1", "A"), **after), **kw)
+    return [c["text"] for e in got for c in e["changes"]]
+
+
+def text_node(chars="Buy", segs=None, **kw):
+    seg_ = {"n": len(chars), "font": "Inter Regular", "size": 14, "lineHeight": "auto", "letterSpacing": "0%",
+            "fills": [solid("#111111")]}
+    return dict({"type": "TEXT", "text": dict({"chars": chars, "align": "LEFT", "valign": "TOP",
+                                               "resize": "NONE", "segs": segs or [seg_]}, **kw)})
+
+
+def a_seg(n, size=14, **kw):
+    return dict({"n": n, "font": "Inter Regular", "size": size}, **kw)
+
+
+GRAY, BLUE = ("V:g", "Gray/500"), ("V:b", "Blue/600")
+AL = {"mode": "HORIZONTAL", "pad": [12, 12, 12, 12], "wrap": False, "gap": 8, "main": "MIN", "cross": "MIN"}
+
+
+@pytest.mark.parametrize("before, after, expected", [
+    ({}, {"name": "B"}, ['renamed "A" → "B"']),
+    ({}, {"type": "COMPONENT"}, ["type FRAME → COMPONENT"]),
+    ({}, {"visible": False}, ["hidden"]),
+    ({"visible": False}, {}, ["shown"]),
+    ({}, {"x": 10}, ["moved 0, 0 → 10, 0"]),
+    ({}, {"w": 120}, ["size 100×40 → 120×40"]),
+    ({}, {"w": 120, "vars": {"width": {"id": "V:w", "name": "Width/L"}}}, ["width 100 → Width/L"]),
+    ({}, {"rot": 45}, ["rotation 0° → 45°"]),
+    ({}, {"opacity": 0.5}, ["opacity 100% → 50%"]),
+    ({}, {"blend": "MULTIPLY"}, ["blend mode pass through → multiply"]),
+    ({}, {"radius": [8, 8, 8, 8]}, ["radius 0 → 8"]),
+    ({"radius": [8, 8, 8, 8]}, {"radius": [8, 8, 0, 0]}, ["radius 8 → 8 8 0 0"]),
+    ({}, {"clip": True}, ["clips content"]),
+    ({"fills": [solid("#999999", GRAY)]}, {"fills": [solid("#0055ff", BLUE)]}, ["fill Gray/500 → Blue/600"]),
+    ({"fills": [solid("#0055ff", BLUE)]}, {"fills": [solid("#0044ee", BLUE)]},
+     ["fill Blue/600: value #0055ff → #0044ee"]),
+    ({"fills": [solid("#999999")]}, {"fills": [solid("#999999", GRAY)]}, ["fill #999999 → Gray/500"]),
+    ({}, {"fills": [solid("#ff0000")]}, ["fill added: #ff0000"]),
+    ({"fills": [solid("#ff0000")]}, {}, ["fill removed (was #ff0000)"]),
+    ({"fills": [solid("#000000")], "fillStyle": {"id": "S:1", "name": "Ink"}},
+     {"fills": [solid("#ff0000")], "fillStyle": {"id": "S:2", "name": "Brand"}}, ["fill style Ink → Brand"]),
+    ({"fills": [solid("#000000")], "fillStyle": {"id": "S:1", "name": "Ink"}},
+     {"fills": [solid("#111111")], "fillStyle": {"id": "S:1", "name": "Ink"}},
+     ["fill style Ink: value #000000 → #111111"]),
+    ({"fills": [solid("#000000")]},
+     {"fills": [{"type": "GRADIENT_LINEAR", "stops": [{"at": 0, "color": "#000000"},
+                                                     {"at": 1, "color": "#ffffff"}]}]},
+     ["fill #000000 → linear gradient(#000000, #ffffff)"]),
+    ({"fills": "mixed"}, {"fills": [solid("#000000")]}, ["fill changed (mixed)"]),
+    ({}, {"strokes": [solid("#000000")], "strokeWeight": [1, 1, 1, 1], "strokeAlign": "INSIDE"},
+     ["stroke added: #000000 (1px, inside)"]),
+    ({"strokes": [solid("#000000")], "strokeWeight": [1, 1, 1, 1], "strokeAlign": "INSIDE"},
+     {"strokes": [solid("#000000")], "strokeWeight": [2, 2, 2, 2], "strokeAlign": "CENTER"},
+     ["stroke weight 1 → 2", "stroke align inside → center"]),
+    ({}, {"effects": [{"type": "DROP_SHADOW", "color": "#000000 25%", "offset": [0, 4], "radius": 8}]},
+     ["effect added: drop shadow #000000 25% offset 0 4 blur 8"]),
+    ({"effects": [{"type": "LAYER_BLUR", "radius": 4}]}, {"effects": [{"type": "LAYER_BLUR", "radius": 8}]},
+     ["effect layer blur 4 → layer blur 8"]),
+    ({"al": AL}, {"al": dict(AL, pad=[16, 16, 16, 16])}, ["padding 12 → 16"]),
+    ({"al": AL}, {"al": dict(AL, pad=[8, 12, 8, 12])}, ["padding 12 → 8 12"]),
+    ({"al": AL}, {"al": dict(AL, gap=12)}, ["gap 8 → 12"]),
+    ({"al": AL}, {"al": dict(AL, mode="VERTICAL")}, ["layout horizontal → vertical"]),
+    ({"al": AL}, {"al": dict(AL, wrap=True, crossGap=4)}, ["wraps"]),
+    ({"al": AL}, {"al": dict(AL, main="CENTER", cross="CENTER")}, ["align start/start → center/center"]),
+    ({}, {"al": AL}, ["auto layout added (horizontal, gap 8, padding 12)"]),
+    ({"al": AL}, {}, ["auto layout removed (was horizontal)"]),
+    ({"al": AL}, {"al": AL, "vars": {"paddingTop": {"id": "V:s", "name": "Space/3"}, "paddingLeft":
+                                     {"id": "V:s", "name": "Space/3"}, "paddingRight": {"id": "V:s", "name":
+                                     "Space/3"}, "paddingBottom": {"id": "V:s", "name": "Space/3"}}},
+     ["padding 12 → Space/3"]),
+    ({"sizing": ["FIXED", "FIXED"]}, {"sizing": ["HUG", "FIXED"]}, ["sizing fixed×fixed → hug×fixed"]),
+    ({}, {"minmax": [200, None, None, None]}, ["min width none → 200"]),
+    ({}, {"abs": True}, ["now placed by hand (absolute)"]),
+    ({"con": ["MIN", "MIN"]}, {"con": ["MAX", "STRETCH"]},
+     ["constraints left / top → right / top and bottom"]),
+    (text_node(), text_node("Pay"), ['text "Buy" → "Pay"']),
+    (text_node(), text_node(align="CENTER"), ["align left → center"]),
+    (text_node(), text_node(resize="HEIGHT"), ["auto-resize none → height"]),
+    (text_node(segs=[a_seg(3)]), text_node(segs=[a_seg(3, 16)]), ["size 14 → 16"]),
+    (text_node(segs=[a_seg(3)]), text_node(segs=[a_seg(3, font="Inter Bold", lineHeight="20px",
+                                                       letterSpacing="2%", case="UPPER", decoration="UNDERLINE")]),
+     ["font Inter Regular → Inter Bold", "line height none → 20px", "letter spacing none → 2%",
+      "case original → upper", "decoration none → underline"]),
+    (text_node(segs=[a_seg(3, fills=[solid("#000000")])]), text_node(segs=[a_seg(3, fills=[solid("#ff0000")])]),
+     ["fill #000000 → #ff0000"]),
+    (text_node(segs=[a_seg(3, textStyle={"id": "T:1", "name": "Body"})]),
+     text_node(segs=[a_seg(3, 16, textStyle={"id": "T:2", "name": "Title"})]), ["text style Body → Title"]),
+    (text_node(segs=[a_seg(3, textStyle={"id": "T:1", "name": "Body"})]),
+     text_node(segs=[a_seg(3, 16, textStyle={"id": "T:1", "name": "Body"})]), ["text style Body: size 14 → 16"]),
+    (text_node(segs=[a_seg(1), a_seg(2, 20)]), text_node("Pay!", segs=[a_seg(2), a_seg(2, 20)]),
+     ['text "Buy" → "Pay!"']),
+    (text_node(segs=[a_seg(3)]), text_node("Pay!", segs=[a_seg(2), a_seg(2, 20)]),
+     ['text "Buy" → "Pay!"', "size 14 → mixed (14, 20)"]),
+    ({"inst": {"main": {"id": "1", "name": "Button"}, "props": {}}},
+     {"inst": {"main": {"id": "2", "name": "Link"}, "props": {}}}, ["component Button → Link"]),
+    ({"inst": {"main": {"id": "1", "name": "S=M"}, "set": {"id": "9", "name": "Button"},
+               "props": {"S": {"v": "M"}, "Label#1:0": {"v": "Buy"}, "Icon#1:1": {"v": "star", "id": "7"},
+                         "On#1:2": {"v": True}}}},
+     {"inst": {"main": {"id": "2", "name": "S=L"}, "set": {"id": "9", "name": "Button"},
+               "props": {"S": {"v": "L"}, "Label#1:0": {"v": "Pay"}, "Icon#1:1": {"v": "heart", "id": "8"},
+                         "On#1:2": {"v": False}}}},
+     ['S "M" → "L"', 'Label "Buy" → "Pay"', 'Icon "star" → "heart"', "On true → false"]),
+])
+def test_every_property_is_told(before, after, expected):
+    assert texts(before, after) == expected
+
+
+def test_a_long_text_is_cut_around_the_first_difference():
+    a, b = "x" * 100 + "old" + "y" * 100, "x" * 100 + "new" + "y" * 100
+    [line] = texts(text_node(a), text_node(b))
+    assert "xold" in line and "xnew" in line and len(line) < 160
+
+
+def test_a_number_that_only_rounds_differently_is_no_change():
+    assert texts({"x": 1.0, "w": 100}, {"x": 1.019, "w": 100.01}) == []
+    assert texts({"x": 1.0}, {"x": 1.03}) == ["moved 1, 0 → 1.03, 0"]
+
+
+def test_an_auto_layout_child_that_was_only_pushed_is_no_change():
+    before = node("1:0", "F", al=AL, kids=[node("1:1", w=100, flow=True), node("1:2", x=108, flow=True)])
+    after = node("1:0", "F", al=AL, kids=[node("1:1", w=140, flow=True), node("1:2", x=148, flow=True)])
+    assert [e["id"] for e in snapshots.compare(before, after)] == ["1:1"]
+
+
+def test_a_size_that_hugs_or_fills_is_no_change():
+    hug = {"sizing": ["HUG", "FILL"]}
+    assert texts(dict(hug), dict(hug, w=300, h=90)) == []
+    assert texts({"sizing": ["HUG", "FIXED"]}, {"sizing": ["HUG", "FIXED"], "h": 90}) == ["size 100×40 → 100×90"]
+    assert texts(text_node(resize="WIDTH_AND_HEIGHT"), dict(text_node("Pay", resize="WIDTH_AND_HEIGHT"), w=50)) \
+        == ['text "Buy" → "Pay"']
+    assert texts(text_node(resize="HEIGHT"), dict(text_node(resize="HEIGHT"), h=80)) == []
+
+
+def test_a_group_moved_as_a_whole_is_one_change():
+    def tree(dx, extra=0, w=50):
+        return node("0:9", "F", kids=[node("1:0", "G", "GROUP", x=10 + dx, w=w, kids=[
+            node("1:1", x=10 + dx), node("1:2", x=30 + dx + extra)])])
+    [moved] = snapshots.compare(tree(0), tree(5))
+    assert (moved["id"], [c["text"] for c in moved["changes"]]) == ("1:0", ["moved 10, 0 → 15, 0"])
+    # one layer moved: the group's own place and size only follow it
+    [one] = snapshots.compare(tree(0), tree(0, extra=10, w=60))
+    assert one["id"] == "1:2"
+
+
+def kids(*ids, **kw):
+    return node("0:9", "F", kids=[node(i, **kw) for i in ids])
+
+
+def test_order_counts_only_among_the_layers_that_stayed():
+    assert [e["status"] for e in snapshots.compare(kids("1", "2", "3"), kids("1", "3"))] == ["removed"]
+    assert [e["status"] for e in snapshots.compare(kids("1", "2"), kids("9", "1", "2"))] == ["added"]
+    [swapped] = snapshots.compare(kids("1", "2", "3"), kids("2", "3", "1"))
+    assert swapped["id"] == "1" and swapped["changes"][0]["text"] == "order 1st → 3rd of 3"
+
+
+def test_an_added_or_removed_subtree_is_one_line_with_what_is_inside():
+    sub = node("2:0", "Badge", kids=[node("2:1"), node("2:2", kids=[node("2:3")])])
+    plain = node("0:9", "F", kids=[])
+    full = node("0:9", "F", kids=[sub])
+    [added] = snapshots.compare(plain, full)
+    assert snapshots.entry_line(added) == "added: F > Badge (FRAME 2:0, 3 layers inside)"
+    [removed] = snapshots.compare(full, plain)
+    assert snapshots.entry_line(removed) == "removed: F > Badge (FRAME 2:0, 3 layers inside)"
+
+
+def test_a_layer_moved_to_another_parent():
+    before = node("0:9", "F", kids=[node("1", "Box", kids=[node("3", "Dot", x=5)]), node("2", "Bag", kids=[])])
+    after = node("0:9", "F", kids=[node("1", "Box", kids=[]), node("2", "Bag", kids=[node("3", "Dot", x=90)])])
+    [moved] = snapshots.compare(before, after)
+    assert snapshots.entry_line(moved) == 'F > Bag > Dot (3): moved from "Box" into "Bag"'
+    [top] = snapshots.compare(node("1", "A"), node("1", "A", x=40), {"id": "7", "name": "Old"},
+                              {"id": "8", "name": "New"})
+    assert [c["text"] for c in top["changes"]] == ['moved from "Old" into "New"']
+
+
+def test_instance_overrides_new_reset_and_after_a_variant_switch():
+    def override(fill, fields=("fills",)):
+        return {"path": ["Badge"], "fields": list(fields), "state": node("I1;2", "Badge", fills=[solid(fill)]),
+                "base": node("2", "Badge", fills=[solid("#ffffff")])}
+
+    def instance(over=None, variant="M", key="I1;2"):
+        inst = {"main": {"id": variant, "name": variant}, "set": {"id": "9", "name": "Chip"}, "props": {}}
+        if over:
+            inst["over"] = {key: over}
+        return node("1", "Chip", "INSTANCE", inst=inst)
+
+    def lines(a, b):
+        return [snapshots.entry_line(e) for e in snapshots.compare(a, b)]
+
+    assert lines(instance(), instance(override("#000000"))) == ["Chip > Badge (I1;2): fill #ffffff → #000000"]
+    assert lines(instance(override("#000000")), instance()) == \
+        ["Chip > Badge (I1;2): fill #000000 → #ffffff (override reset)"]
+    # a variant gives the same layer another id: it is matched by its names, and only its change is told
+    assert lines(instance(override("#000000")), instance(override("#000000"), "L", "I1;7")) \
+        == ["Chip (1): component Chip / M → Chip / L"]
+    # a field Figaro doesn't compare, such as locked, gives no line
+    assert lines(instance(), instance(override("#000000", ("locked",)))) == []
+
+
+# ─── the files ───────────────────────────────────────────────────────────
+
+def a_record(node_id="1:10", tree=None, taken=None, **kw):
+    r = {"version": snapshots.VERSION, "taken": taken or time.time(), "how": "snap", "by": None,
+         "file": "Draft", "fileKey": "KEY", "node": node_id, "page": {"id": "0:1", "name": "Page 1"},
+         "parent": {"id": "0:1", "name": "Page 1", "type": "PAGE"}, "top": True, "pageTop": [node_id],
+         "tree": tree or node(node_id, "Card")}
+    return dict(r, **kw)
+
+
+def test_snapshots_are_private_files_and_one_a_layer():
+    snapshots.save("KEY", [a_record()])
+    snapshots.save("KEY", [a_record(tree=node("1:10", "Card", kids=[node("I1:2;3:4")]))])
+    [path] = snapshots.folder("KEY").iterdir()
+    assert path.name == "1-10.json"
+    assert snapshots.path_of("KEY", "I1:2;3:4").name == "I1-2_3-4.json"
+    record, why = snapshots.load("KEY", "1:10")
+    assert why is None and record["tree"]["kids"][0]["id"] == "I1:2;3:4"
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert path.parent.parent.stat().st_mode & 0o777 == 0o700
+    assert snapshots.holding("KEY", ["I1:2;3:4"]) == ["1:10"]
+    assert snapshots.holding("KEY", ["3:4"]) == []
+    assert snapshots.find_inside("KEY", "I1:2;3:4")["node"] == "1:10"
+
+
+def test_a_file_without_a_key_goes_by_its_name():
+    assert snapshots.file_id(None, "My/draft é") == "name-My_draft_"
+    assert snapshots.file_id("AbC123", "x") == "AbC123"
+
+
+@pytest.mark.parametrize("content", ["{", "[1]", '{"version": 2}', "\xff"])
+def test_a_broken_snapshot_is_reported_not_used(content):
+    snapshots.folder("KEY").mkdir(parents=True)
+    snapshots.path_of("KEY", "1:10").write_bytes(content.encode("latin-1"))
+    record, why = snapshots.load("KEY", "1:10")
+    assert record is None and ("broken" in why or "can't be read" in why)
+    records, broken = snapshots.load_all("KEY")
+    assert records == [] and len(broken) == 1
+
+
+def test_old_snapshots_and_those_past_sixty_go():
+    old = time.time() - (snapshots.KEEP_DAYS + 1) * 86400
+    snapshots.save("OTHER", [a_record("9:9")])
+    os.utime(snapshots.path_of("OTHER", "9:9"), (old, old))
+    snapshots.save("KEY", [a_record(f"1:{i}") for i in range(30)])
+    past = time.time() - 1000
+    for path in snapshots.folder("KEY").iterdir():
+        os.utime(path, (past, past))
+    snapshots.save("KEY", [a_record(f"2:{i}") for i in range(40)])
+    names = {p.name for p in snapshots.folder("KEY").iterdir()}
+    assert len(names) == snapshots.KEEP_PER_FILE
+    assert {f"2-{i}.json" for i in range(40)} <= names
+    assert not snapshots.folder("OTHER").exists()  # the old one, and its empty folder
+
+
+# ─── snap and diff, the commands ─────────────────────────────────────────
+
+def result(node_id="1:10", tree=None, **kw):
+    r = {"id": node_id, "name": "Card", "type": "FRAME", "page": {"id": "0:1", "name": "Page 1"},
+         "parent": {"id": "0:1", "name": "Page 1", "type": "PAGE"}, "top": True, "chain": [],
+         "tree": tree or node(node_id, "Card")}
+    return dict(r, **kw)
+
+
+def answer(*results, **kw):
+    return {"ok": True, "value": dict({"fileKey": "KEY", "file": "Draft", "results": list(results),
+                                       "more": 0, "pageTops": {"0:1": ["1:10"]}, "counts": {}}, **kw)}
+
+
+def test_snap_keeps_the_layer_and_says_so(monkeypatch, capsys):
+    code, out, err, calls = cli(monkeypatch, capsys, "snap", "1:10", bridge_reply=answer(result()))
+    assert code == 0
+    assert 'kept how "Card" FRAME 1:10 looks now (1 layer)' in out and "figaro diff" in err
+    assert calls[0]["quick"] is True
+    record, _ = snapshots.load("KEY", "1:10")
+    assert (record["how"], record["top"], record["pageTop"]) == ("snap", True, ["1:10"])
+
+
+def test_snap_refuses_a_layer_over_the_limit_and_the_file_alias(monkeypatch, capsys):
+    reply = answer({"id": "1:10", "name": "Huge", "type": "FRAME", "over": True},
+                   {"id": "1:11", "gone": True, "error": "no node 1:11"}, result("1:12"))
+    code, out, err, _ = cli(monkeypatch, capsys, "snap", "1:10", "1:11", "1:12", bridge_reply=reply)
+    assert code == 1
+    assert "over 20000 layers: snap the frames inside it" in err and "no node 1:11" in err
+    assert snapshots.load("KEY", "1:12")[0] and snapshots.load("KEY", "1:10") == (None, None)
+    code, _, _, calls = cli(monkeypatch, capsys, "snap", "file", bridge_reply=answer())
+    assert code != 0 and not calls
+
+
+def test_diff_compares_with_the_snapshot_and_keeps_it(monkeypatch, capsys):
+    snapshots.save("KEY", [a_record(by="designer", how="done",
+                                    tree=node("1:10", "Card", fills=[solid("#999999", GRAY)]))])
+    before = snapshots.path_of("KEY", "1:10").read_bytes()
+    reply = answer(result(tree=node("1:10", "Card", fills=[solid("#0055ff", BLUE)])))
+    for _ in range(2):  # diff never changes the snapshot: it can run again
+        code, out, _, calls = cli(monkeypatch, capsys, "diff", "1:10", bridge_reply=reply)
+        assert code == 0 and calls[0]["quick"] is True
+    assert "figaro done by designer: 1 layer changed" in out
+    assert "may be the designer's changes or another agent's" in out
+    assert "Card (1:10): fill Gray/500 → Blue/600" in out
+    assert out.count("figma.com") == 1
+    assert snapshots.path_of("KEY", "1:10").read_bytes() == before
+
+
+def test_diff_with_no_changes_is_one_line(monkeypatch, capsys):
+    snapshots.save("KEY", [a_record()])
+    code, out, _, _ = cli(monkeypatch, capsys, "diff", "1:10", bridge_reply=answer(result()))
+    assert code == 0 and out.startswith('no changes in "Card" FRAME 1:10 since ') and out.count("\n") == 1
+
+
+def test_diff_uses_an_ancestor_s_snapshot_for_the_part_asked(monkeypatch, capsys):
+    inner = node("1:20", "Button", al=AL, kids=[node("1:21", "Label")])
+    tree = node("1:10", "Card", kids=[inner, node("1:30", "Other")])
+    snapshots.save("KEY", [a_record(tree=tree)])
+    now = copy.deepcopy(inner)
+    now["al"] = dict(AL, gap=16)
+    asked = result("1:20", tree=now, name="Button", top=False, parent={"id": "1:10", "name": "Card"},
+                   chain=[{"id": "1:10", "name": "Card", "type": "FRAME"}])
+    code, out, _, _ = cli(monkeypatch, capsys, "diff", "1:20", bridge_reply=answer(asked))
+    assert code == 0
+    assert '(within the snapshot of "Card" FRAME 1:10)' in out and "Button (1:20): gap 8 → 16" in out
+    assert "Other" not in out
+    # a layer the ancestor's snapshot didn't have yet
+    fresh = result("1:40", name="New", top=False, tree=node("1:40", "New"),
+                   chain=[{"id": "1:10", "name": "Card", "type": "FRAME"}])
+    _, out, _, _ = cli(monkeypatch, capsys, "diff", "1:40", bridge_reply=answer(fresh))
+    assert "added: New (FRAME 1:40)" in out
+
+
+def test_diff_of_a_layer_inside_an_instance_compares_the_instance(monkeypatch, capsys):
+    chip = node("1:30", "Chip", "INSTANCE", inst={"main": {"id": "5:2", "name": "Chip"}, "props": {}})
+    snapshots.save("KEY", [a_record(tree=node("1:10", "Card", kids=[chip]))])
+    inside = result("I1:30;5:3", name="Badge", type="TEXT", top=False, chain=[
+        {"id": "1:30", "name": "Chip", "type": "INSTANCE"}, {"id": "1:10", "name": "Card", "type": "FRAME"}],
+        tree=node("I1:30;5:3", "Badge", "TEXT"))
+    now = copy.deepcopy(chip)
+    now["w"] = 140
+    instance = result("1:30", name="Chip", type="INSTANCE", top=False, tree=now, parent={"id": "1:10", "name": "Card"},
+                      chain=[{"id": "1:10", "name": "Card", "type": "FRAME"}])
+    fake = FakeBridge(answer(inside), answer(instance))
+    code, out, err, calls = cli(monkeypatch, capsys, "diff", "I1:30;5:3", bridge_reply=fake)
+    assert code == 0 and len(calls) == 2
+    assert "is inside an instance" in err and "Chip (1:30): size 100×40 → 140×40" in out
+
+
+def test_a_text_bound_to_another_variable_is_told():
+    a = dict(text_node(), vars={"characters": {"id": "V:1", "name": "copy/buy"}})
+    b = dict(text_node(), vars={"characters": {"id": "V:2", "name": "copy/pay"}})
+    assert texts(a, b) == ["text variable copy/buy → copy/pay"]
+
+
+def test_diff_without_a_snapshot_or_with_a_broken_one(monkeypatch, capsys):
+    code, out, err, _ = cli(monkeypatch, capsys, "diff", "1:10", bridge_reply=answer(result()))
+    assert code == 1 and "figaro snap" in err and not out
+    snapshots.folder("KEY").mkdir(parents=True)
+    snapshots.path_of("KEY", "1:10").write_text("{", encoding="utf-8")
+    code, _, err, _ = cli(monkeypatch, capsys, "diff", "1:10", bridge_reply=answer(result()))
+    assert code == 1 and "is broken" in err and "figaro snap" in err
+
+
+def test_diff_of_a_removed_layer_and_of_one_never_there(monkeypatch, capsys):
+    snapshots.save("KEY", [a_record(tree=node("1:10", "Card", kids=[node("1:20", "Button", kids=[node("1:21")])]))])
+    gone = answer({"id": "1:20", "gone": True, "error": "no node 1:20"})
+    code, out, _, _ = cli(monkeypatch, capsys, "diff", "1:20", bridge_reply=gone)
+    assert code == 0 and "removed: Button (FRAME 1:20, 1 layer inside)" in out
+    code, _, err, _ = cli(monkeypatch, capsys, "diff", "7:7",
+                          bridge_reply=answer({"id": "7:7", "gone": True, "error": "no node 7:7"}))
+    assert code == 1 and "no node 7:7" in err
+
+
+def test_diff_prints_sixty_layers_unless_all_and_json_has_the_data(monkeypatch, capsys):
+    before = node("1:10", "Card", kids=[node(f"2:{i}", f"r{i}") for i in range(70)])
+    after = node("1:10", "Card", kids=[node(f"2:{i}", f"r{i}", x=5) for i in range(70)])
+    snapshots.save("KEY", [a_record(tree=before)])
+    reply = answer(result(tree=after))
+    _, out, _, _ = cli(monkeypatch, capsys, "diff", "1:10", bridge_reply=reply)
+    assert "70 layers changed" in out and out.count("moved 0, 0") == 60 and "… 10 more layers: --all" in out
+    _, out, _, _ = cli(monkeypatch, capsys, "diff", "1:10", "--all", bridge_reply=reply)
+    assert out.count("moved 0, 0") == 70
+    _, out, _, _ = cli(monkeypatch, capsys, "diff", "1:10", "--json", bridge_reply=reply)
+    data = json.loads(out)
+    assert data["totals"] == {"changed": 70, "added": 0, "removed": 0} and len(data["layers"]) == 70
+    assert data["layers"][0]["changes"][0] == {"prop": "position", "from": "0, 0", "to": "5, 0",
+                                               "text": "moved 0, 0 → 5, 0"}
+    assert data["since"]["how"] == "snap"
+
+
+def test_diff_page_compares_every_snapped_frame_and_names_new_ones(monkeypatch, capsys):
+    snapshots.save("KEY", [
+        a_record(pageTop=["1:10", "1:50", "1:60"], taken=time.time() - 60),
+        a_record("1:50", tree=node("1:50", "Old"), pageTop=["1:10", "1:50", "1:60"]),
+        a_record("1:21", tree=node("1:21", "Inner"), top=False),
+    ])
+    page = {"ok": True, "value": {"fileKey": "KEY", "file": "Draft", "page": {"id": "0:1", "name": "Page 1"},
+                                  "top": [{"id": i, "name": n, "type": "FRAME", "parent": "0:1"} for i, n in
+                                          (("1:10", "Card"), ("1:60", "Was there"), ("1:70", "Fresh"))]}}
+    read_ = answer(result(tree=node("1:10", "Card", w=120)), {"id": "1:50", "gone": True},
+                   counts={"1:70": 4})
+    fake = FakeBridge(page, read_)
+    code, out, _, calls = cli(monkeypatch, capsys, "diff", "page", bridge_reply=fake)
+    assert code == 0 and len(calls) == 2
+    assert 'page "Page 1": 2 snapped layers' in out
+    assert "1 layer changed, 1 added, 1 removed" in out
+    assert "Card (1:10): size 100×40 → 120×40" in out and "removed: Old (FRAME 1:50)" in out
+    assert "added: Fresh (FRAME 1:70, 4 layers inside)" in out
+    assert "Was there" not in out and "Inner" not in out
+
+
+def test_diff_page_without_snapshots(monkeypatch, capsys):
+    page = {"ok": True, "value": {"fileKey": "KEY", "file": "Draft", "page": {"id": "0:1", "name": "Page 1"},
+                                  "top": []}}
+    code, _, err, _ = cli(monkeypatch, capsys, "diff", "page", bridge_reply=page)
+    assert code == 1 and "figaro snap" in err
+
+
+# ─── done ────────────────────────────────────────────────────────────────
+
+def done_reply(changed=("1:21",), removed=()):
+    return {"ok": True, "file": "Draft", "text": "hi",
+            "snap": {"fileKey": "KEY", "changed": list(changed), "removed": list(removed)}}
+
+
+def test_done_keeps_the_frames_the_agent_changed(monkeypatch, capsys):
+    fake = FakeBridge(done_reply(), answer(result(), result("1:30")))
+    code, out, err, calls = cli(monkeypatch, capsys, "done", "-A", "designer", bridge_reply=fake)
+    assert code == 0
+    assert 'kept how 2 frames look now: "figaro diff" shows what changes in them later' in err
+    assert calls[1]["quick"] is True and calls[1]["probe"] is True and calls[1]["agent"] == "designer"
+    assert calls[1]["target"] == "KEY" and calls[1]["timeout"] == snapshots.DONE_RUN
+    assert '"frames": true' in calls[1]["code"] and '"maxRoots": 10' in calls[1]["code"]
+    record, _ = snapshots.load("KEY", "1:10")
+    assert (record["how"], record["by"]) == ("done", "designer")
+
+
+def test_done_names_what_it_did_not_keep(monkeypatch, capsys):
+    reply = answer(result(), {"id": "1:30", "name": "Big", "type": "FRAME", "over": True},
+                   {"id": "1:31", "name": "Slow", "type": "FRAME", "late": True}, more=2)
+    code, _, err, _ = cli(monkeypatch, capsys, "done", bridge_reply=FakeBridge(done_reply(), reply))
+    assert code == 0
+    assert '"Big" 1:30 (over 5000 layers)' in err and '"Slow" 1:31 (out of time)' in err
+    assert "2 more frames (at most 10 a done)" in err
+
+
+def test_done_reads_again_the_snapshots_that_had_a_changed_or_removed_layer(monkeypatch, capsys):
+    snapshots.save("KEY", [a_record(tree=node("1:10", "Card", kids=[node("1:21")])),
+                           a_record("1:50", tree=node("1:50", "Old"))])
+    reply = answer(result(), {"id": "1:50", "gone": True})
+    fake = FakeBridge(done_reply(changed=(), removed=("1:21", "1:50")), reply)
+    code, _, _, calls = cli(monkeypatch, capsys, "done", bridge_reply=fake)
+    assert code == 0 and '"also": ["1:10", "1:50"]' in calls[1]["code"]
+    assert snapshots.load("KEY", "1:50") == (None, None)  # its frame is gone
+    assert snapshots.load("KEY", "1:10")[0]
+
+
+@pytest.mark.parametrize("reply", [
+    {"ok": False, "error": "timed out waiting for the file"},
+    {"ok": True, "value": "not the script's answer"},
+])
+def test_a_failing_snapshot_leaves_done_successful(monkeypatch, capsys, reply):
+    fake = FakeBridge(done_reply(), reply)
+    code, out, err, _ = cli(monkeypatch, capsys, "done", bridge_reply=fake)
+    assert code == 0 and "shows you done" in out and "couldn't keep how the frames look now" in err
+
+
+def test_an_older_bridge_names_no_frames(monkeypatch, capsys):
+    code, out, err, calls = cli(monkeypatch, capsys, "done",
+                                bridge_reply={"ok": True, "file": "Draft", "text": None})
+    assert code == 0 and len(calls) == 1 and "kept how" not in err
+
+
+def test_done_with_nothing_changed_reads_nothing(monkeypatch, capsys):
+    code, _, err, calls = cli(monkeypatch, capsys, "done", bridge_reply=done_reply(changed=(), removed=()))
+    assert code == 0 and len(calls) == 1 and "kept how" not in err
+
+
+def test_done_raw_prints_only_the_reply_on_stdout(monkeypatch, capsys):
+    fake = FakeBridge(done_reply(), answer(result()))
+    code, out, err, calls = cli(monkeypatch, capsys, "done", "--raw", bridge_reply=fake)
+    assert code == 0 and len(calls) == 2 and json.loads(out)["ok"] is True and "kept how" in err
+
+
+# ─── what POST /done names ───────────────────────────────────────────────
+
+def test_done_answers_with_the_layers_changed_since_the_last_one():
+    def reply(code):
+        items = [{"id": "1:21", "op": "~", "type": "TEXT", "name": "a", "props": ["characters"]},
+                 {"id": "1:22", "op": "-", "type": "FRAME", "name": "b"},
+                 {"id": "S:1,", "op": "~", "type": "STYLE", "name": "s"}]
+        return {"text": "ok", "value": 1, "changes": {
+            "created": 0, "deleted": 1, "changed": 1, "items": items, "top": []}}
+
+    async def go():
+        c = await make_client()
+        async with FakePlugin(c, name="Draft", key="KEY1", caps=OLD_CAPS + ("board",), reply=reply):
+            r = await c.post("/done", json={"agent": "a"})
+            assert "snap" not in await r.json()  # nothing changed yet
+            await c.post("/exec", json={"code": "x", "agent": "a"})
+            got = await (await c.post("/done", json={"agent": "b"})).json()
+            assert "snap" not in got  # another agent's changes
+            got = await (await c.post("/done", json={"agent": "a"})).json()
+            assert got["snap"] == {"fileKey": "KEY1", "changed": ["1:21"], "removed": ["1:22"]}
+            assert "snap" not in await (await c.post("/done", json={"agent": "a"})).json()
+            await c.post("/exec", json={"code": "x", "agent": "a", "read_only": True})
+            assert "snap" not in await (await c.post("/done", json={"agent": "a"})).json()
+        await c.close()
+    run(go())

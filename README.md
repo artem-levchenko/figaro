@@ -284,6 +284,7 @@ $ figaro shot 12:34
 | :-- | :-- |
 | `figaro inspect <layer>` | Reads a layer: layout, styles, variables, keys |
 | `figaro shot <layer>` | Saves a picture of it for the agent to open |
+| `figaro diff <layer>` | Says what changed in it since the agent left it |
 | `figaro exec` | Runs a script with the whole Plugin API |
 | `figaro text <layer> "…"` | Changes a text, loading its fonts |
 | `figaro image <layer> <file>` | Fills a layer with a picture from a file |
@@ -309,6 +310,8 @@ Look
                                    open, file is every page (figaro find file name~Card)
   figaro sel                      what you have selected, with links
   figaro link <layer>…            links to layers
+  figaro snap <layer>…            remember how layers look now, on your computer (done does it for what it changed)
+  figaro diff <layer>             what changed in a layer since then; page for every snapped frame; --json
   figaro comments [<link>]        the file's open Figma comments, each with the layer it is pinned to (needs a Figma token, see Settings);
                                   with a link to a comment, that one thread, resolved or not
 
