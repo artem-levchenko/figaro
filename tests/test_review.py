@@ -22,8 +22,8 @@ import bridge_settings
 import figaro
 import figaro_token
 import review_text
-from test_board import CAPS, boards, island, settle
-from test_bridge import make_client, run, until
+from test_board import CAPS, boards, handled, island, settle, shows
+from test_bridge import make_client, quiet, run, until
 from test_cli import cli
 from test_exec import FakePlugin
 
@@ -83,8 +83,10 @@ async def done(c, agent="designer"):
 
 
 async def answer(p, send):
+    """The designer's answer from a window, taken by the bridge before this returns."""
     await p.ws.send_str(json.dumps({"type": "review-answer", "doc": island(p, "Draft")["doc"],
                                     "send": send}))
+    await handled(p)
 
 
 async def notes(c, wait=False, agent="designer"):
@@ -245,6 +247,7 @@ def test_layers_that_are_gone_are_no_check():
             await turn_on(p)
             await write(c)
             assert "review" not in await done(c)
+            await shows(p)
             assert row(p)["state"] == "waiting"
         await c.close()
     run(go())
@@ -262,6 +265,7 @@ def test_a_check_that_fails_says_so_and_is_tried_again_by_the_next_done():
             await write(c)
             review = (await done(c))["review"]
             assert review["state"] == "none" and "couldn't check" in review["text"] and "boom" in review["text"]
+            await shows(p)
             assert row(p)["state"] == "waiting"
             fail["on"] = False
             assert (await done(c))["review"]["state"] == "notes"  # the layers were kept
@@ -570,7 +574,6 @@ def test_recent_names_the_agent_the_answer_went_to():
 
 def test_the_agent_waits_for_the_answer_and_stops_after_ten_minutes(monkeypatch):
     monkeypatch.setattr(bridge_review, "HOLD", 0.4)
-    monkeypatch.setattr(bridge_review, "EXPIRE", 1.0)
 
     async def go():
         c = await make_client()
@@ -581,16 +584,18 @@ def test_the_agent_waits_for_the_answer_and_stops_after_ten_minutes(monkeypatch)
             assert (await notes(c))["state"] == "pending"  # without wait: at once
             waiting = asyncio.ensure_future(notes(c, wait=True))
             assert (await waiting)["state"] == "pending"  # held HOLD seconds, then asks again
+            monkeypatch.setattr(bridge_review, "HOLD", 60)
             quick = asyncio.ensure_future(notes(c, wait=True))
             await asyncio.sleep(0.1)
             await answer(p, ["n1", "n2"])
-            got = await asyncio.wait_for(quick, 3)  # the answer ends the wait at once
+            got = await asyncio.wait_for(quick, 10)  # the answer ends the wait, long before HOLD
             assert got["state"] == "sent" and len(got["notes"]) == 2 and got["left"] == 0
 
+            monkeypatch.setattr(bridge_review, "EXPIRE", 2.0)
             await write(c)
             await done(c)
             assert await until(lambda: row(p)["state"] == "notes" and not row(p)["expired"])
-            assert await until(lambda: row(p)["expired"], 3)  # the window offers Copy for chat
+            assert await until(lambda: row(p)["expired"], 10)  # the window offers Copy for chat
             assert (await notes(c, wait=True))["state"] == "expired"
             await answer(p, ["n1"])  # they send after all: the agent still gets it
             got = await until_notes(c, "sent")
@@ -1168,6 +1173,7 @@ def test_a_done_cancelled_mid_check_puts_the_row_and_the_layers_back():
             await asyncio.gather(task, return_exceptions=True)
             assert await until(lambda: row(p)["state"] == "waiting")
             assert list(bridge_review.TRACK[doc]["designer"]) == ["5:6", "5:7"]
+            assert await until(quiet)  # the aborted script has answered: the file is free
             p.__class__ = FakePlugin  # the next check answers
             p.reply = lambda m: {"value": FOUND if m.get("agent") == "reviewer" else 1}
             assert (await done(c))["review"]["state"] == "notes"

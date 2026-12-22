@@ -2,7 +2,8 @@
 
 It runs here against temporary folders (-Bin, -Skills), so it never touches the
 user's PATH, %USERPROFILE%\\.local\\bin or the skill folders. It does use this
-checkout's venv, where pip makes figaro.exe.
+checkout's venv, where pip makes figaro.exe, so in a parallel run one worker
+takes all of them (--dist loadgroup): two pips must not work in one venv.
 
     pytest tests/test_install_ps1.py
 """
@@ -22,7 +23,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "tools" / "install.ps1"
 SKILL = ROOT / "skill" / "figaro"
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="install.ps1 is for Windows")
+pytestmark = [pytest.mark.skipif(sys.platform != "win32", reason="install.ps1 is for Windows"),
+              pytest.mark.xdist_group("venv")]
 
 
 def run(*args, shell="powershell"):

@@ -9,6 +9,8 @@ on:
   pull_request:
   workflow_dispatch:
 
+env: {PYTEST_ADDOPTS: "-n 4 --dist loadgroup"} # pytest on four workers; without this line, one at a time
+
 jobs:
   linux:
     # Not ubuntu-latest: that is Ubuntu 26.04 since October 2026, and

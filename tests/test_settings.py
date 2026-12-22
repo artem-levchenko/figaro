@@ -11,8 +11,8 @@ import bridge
 import bridge_board
 import bridge_settings
 import figaro_token
-from test_board import CAPS, NEWER, boards, quick_update, settle  # noqa: F401 (a fixture)
-from test_bridge import make_client, run
+from test_board import CAPS, NEWER, boards, handled, quick_update, settle  # noqa: F401 (a fixture)
+from test_bridge import make_client, run, until
 from test_exec import FakePlugin, post
 
 
@@ -33,7 +33,7 @@ def test_a_switch_in_one_window_switches_it_in_all_and_holds_across_restarts():
                 FakePlugin(c, name="B", key="KEY2", caps=CAPS) as b:
             assert boards(b)[-1]["settings"] == {"sounds": True, "others": True, "recent": True, "reviewer": True, "versions": True, "sign": True}
             await switch(a, "others", False)
-            await settle()
+            assert await until(lambda: all(boards(p)[-1]["settings"]["others"] is False for p in (a, b)))
             for p in (a, b):
                 assert boards(p)[-1]["settings"] == {"sounds": True, "others": False, "recent": True, "reviewer": True, "versions": True, "sign": True}
             assert json.loads(kept().read_text(encoding="utf-8")) == {"others": False}
@@ -56,15 +56,14 @@ def test_the_reviewer_is_on_until_switched_and_the_switch_reaches_every_window_a
                 FakePlugin(c, name="B", key="KEY2", caps=CAPS) as b:
             assert boards(a)[-1]["settings"]["reviewer"] is True  # an old settings.json has no such field
             await switch(a, "reviewer", False)
-            await settle()
+            assert await until(lambda: all(boards(p)[-1]["settings"]["reviewer"] is False for p in (a, b)))
             for p in (a, b):
                 assert boards(p)[-1]["settings"]["reviewer"] is False
             assert json.loads(kept().read_text(encoding="utf-8")) == {"reviewer": False}
             status = await (await c.get("/status")).json()
             assert status["settings"]["reviewer"] is False
             await switch(b, "reviewer", True)
-            await settle()
-            assert boards(a)[-1]["settings"]["reviewer"] is True
+            assert await until(lambda: boards(a)[-1]["settings"]["reviewer"] is True)
         await c.close()
 
         kept().write_text('{"others": false}', encoding="utf-8")  # a file from before the switch
@@ -80,15 +79,14 @@ def test_recent_changes_are_on_until_switched_and_the_switch_reaches_every_windo
                 FakePlugin(c, name="B", key="KEY2", caps=CAPS) as b:
             assert boards(a)[-1]["settings"]["recent"] is True  # an old settings.json has no such field
             await switch(a, "recent", False)
-            await settle()
+            assert await until(lambda: all(boards(p)[-1]["settings"]["recent"] is False for p in (a, b)))
             for p in (a, b):
                 assert boards(p)[-1]["settings"]["recent"] is False
             assert json.loads(kept().read_text(encoding="utf-8")) == {"recent": False}
             status = await (await c.get("/status")).json()
             assert status["settings"]["recent"] is False
             await switch(b, "recent", True)
-            await settle()
-            assert boards(a)[-1]["settings"]["recent"] is True
+            assert await until(lambda: boards(a)[-1]["settings"]["recent"] is True)
         await c.close()
 
         kept().write_text('{"others": false}', encoding="utf-8")  # a file from before the switch
@@ -234,10 +232,11 @@ def test_the_folder_is_shown_from_home(monkeypatch):
 def test_check_now_asks_github_once_and_tells_every_window(monkeypatch):
     monkeypatch.setenv("FIGARO_NO_UPDATE_CHECK", "0")
     asked = []
+    answers = []  # an Event of the test's loop: GitHub answers once it is set
 
     async def check():
         asked.append(1)
-        await asyncio.sleep(0.1)
+        await answers[0].wait()
         return NEWER
 
     async def fetch(version):
@@ -247,6 +246,7 @@ def test_check_now_asks_github_once_and_tells_every_window(monkeypatch):
     monkeypatch.setattr(bridge_settings, "fetch_notes", fetch)
 
     async def go():
+        answers.append(asyncio.Event())
         c = await make_client()
         async with FakePlugin(c, name="A", key="KEY1", caps=CAPS) as a, \
                 FakePlugin(c, name="B", key="KEY2", caps=CAPS) as b:
@@ -254,7 +254,10 @@ def test_check_now_asks_github_once_and_tells_every_window(monkeypatch):
             assert (board["checks"], board["checked"], board["newest"]) == (True, None, None)
             for _ in range(2):  # a second press while it asks starts nothing
                 await a.ws.send_str(json.dumps({"type": "check-update"}))
-            await asyncio.sleep(0.3)
+            await handled(a)  # both presses are in, while GitHub hasn't answered
+            answers[0].set()
+            assert await until(lambda: boards(b)[-1]["checked"] and boards(b)[-1]["notes"]
+                               and boards(b)[-1]["update"])
             assert asked == [1]
             board = boards(b)[-1]
             assert board["checked"] and abs(board["checked"] - board["now"]) < 5
@@ -305,12 +308,12 @@ def test_the_settings_offer_a_skipped_release_and_update_installs_it(quick_updat
         c = await make_client()
         async with FakePlugin(c, caps=CAPS) as p:
             assert bridge.skip_release(NEWER)
-            await settle()
+            assert await until(lambda: boards(p)[-1]["skipped"] == NEWER)
             board = boards(p)[-1]
             assert board["update"] is None and board["skipped"] == NEWER
             assert board["newest"]["latest"] == NEWER  # the settings still show it
             await p.ws.send_str(json.dumps({"type": "update-now"}))
-            await asyncio.sleep(0.4)
+            assert await until(lambda: quick_update)
             assert quick_update[:1] == ["pull"]
         await c.close()
     run(go())

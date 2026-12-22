@@ -607,41 +607,50 @@ class Printer(FakePlugin):
     """A plugin whose script prints: each batch of `prints` goes as a `log` message, `gap`
     seconds apart, as plugin/code.js flushes them, and the reply `delay` seconds after."""
 
-    def __init__(self, client, prints, gap=0.05, **kw):
+    def __init__(self, client, prints, gap=0.05, turns=None, **kw):
         super().__init__(client, **kw)
         self.prints, self.gap = prints, gap
+        # an asyncio.Semaphore: each batch after the first, and the end, take one
+        self.turns = turns
         self.runs = []  # ("start" | "end", agent), in order
 
     async def _answer(self, m):
         self.runs.append(("start", m.get("agent")))
-        for lines in self.prints:
+        for n, lines in enumerate(self.prints):
+            if self.turns and n:
+                await self.turns.acquire()
             await asyncio.sleep(self.gap)
             await self.ws.send_str(json.dumps({"type": "log", "id": m["id"], "lines": lines}))
+        if self.turns:
+            await self.turns.acquire()
         await super()._answer(m)
         self.runs.append(("end", m.get("agent")))
 
 
-async def lines_of(r):
-    """An NDJSON reply's lines, each with the seconds it took to come."""
-    t0, out = time.monotonic(), []
+async def lines_of(r, turns=None):
+    """An NDJSON reply's lines; with `turns`, each one read lets a Printer go on."""
+    out = []
     async for raw in r.content:
         if raw.strip():
-            out.append((time.monotonic() - t0, json.loads(raw)))
+            out.append(json.loads(raw))
+            if turns:
+                turns.release()
     return out
 
 
 def test_stream_sends_each_batch_of_lines_as_it_comes():
     async def go():
         c = await make_client()
-        async with Printer(c, [["one"], ["two", "three"]], delay=0.6,
+        turns = asyncio.Semaphore(0)
+        async with Printer(c, [["one"], ["two", "three"]], turns=turns,
                            reply=lambda m: {"value": {"n": 3}}):
             r = await post(c, stream=True, value_only=True)
             assert r.status == 200 and r.headers["Content-Type"].startswith(bridge.NDJSON)
-            got = await lines_of(r)
+            # the lines come while the script runs on: it ends only once they are read
+            got = await lines_of(r, turns)
         await c.close()
-        (t1, first), (t2, second), (t3, last) = got
+        first, second, last = got
         assert first == {"logs": ["one"]} and second == {"logs": ["two", "three"]}
-        assert t1 < 0.4 and t3 - t1 > 0.4  # the lines came while the script ran on
         # the last line is the reply, with all the lines, as plain JSON would have it
         assert last["status"] == 200 and last["ok"] is True and last["value"] == {"n": 3}
         assert last["logs"] == ["one", "two", "three"] and "result" not in last
@@ -668,11 +677,13 @@ def test_stream_without_lines_is_the_plain_reply():
 def test_streams_last_line_carries_the_status_and_matches_the_plain_reply(reply, status):
     async def go():
         c = await make_client()
-        async with Printer(c, [["a"]], reply=lambda m: dict(reply), delay=0.2):
+        turns = asyncio.Semaphore(0)
+        async with Printer(c, [["a"]], reply=lambda m: dict(reply), turns=turns):
+            turns.release()  # nothing reads the plain reply's lines as they come
             plain = await post(c)
             plain_body = await plain.json()
             r = await post(c, stream=True)
-            *_, (_, last) = await lines_of(r)
+            *_, last = await lines_of(r, turns)
         await c.close()
         assert plain.status == status and r.status == 200
         assert last.pop("status") == status
@@ -683,9 +694,10 @@ def test_streams_last_line_carries_the_status_and_matches_the_plain_reply(reply,
 def test_stream_times_out_with_its_lines():
     async def go():
         c = await make_client()
-        async with Printer(c, [["working"]], delay=5):
-            r = await c.post("/exec", json={"code": "x", "timeout": 0.3, "stream": True})
-            (_, first), (_, last) = await lines_of(r)
+        async with Printer(c, [["working"]], gap=0, delay=5):
+            # the line has to reach the bridge before the script's time is up
+            r = await c.post("/exec", json={"code": "x", "timeout": 1, "stream": True})
+            first, last = await lines_of(r)
             assert first == {"logs": ["working"]}
             assert last["status"] == 504 and last["logs"] == ["working"]
             assert "timeout after" in last["error"] and "NOT cancelled" in last["warning"]
@@ -846,13 +858,30 @@ def test_undo_goes_to_the_plugin_with_agent_and_force():
     run(go())
 
 
+class Held(FakePlugin):
+    """An exec is answered once the test sets `go`."""
+
+    def __init__(self, client, **kw):
+        super().__init__(client, **kw)
+        self.go = asyncio.Event()
+
+    async def _answer(self, m):
+        if m["type"] == "exec":
+            await self.go.wait()
+        await super()._answer(m)
+
+
 def test_undo_waits_its_turn_in_the_file_queue():
     async def go():
         c = await make_client()
-        async with FakePlugin(c, delay=0.3) as p:
+        async with Held(c) as p:
             writer = asyncio.ensure_future(post(c, agent="anna"))
-            await asyncio.sleep(0.05)
-            r = await c.post("/undo", json={})
+            assert await until(lambda: p.of("exec"))  # the script has the file
+            undo = asyncio.ensure_future(c.post("/undo", json={}))
+            assert await until(lambda: any(q["waiting"] for q in bridge.QUEUE.values()))
+            await asyncio.sleep(0.25)  # the wait the reply reports
+            p.go.set()
+            r = await undo
             assert (await writer).status == 200
             assert r.status == 200 and (await r.json())["queued_ms"] >= 200
             assert [m["type"] for m in p.received if m["type"] in ("exec", "undo")] == \

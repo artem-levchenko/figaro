@@ -23,6 +23,7 @@ import bridge_review  # noqa: E402
 import bridge_settings  # noqa: E402
 import bridge_update  # noqa: E402
 import cli_extras  # noqa: E402
+import figaro  # noqa: E402
 import snapshots  # noqa: E402
 
 
@@ -34,11 +35,21 @@ FIGMA_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 
             "Figma/126.9.11 Chrome/150.0.7871.250 Electron/43.7.7 Safari/537.36 FigmaARM")
 
 
+def pytest_configure(config):
+    # pytest-xdist's own mark, named here too so that a run without it knows it
+    config.addinivalue_line("markers", "xdist_group(name): one worker takes these (--dist loadgroup)")
+
+
 @pytest.fixture(autouse=True)
 def clean_state(tmp_path, tmp_path_factory, monkeypatch):
     # The bridge wants its token on every request that changes something: every
     # test client sends it, unless a test removes it (tests/test_token.py).
     monkeypatch.setattr(bridge, "TOKEN", TEST_TOKEN)
+    # figaro.main() keeps its flags in the module: what a test ran with (-T, -A)
+    # must not reach the next one, which in a parallel run is not the same one.
+    for name in ("HOST", "PORT", "TARGET", "PARALLEL", "AGENT", "QUEUE_TIMEOUT", "READ_ONLY",
+                 "CHECKPOINT", "NOTICE_ALWAYS", "IMPORT_TIMEOUT"):
+        monkeypatch.setattr(figaro, name, getattr(figaro, name))
     # The CLI's token file: never the real ~/.figaro.
     token_file = tmp_path_factory.mktemp("figaro-home") / "token"
     token_file.write_text(TEST_TOKEN)

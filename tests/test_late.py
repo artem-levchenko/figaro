@@ -6,12 +6,11 @@ import asyncio
 import json
 
 import bridge
-from test_bridge import FakePlugin, make_client, run, until
+from test_bridge import FakePlugin, hello as said, make_client, run, until
 
 
 async def hello(plugin, name="Draft", sig="doc-a"):
-    await plugin.ws.send_str(json.dumps({"type": "hello", "name": name, "docSig": sig}))
-    await asyncio.sleep(0.05)
+    await said(plugin, name, sig)
 
 
 async def file_of(c):

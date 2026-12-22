@@ -18,9 +18,11 @@ import io
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -811,13 +813,18 @@ def test_autostart_does_not_wait_for_the_bridge_it_started(tmp_path, monkeypatch
     """The bridge outlives the start script and inherits its output (on
     Windows, Start-Process passes it every handle): with a pipe, this call would
     wait until the bridge exits."""
+    left, done = tmp_path / "left", tmp_path / "done"
+    child = f"import time; time.sleep(60); open({str(done)!r}, 'w').close()"
     fake_start(tmp_path, monkeypatch, body=(
         "import subprocess\n"
-        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(12)'],\n"
-        "                 stdout=sys.stdout, stderr=sys.stderr)"))
-    t = time.time()
-    assert cli_extras.autostart("127.0.0.1", free_port()) is True
-    assert time.time() - t < 8
+        f"p = subprocess.Popen([sys.executable, '-c', {child!r}], stdout=sys.stdout, stderr=sys.stderr)\n"
+        f"open({str(left)!r}, 'w').write(str(p.pid))"))
+    try:
+        assert cli_extras.autostart("127.0.0.1", free_port()) is True
+        assert not done.exists()  # the call came back while what the script left still runs
+    finally:
+        if left.exists() and not done.exists():
+            os.kill(int(left.read_text()), signal.SIGTERM)  # it would outlive the tests
 
 
 def test_a_failed_start_says_why(tmp_path, monkeypatch, capsys):
@@ -953,16 +960,17 @@ def test_a_second_start_waits_for_the_first_and_starts_nothing(tmp_path, monkeyp
     port = free_port()
     lock = cli_extras._start_lock(port)  # another figaro call is starting it
     server = http.server.HTTPServer(("127.0.0.1", port), Status)
+    released = threading.Event()
 
     def the_other_call_is_done():
         time.sleep(0.5)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        released.set()
         lock.unlink()
     threading.Thread(target=the_other_call_is_done, daemon=True).start()
     try:
-        t = time.time()
         assert cli_extras.autostart("127.0.0.1", port) is True
-        assert time.time() - t >= 0.4 and not runs.exists()
+        assert released.is_set() and not runs.exists()  # it waited for the lock
         assert "starting it" not in capsys.readouterr().err
     finally:
         server.shutdown()
@@ -1001,11 +1009,35 @@ def test_a_refused_request_starts_the_bridge_and_asks_again(monkeypatch):
             s.server_close()
 
 
+def gone(pid, group=False):
+    """Wait for a process that isn't ours to reap (or its group) to be gone."""
+    end = time.monotonic() + 30
+    while time.monotonic() < end:
+        try:
+            (os.killpg if group else os.kill)(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def bridge_files(port, folder="/tmp"):
+    """What a start script leaves in the temporary folder."""
+    for suffix in ("log", "err.log", "pid"):
+        try:
+            Path(folder, f"figaro-bridge-{port}.{suffix}").unlink(missing_ok=True)
+        except PermissionError:
+            pass  # Windows still holds the log of a bridge it is ending
+
+
+# start-bridge.sh runs the checkout's venv, else FIGARO_PYTHON, else whatever
+# python3 is, which may lack aiohttp: the real bridges below get this Python.
 @pytest.mark.skipif(sys.platform == "win32", reason="start-bridge.sh is for macOS / Linux")
 def test_status_starts_a_real_bridge_that_outlives_the_call():
     port = free_port()
     env = dict(os.environ, FIGARO_PORT=str(port), FIGARO_AUTOSTART="1",
-               FIGARO_PLUGIN_WAIT="0.3", FIGARO_IDLE_EXIT="120")
+               FIGARO_PLUGIN_WAIT="0.3", FIGARO_IDLE_EXIT="120", FIGARO_PYTHON=sys.executable)
+    pidfile = Path(f"/tmp/figaro-bridge-{port}.pid")  # none under tmux
     try:
         r = subprocess.run([sys.executable, str(ROOT / "figaro.py"), "status"], env=env,
                            capture_output=True, text=True, timeout=60)
@@ -1018,8 +1050,12 @@ def test_status_starts_a_real_bridge_that_outlives_the_call():
         ps = subprocess.run(["ps", "-e", "-o", "command="], capture_output=True, text=True).stdout
         assert f"bridge.py --port {port} --idle-exit 120" in ps
     finally:
+        pid = int(pidfile.read_text()) if pidfile.exists() else None
         subprocess.run(["bash", str(ROOT / "start-bridge.sh"), "--stop"], env=env,
                        capture_output=True, timeout=30)
+        left = pid is not None and not gone(pid)
+        bridge_files(port)
+        assert not left, f"the bridge (pid {pid}) outlived --stop"
 
 
 # A tmux server older than the caller: a new session's command gets the
@@ -1043,10 +1079,11 @@ def test_a_bridge_in_tmux_gets_the_figaro_settings(tmp_path):
     fake.write_text(FAKE_TMUX)
     fake.chmod(0o755)
     token = tmp_path / "elsewhere" / "token"
-    env = dict(os.environ, PATH=f"{fake.parent}{os.pathsep}{os.environ['PATH']}",
-               HOME=str(tmp_path / "home"), FIGARO_PORT=str(free_port()),
+    port, session = free_port(), tmp_path / "tmux.pid"
+    env = dict(os.environ, FIGARO_PYTHON=sys.executable, PATH=f"{fake.parent}{os.pathsep}{os.environ['PATH']}",
+               HOME=str(tmp_path / "home"), FIGARO_PORT=str(port),
                FIGARO_TOKEN_FILE=str(token), FIGARO_IDLE_EXIT="120",
-               FAKE_TMUX_PID=str(tmp_path / "tmux.pid"))
+               FAKE_TMUX_PID=str(session))
     try:
         r = subprocess.run(["bash", str(ROOT / "start-bridge.sh")], env=env,
                            capture_output=True, text=True, timeout=60)
@@ -1054,9 +1091,13 @@ def test_a_bridge_in_tmux_gets_the_figaro_settings(tmp_path):
         assert "tmux session" in r.stdout
         assert token.read_text(encoding="utf-8")  # saved where FIGARO_TOKEN_FILE said
     finally:
+        group = session.read_text().strip() if session.exists() else ""
         r = subprocess.run(["bash", str(ROOT / "start-bridge.sh"), "--stop"], env=env,
                            capture_output=True, text=True, timeout=30)
+        left = bool(group) and not gone(int(group), group=True)
+        bridge_files(port)
     assert "stopped" in r.stdout, r.stdout + r.stderr
+    assert not left, f"the session's processes (group {group}) outlived --stop"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="start-bridge.ps1 is for Windows")
@@ -1078,6 +1119,7 @@ def test_status_starts_a_real_bridge_on_windows():
             assert resp.status == 200
     finally:
         r = subprocess.run(stop, capture_output=True, text=True, timeout=60)
+        bridge_files(port, tempfile.gettempdir())
     assert "stopped pid" in r.stdout, r.stdout + r.stderr
 
 
@@ -1152,7 +1194,8 @@ def test_a_stopping_bridge_closes_plugin_sockets_at_once():
 
     async def go():
         async with aiohttp.ClientSession() as s:
-            for _ in range(100):
+            end = time.monotonic() + 60
+            while time.monotonic() < end and proc.poll() is None:
                 try:
                     async with s.get(f"http://127.0.0.1:{port}/status") as r:
                         if r.status == 200:
@@ -1162,7 +1205,8 @@ def test_a_stopping_bridge_closes_plugin_sockets_at_once():
             ws = await s.ws_connect(f"ws://127.0.0.1:{port}/plugin",
                                     headers={"Origin": "null", "User-Agent": FIGMA_UA})
             await ws.send_json({"type": "hello", "version": "2.1", "fileKey": KEY, "name": "Draft"})
-            await asyncio.sleep(0.3)
+            while (await asyncio.wait_for(ws.receive_json(), 30))["type"] != "peers":
+                pass  # the bridge has taken the hello
             t0 = time.monotonic()
             proc.terminate()
             try:

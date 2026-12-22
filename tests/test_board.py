@@ -18,7 +18,7 @@ import bridge_review
 import bridge_update
 import figaro_token
 from test_bridge import make_client, names, run, until
-from test_exec import CAPS as OLD_CAPS, FakePlugin
+from test_exec import CAPS as OLD_CAPS, FakePlugin, Held
 
 CAPS = OLD_CAPS + ("board",)
 NEWER = "9.9.9"
@@ -40,8 +40,24 @@ def agents(p, name):
 
 async def settle():
     """A pause, for what must NOT happen: a board goes out 50 ms after a change.
-    What must happen is waited for with `until`."""
+    What must happen is waited for with `until` or `shows`."""
     await asyncio.sleep(0.15)
+
+
+async def shows(p):
+    """Wait until the window's last board says what the bridge would say now:
+    for what a request has already changed by the time its reply is here."""
+    now = lambda board: {k: v for k, v in board.items() if k != "now"}  # noqa: E731
+    assert await until(lambda: now(boards(p)[-1]) == now(json.loads(json.dumps(bridge_board.payload())))), \
+        "the window's board is behind the bridge"
+
+
+async def handled(p):
+    """Wait until the bridge has handled all the window said so far: it takes a
+    window's messages in turn, and answers this one (no such file to close)."""
+    n = len(p.of("close-refused"))
+    await p.ws.send_str(json.dumps({"type": "close-file", "doc": "doc:no-such-file"}))
+    assert await until(lambda: len(p.of("close-refused")) > n), "no answer to the window"
 
 
 class Stoppable(FakePlugin):
@@ -341,8 +357,9 @@ def test_a_window_that_closes_mid_script_leaves_its_file_red_for_a_while(quick_r
             await a.__aexit__()
             r = await call
             assert r.status == (504 if timed_out else 500)
-            await settle()  # what must not show yet: a restart (Hot reload) may yet come back
-            assert boards(b)[-1]["lost"] == []  # a restart (Hot reload) may yet come back
+            gone = lambda: [m for m in boards(b) if [f["name"] for f in m["files"]] == ["UI kit"]]  # noqa: E731
+            assert await until(gone)
+            assert gone()[0]["lost"] == []  # not yet: a restart (Hot reload) may yet come back
             assert await until(lambda: boards(b)[-1]["lost"] != [])
             lost = boards(b)[-1]["lost"]
             assert [(f["doc"], f["name"], f["lost"]["agent"]) for f in lost] == [("doc:KEY1", "Dashboard", "designer")]
@@ -365,9 +382,8 @@ def test_a_window_back_in_time_takes_the_red_off(quick_red):
             await a.__aexit__()
             assert (await call).status == 500
             async with FakePlugin(c, name="Dashboard", key="KEY1", caps=CAPS):
-                await asyncio.sleep(0.3)
-                assert boards(b)[-1]["lost"] == [] and island(b, "Dashboard")["stuck"] is None
-            await asyncio.sleep(0.3)
+                assert await until(lambda: boards(b)[-1]["lost"] == [] and island(b, "Dashboard")["stuck"] is None)
+            assert await until(lambda: [f["name"] for f in boards(b)[-1]["files"]] == ["UI kit"])
             assert boards(b)[-1]["lost"] == []  # closed with no script running: it just goes
         await c.close()
     run(go())
@@ -440,7 +456,7 @@ def test_stop_between_scripts_refuses_the_next_one_once(monkeypatch):
                 body = await r.json()
                 assert r.status == 409 and body["stopped"] is True and "did not run" in body["error"]
             assert [m["code"] for m in p.of("exec")] == ["a", "b"]  # nothing of designer's ran
-            await settle()
+            await shows(p)
             assert agents(p, "Draft")["designer"]["stopped"]  # still stopped: it asks the user now
             assert (await c.post("/exec", json={"code": "c", "agent": "designer"})).status == 200
             monkeypatch.setattr(bridge_board, "HOLD", 0.1)
@@ -592,8 +608,6 @@ def test_close_file_is_refused_for_an_older_window_or_a_file_not_open():
 
 
 def test_a_window_that_doesnt_close_takes_scripts_again(monkeypatch):
-    monkeypatch.setattr(bridge_board, "CLOSE_WAIT", 0.4)
-
     async def go():
         c = await make_client()
         async with FakePlugin(c, name="Dashboard", key="KEY1", caps=CLOSE) as a, \
@@ -601,6 +615,7 @@ def test_a_window_that_doesnt_close_takes_scripts_again(monkeypatch):
             await close_file(a, "doc:KEY2")
             assert await until(lambda: b.of("close"))
             assert (await c.post("/exec", json={"code": "x", "target": "UI kit"})).status == 409
+            monkeypatch.setattr(bridge_board, "CLOSE_WAIT", 0.4)  # and now its time runs out
             await asyncio.sleep(0.5)
             assert (await c.post("/exec", json={"code": "x", "target": "UI kit"})).status == 200
         await c.close()
@@ -634,25 +649,38 @@ def quick_update(monkeypatch):
 
 def test_update_waits_for_the_scripts_then_pulls_reloads_and_restarts(quick_update, monkeypatch):
     monkeypatch.setattr(bridge, "bridge_outdated", lambda: True)
+    pull, restart = bridge_update.pull_release, bridge_update.restart
 
     async def go():
         c = await make_client()
-        async with FakePlugin(c, name="Old", key="KEY1", caps=CAPS, plugin="2000-01-01.1", delay=1.0) as p:
+        async with Held(c, name="Old", key="KEY1", caps=CAPS, plugin="2000-01-01.1") as p:
+            steps = lambda: [b["updating"]["step"] for b in boards(p) if b.get("updating")]  # noqa: E731
+
+            # the pull and the restart go on once the window has seen their step
+            async def seen_pull(version, folder=None):
+                await until(lambda: "pull" in steps())
+                return await pull(version, folder)
+
+            async def seen_restart():
+                await until(lambda: "restart" in steps())
+                return await restart()
+            monkeypatch.setattr(bridge_update, "pull_release", seen_pull)
+            monkeypatch.setattr(bridge_update, "restart", seen_restart)
             req = asyncio.ensure_future(c.post("/exec", json={"code": "x", "agent": "designer"}))
             assert await until(lambda: p.of("exec"))  # it runs
             await p.ws.send_str(json.dumps({"type": "update-now"}))
             waiting = {"step": "wait", "what": "update", "to": NEWER}
             assert await until(lambda: boards(p)[-1]["updating"] == waiting)
             assert quick_update == []  # a script runs: the update waits
+            p.go.set()
             assert (await req).status == 200
             assert await until(lambda: "restart" in quick_update)
             assert quick_update == ["pull", "restart"]
             reload = p.of("reload")
             assert reload and "PLUGIN_VERSION" in reload[0]["code"] and reload[0]["html"]
-            steps = lambda: [b["updating"]["step"] for b in boards(p) if b.get("updating")]  # noqa: E731
             assert await until(lambda: "restart" in steps())  # the windows saw it
-            steps = steps()
-            assert steps.index("wait") < steps.index("pull") < steps.index("restart")
+            seen = steps()
+            assert seen.index("wait") < seen.index("pull") < seen.index("restart")
         await c.close()
     run(go())
 
@@ -836,7 +864,7 @@ def test_two_presses_at_once_start_one_update(quick_update, monkeypatch):
 def test_the_line_why_it_failed_goes_when_it_is_old(monkeypatch):
     """The windows drop it on a board that comes once it is old, so the bridge
     sends one then."""
-    monkeypatch.setattr(bridge_update, "FAILED_FOR", 0.2)
+    monkeypatch.setattr(bridge_update, "FAILED_FOR", 1.0)  # time for a board that still says why
     bridge.UPDATE = None
 
     async def go():
@@ -845,7 +873,7 @@ def test_the_line_why_it_failed_goes_when_it_is_old(monkeypatch):
             await p.ws.send_str(json.dumps({"type": "update-now"}))
             assert await until(lambda: boards(p)[-1]["failed"])
             assert boards(p)[-1]["failed"]["error"] == "no new release"
-            assert await until(lambda: boards(p)[-1]["failed"] is None, 3)
+            assert await until(lambda: boards(p)[-1]["failed"] is None)
         await c.close()
     run(go())
 

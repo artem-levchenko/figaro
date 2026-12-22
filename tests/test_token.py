@@ -104,14 +104,15 @@ def start(port, token_file):
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def wait_up(port):
-    for _ in range(100):
+def wait_up(port, process):
+    end = time.monotonic() + 60
+    while time.monotonic() < end and process.poll() is None:
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=2).read()
             return
         except OSError:
             time.sleep(0.1)
-    raise AssertionError("the bridge did not come up")
+    raise AssertionError(f"the bridge did not come up (exit code {process.poll()})")
 
 
 def post(port, token):
@@ -131,7 +132,7 @@ def test_the_file_is_written_after_bind_and_a_second_bridge_leaves_it_alone(tmp_
     first = start(port, f)
     second = None
     try:
-        wait_up(port)
+        wait_up(port, first)
         token = f.read_text(encoding="utf-8")
         assert len(token) >= 40
         assert post(port, token) != 401 and post(port, "nope") == 401
@@ -159,7 +160,7 @@ def test_a_restart_overwrites_the_file_and_fixes_a_loose_mode(tmp_path):
         f.chmod(0o644)
     p = start(port, f)
     try:
-        wait_up(port)
+        wait_up(port, p)
         assert f.read_text(encoding="utf-8") != "old"
         if sys.platform != "win32":
             assert stat.S_IMODE(f.stat().st_mode) == 0o600

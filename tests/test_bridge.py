@@ -68,6 +68,25 @@ def names():
     return sorted((i.get("name") for i in bridge.PLUGINS.values()), key=str)
 
 
+def taken(name, sig):
+    """The connections whose hello the bridge has taken with this name and document id."""
+    return {cid for cid, i in bridge.PLUGINS.items()
+            if i.get("hello") and i.get("name") == name and i.get("docSig") == sig}
+
+
+async def hello(plugin, name, sig):
+    """A second hello, with a name and a document id, and the bridge has taken it."""
+    before = taken(name, sig)
+    await plugin.ws.send_str(json.dumps({"type": "hello", "name": name, "docSig": sig}))
+    assert await until(lambda: taken(name, sig) - before), f"the hello of {name!r} wasn't taken"
+
+
+def quiet():
+    """No script runs or waits in any file, and the bridge holds none."""
+    return (not bridge.PENDING and not bridge.ABANDONED
+            and not any(q["running"] or q["waiting"] for q in bridge.QUEUE.values()))
+
+
 # Every test starts from a clean bridge: see clean_state in conftest.py.
 
 
@@ -238,7 +257,7 @@ def test_timed_out_script_interlocks_the_file_until_it_finishes():
             r = await c.post("/exec", json={"code": "next", "timeout": 0.3})
             body = await r.json()
             assert r.status == 409 and body["abandoned"] == [orphan[:8]]
-            assert {"type": "abort", "id": orphan} in plugin.received
+            assert await until(lambda: {"type": "abort", "id": orphan} in plugin.received)
             # what to do, for an agent at a shell
             assert "`figaro wait -T " in body["hint"] and "`figaro clear -T " in body["hint"]
 
@@ -584,10 +603,7 @@ def test_only_the_window_a_script_went_to_answers_it():
             assert await until(lambda: names() == ["A", "B"])
             a.go_silent()  # A gets the script and takes its time
             task = asyncio.create_task(c.post("/exec", json={"code": "x", "timeout": 5, "target": "A"}))
-            for _ in range(50):
-                if bridge.PENDING:
-                    break
-                await asyncio.sleep(0.02)
+            assert await until(lambda: bridge.PENDING)
             rid = next(iter(bridge.PENDING))
             await b.ws.send_str(json.dumps({"type": "result", "id": rid, "value": "forged"}))
             await asyncio.sleep(0.1)  # nothing may come of it

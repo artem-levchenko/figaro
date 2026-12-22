@@ -24,8 +24,8 @@ import cli_extras
 import comments_text
 import figaro
 import figaro_token
-from test_board import CAPS, boards, island, settle
-from test_bridge import make_client, run
+from test_board import CAPS, boards, handled, island, shows
+from test_bridge import make_client, run, until
 from test_exec import FakePlugin
 
 TOKEN = "figd_" + "x" * 30 + "a1c4"
@@ -60,6 +60,7 @@ class FakeFigma:
         self.monkeypatch = monkeypatch
         self.server = None
         self.gate = None      # an Event: the version history waits for it
+        self.at_gate = 0      # the version history requests that came
         self.got = []         # (method, path, JSON body) of every write
         self.write_status = None  # a write's answer instead of a 200, with Figma's message
         self.next_id = 2000
@@ -89,6 +90,7 @@ class FakeFigma:
         return web.json_response(body)
 
     async def versions(self, request):
+        self.at_gate += 1
         if self.gate:
             await self.gate.wait()
         return self.answer(request, {"versions": [], "pagination": {}})
@@ -133,9 +135,19 @@ def figma_of(p):
     return boards(p)[-1]["figma"]
 
 
+async def checks_over():
+    """Wait until no token check runs. A refused connection takes Windows about
+    two seconds, so the limit is generous."""
+    assert await until(lambda: all(t.done() for t in bridge_comments._tasks), 30)
+
+
 async def save(p, token=TOKEN, doc="doc:K1aaaaaaaaaaaaaaaaaaaa"):
+    """Press Save in a window, and wait until it shows how the check went."""
+    gen = bridge_comments.STATE["gen"]
     await window(p, type="figma-token", token=token, doc=doc)
-    await asyncio.sleep(0.4)
+    assert await until(lambda: bridge_comments.STATE["gen"] > gen), "the bridge didn't get the token"
+    await checks_over()
+    await shows(p)
 
 
 # ─── the token ────────────────────────────────────────────────────────────
@@ -214,11 +226,6 @@ def test_the_check_says_when_figma_doesnt_answer(monkeypatch):
         c = await make_client()
         async with FakePlugin(c, name="A", key=KEY, caps=CAPS) as p:
             await save(p)
-            # Windows tries a refused connection again for about two seconds before it gives up
-            for _ in range(100):
-                if figma_of(p)["check"] != "checking":
-                    break
-                await asyncio.sleep(0.1)
             assert figma_of(p) == {"token": None, "check": "error", "why": "network", "rejected": False}
         await c.close()
     run(go())
@@ -242,7 +249,8 @@ def test_a_token_that_is_no_token_never_goes_to_figma(monkeypatch):
             async with FakePlugin(c, name="A", key=KEY, caps=CAPS) as p:
                 for bad in ("", "   ", "two words", "x" * 600, "figd_" + chr(0x431), 42, None):
                     await window(p, type="figma-token", token=bad, doc="doc:K1aaaaaaaaaaaaaaaaaaaa")
-                await settle()
+                await handled(p)  # all seven are in
+                await checks_over()
                 assert fig.seen == [] and not bridge_comments.has_token()
             await c.close()
     run(go())
@@ -255,9 +263,10 @@ def test_remove_forgets_the_token_in_every_window(monkeypatch):
             async with FakePlugin(c, name="A", key=KEY, caps=CAPS) as a, \
                     FakePlugin(c, name="B", key="K2aaaaaaaaaaaaaaaaaaaa", caps=CAPS) as b:
                 await save(a)
+                await shows(b)
                 assert figma_of(b)["token"] == MASKED
                 await window(b, type="figma-token-remove")
-                await settle()
+                assert await until(lambda: figma_of(a)["token"] is None and figma_of(b)["token"] is None)
                 for p in (a, b):
                     assert figma_of(p)["token"] is None
                 assert not token_file().exists()
@@ -272,12 +281,12 @@ def test_remove_while_a_check_runs_wins_over_the_check(monkeypatch):
             c = await make_client()
             async with FakePlugin(c, name="A", key=KEY, caps=CAPS) as p:
                 await window(p, type="figma-token", token=TOKEN, doc="doc:" + KEY)
-                await settle()
-                assert figma_of(p)["check"] == "checking"
+                assert await until(lambda: fig.at_gate == 1 and figma_of(p)["check"] == "checking")
                 await window(p, type="figma-token-remove")
-                await settle()
+                assert await until(lambda: figma_of(p)["check"] is None)
                 gate.set()
-                await asyncio.sleep(0.4)
+                await checks_over()
+                await shows(p)
                 assert not bridge_comments.has_token() and not token_file().exists()
                 assert figma_of(p)["token"] is None and figma_of(p)["check"] is None
             await c.close()
@@ -292,7 +301,8 @@ def test_remove_handled_before_the_check_first_runs_still_wins(monkeypatch):
                 # nothing between the two yields, so the check's task hasn't run yet
                 await bridge_comments.window_message({"type": "figma-token", "token": TOKEN, "doc": "doc:" + KEY})
                 await bridge_comments.window_message({"type": "figma-token-remove"})
-                await asyncio.sleep(0.4)
+                await checks_over()
+                await shows(p)
                 assert not bridge_comments.has_token() and not token_file().exists()
                 assert figma_of(p)["token"] is None
             await c.close()
@@ -306,11 +316,12 @@ def test_a_newer_save_wins_over_a_check_that_started_before_it(monkeypatch):
             c = await make_client()
             async with FakePlugin(c, name="A", key=KEY, caps=CAPS) as p:
                 await window(p, type="figma-token", token="figd_first", doc="doc:" + KEY)
-                await settle()
+                assert await until(lambda: fig.at_gate == 1)
                 await window(p, type="figma-token", token=TOKEN, doc="doc:" + KEY)
-                await settle()
+                assert await until(lambda: fig.at_gate == 2)
                 gate.set()
-                await asyncio.sleep(0.4)
+                await checks_over()
+                await shows(p)
                 # the first one, which Figma refuses, must not leave an error over the second
                 assert figma_of(p) == {"token": MASKED, "check": None, "why": None, "rejected": False}
                 assert token_file().read_text(encoding="utf-8") == TOKEN
@@ -416,11 +427,13 @@ def test_without_a_token_the_designer_is_asked_on_the_files_island(monkeypatch):
                 assert r.status == 403 and body["needs_token"] and body["asked"] and not body["declined"]
                 assert "designer was asked in the Figaro window" in body["error"]
                 assert "again" in body["error"] and "without the comments" in body["error"]
-                await settle()
+                await shows(p)
+                await shows(q)
                 assert island(p, "Draft")["ask"] == {"agent": "designer"}
                 assert island(q, "Other")["ask"] is None
                 # a token comes: the ask is gone, and the next call works
                 await save(q, doc="doc:K2aaaaaaaaaaaaaaaaaaaa")
+                await shows(p)
                 assert island(p, "Draft")["ask"] is None
                 r = await comments_of(c, target="Draft", agent="designer")
                 assert r.status == 200
@@ -436,16 +449,19 @@ def test_not_now_stops_the_asking_until_the_bridge_restarts(monkeypatch):
                     FakePlugin(c, name="Other", key="K2aaaaaaaaaaaaaaaaaaaa", caps=CAPS) as q:
                 await comments_of(c, target="Draft", agent="designer")
                 await comments_of(c, target="Other", agent="writer")
-                await settle()
+                await shows(p)
+                await shows(q)
                 assert island(p, "Draft")["ask"] and island(q, "Other")["ask"]
                 await window(p, type="ask-hide", doc="doc:K1aaaaaaaaaaaaaaaaaaaa")
-                await settle()
+                assert await until(lambda: island(p, "Draft")["ask"] is None)
+                await shows(q)
                 assert island(p, "Draft")["ask"] is None and island(q, "Other")["ask"] == {"agent": "writer"}
                 r = await comments_of(c, target="Draft", agent="designer")
                 body = await r.json()
                 assert r.status == 403 and body["declined"] and not body["asked"]
                 assert "chose not to add a Figma token" in body["error"] and "without" in body["error"]
-                await settle()
+                await shows(p)
+                await shows(q)
                 assert island(p, "Draft")["ask"] is None  # not asked again
                 assert island(q, "Other")["ask"] == {"agent": "writer"}  # another file is
             await c.close()
@@ -466,7 +482,7 @@ def test_a_file_that_isnt_open_cant_be_asked(monkeypatch):
             body = await r.json()
             assert r.status == 403 and body["needs_token"] and body["asked"] is False
             assert "isn't open with Figaro" in body["error"] and "Figaro window" in body["error"]
-            await settle()
+            await shows(p)
             assert island(p, "Other")["ask"] is None
         await c.close()
     run(go())
@@ -477,11 +493,11 @@ def test_the_ask_goes_after_a_while(monkeypatch):
         c = await make_client()
         async with FakePlugin(c, name="Draft", key=KEY, caps=CAPS) as p:
             await comments_of(c, target="Draft", agent="designer")
-            await settle()
+            await shows(p)
             assert island(p, "Draft")["ask"]
             monkeypatch.setattr(bridge_comments, "ASK_FOR", 0)
             await bridge_board.send()
-            await asyncio.sleep(0.1)
+            await shows(p)
             assert island(p, "Draft")["ask"] is None
         await c.close()
     run(go())
@@ -721,8 +737,7 @@ def test_a_file_key_from_the_plugin_that_is_not_a_key_never_goes_to_figma(monkey
                     r = await comments_of(c, target="Draft")
                     assert r.status == 409 and "isn't one" in (await r.json())["error"]
                     bridge_comments.STATE["token"] = None
-                    await window(p, type="figma-token", token=TOKEN, doc="doc:" + str(bad))
-                    await settle()
+                    await save(p, doc="doc:" + str(bad))
                     assert figma_of(p)["check"] == "error" and figma_of(p)["why"] == "open"
             assert fig.seen == []
             await c.close()
@@ -739,7 +754,7 @@ def test_a_saved_token_figma_refuses_shows_as_rejected_and_asks_again(monkeypatc
                 fig.token = "figd_changed"
                 r = await comments_of(c, target="Draft", agent="designer")
                 assert r.status == 403 and (await r.json())["token_rejected"] is True
-                await settle()
+                await shows(p)
                 assert figma_of(p)["rejected"] is True and figma_of(p)["token"] == MASKED
                 assert island(p, "Draft")["ask"] == {"agent": "designer"}
                 assert TOKEN not in json.dumps(p.received[-1])
@@ -760,8 +775,7 @@ def test_remove_clears_a_rejected_token(monkeypatch):
                 fig.token = "figd_changed"
                 await comments_of(c, target="Draft")
                 await window(p, type="figma-token-remove")
-                await settle()
-                assert figma_of(p) == {"token": None, "check": None, "why": None, "rejected": False}
+                assert await until(lambda: figma_of(p) == {"token": None, "check": None, "why": None, "rejected": False})
             await c.close()
     run(go())
 
@@ -775,7 +789,7 @@ def test_a_403_on_the_comments_is_not_a_refused_token(monkeypatch):
                 fig.status = 403  # a scope the token lacks, or a file its account can't open
                 r = await comments_of(c, target="Draft", agent="designer")
                 assert r.status == 403 and "scopes" in (await r.json())["error"]
-                await settle()
+                await shows(p)
                 assert figma_of(p)["rejected"] is False and figma_of(p)["token"] == MASKED
                 assert island(p, "Draft")["ask"] is None
             await c.close()
@@ -847,7 +861,7 @@ def test_with_the_switch_off_a_comment_goes_as_written(monkeypatch):
                 await save(p)
                 assert boards(p)[-1]["settings"]["sign"] is True  # on, until it is switched
                 await window(p, type="set", name="sign", on=False)
-                await settle()
+                assert await until(lambda: boards(p)[-1]["settings"]["sign"] is False)
                 assert boards(p)[-1]["settings"]["sign"] is False
                 body = await (await comment(c, target="Draft", message="Fix the label", node="4:21")).json()
                 assert body["message"] == "Fix the label" and body["signed"] is False
@@ -908,7 +922,7 @@ def test_a_token_that_can_only_read_is_told_what_it_needs(monkeypatch):
                 body = await r.json()
                 assert r.status == 403 and "file_comments:write" in body["error"] and body["token_rejected"] is False
                 assert body["needs_write"] is True
-                await settle()
+                await shows(p)
                 assert figma_of(p)["rejected"] is False and island(p, "Draft")["ask"] is None
                 assert not posted_file().exists()
             await c.close()
@@ -944,13 +958,13 @@ def test_a_refused_token_on_a_write_asks_for_one_that_posts(monkeypatch):
                 r = await comment(c, target="Draft", agent="writer", message="Fix", node="4:21")
                 body = await r.json()
                 assert r.status == 403 and body["needs_token"] and "figaro comment`" in body["error"]
-                await settle()
+                await shows(p)
                 assert island(p, "Draft")["ask"] == {"agent": "writer", "what": "write"}
                 await save(p)
                 fig.token = "figd_changed"  # Figma stops taking the saved one
                 r = await comment(c, target="Draft", agent="writer", message="Fix", node="4:21")
                 assert r.status == 403 and (await r.json())["token_rejected"] is True
-                await settle()
+                await shows(p)
                 assert figma_of(p)["rejected"] is True
                 assert island(p, "Draft")["ask"] == {"agent": "writer", "what": "write"}
             await c.close()

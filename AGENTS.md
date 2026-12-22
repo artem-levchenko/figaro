@@ -41,6 +41,7 @@ and import it from there, and copy it again after every update.
 ```sh
 python3 -m venv venv && venv/bin/pip install -r requirements-dev.txt   # once after cloning
 venv/bin/python -m pytest -q             # bridge, board, update, CLI, queue, fuzz, stress; no Figma needed
+venv/bin/python -m pytest -q -n 4 --dist loadgroup   # the same on four workers, in about a quarter of the time
 /usr/bin/python3 -m venv /tmp/figaro-py39 && /tmp/figaro-py39/bin/pip install -q -r requirements-dev.txt
 /tmp/figaro-py39/bin/python -m pytest -q # the same on macOS's own python3 (3.9), the oldest we support
 node tests/helpers.test.js               # pure helpers of plugin/code.js on a stub of Figma
@@ -67,6 +68,11 @@ bash start-bridge.sh                     # (re)start the bridge in the backgroun
 bash start-bridge.sh --stop              # stop it
 figaro reload -T "<link>"                # load a changed plugin/ into the running plugin, no re-run by hand
 ```
+
+Tests run in parallel too, on a busy machine: a test waits for the state (`until`, `shows`, a fake plugin that
+answers when the test lets it), not for a fixed pause or under a tight time limit; it takes a free port and a
+folder of its own, writes nothing in the checkout, and leaves no process or file behind. `--dist loadgroup`
+keeps the tests that share the checkout's venv (`xdist_group("venv")`) on one worker.
 
 On Windows, in PowerShell:
 

@@ -11,6 +11,9 @@ tiny JSON commands instead of JavaScript:
     {"op": "error"}                throw
     {"op": "never"}                never answer (the plugin hung)
 
+With "held": true a script also waits for the test to release its document, so
+a test can look at the bridge while the script is certainly still running.
+
     pytest tests/test_stress.py
 """
 import asyncio
@@ -21,7 +24,7 @@ import aiohttp
 import pytest
 
 import bridge
-from test_bridge import make_client, run
+from test_bridge import make_client, quiet, run, taken, until
 
 
 class Document:
@@ -31,6 +34,7 @@ class Document:
         self.counter = 0
         self.running = 0
         self.max_running = 0   # most execs ever in flight at once in this document
+        self.release = asyncio.Event()  # lets the "held" scripts go on
 
 
 class SandboxPlugin:
@@ -43,6 +47,7 @@ class SandboxPlugin:
         self.d = document or Document()
         self.ran = []          # agent tags, in the order their scripts started
         self.scripts = set()   # running script tasks: a closing tab kills them
+        self.pinged = False    # the bridge asked whether this window is alive
 
     counter = property(lambda self: self.d.counter)
     max_running = property(lambda self: self.d.max_running)
@@ -50,12 +55,18 @@ class SandboxPlugin:
     pong_after = 0         # seconds: a window busy with a script answers a ping late
 
     async def __aenter__(self):
+        before = taken(self.name, self.doc)
+        await self.connect()
+        assert await until(lambda: taken(self.name, self.doc) - before), "the hello wasn't taken"
+        return self
+
+    async def connect(self):
+        """Open the socket and say hello, without waiting for the bridge to take
+        it: it pings the file's other windows first."""
         self.ws = await self.client.ws_connect(
             "/plugin", headers={"Origin": "null"}, max_msg_size=32 * 1024 * 1024)
         await self.ws.send_str(json.dumps({"type": "hello", "name": self.name, "docSig": self.doc}))
         self._pump_task = asyncio.create_task(self._pump())
-        await asyncio.sleep(0.05)
-        return self
 
     async def __aexit__(self, *exc):
         self._pump_task.cancel()
@@ -71,6 +82,7 @@ class SandboxPlugin:
                 continue
             m = json.loads(msg.data)
             if m.get("type") == "ping":
+                self.pinged = True
                 if self.pong_after:
                     asyncio.create_task(self._pong_late())
                 else:
@@ -92,6 +104,8 @@ class SandboxPlugin:
         self.ran.append(cmd.get("tag"))
         try:
             op = cmd["op"]
+            if cmd.get("held"):
+                await d.release.wait()
             if op == "never":
                 await asyncio.Event().wait()
             if op == "rmw":
@@ -118,6 +132,8 @@ def call(c, cmd, **body):
 
 async def assert_file_is_free(c, target):
     """No leaked lock, no ghost entries: the next exec goes straight through."""
+    # a script whose caller left may still be running: it ends by itself
+    assert await until(quiet, 10), (bridge.PENDING, bridge.ABANDONED, bridge.QUEUE)
     r = await call(c, {"op": "rmw", "pause": 0}, target=target, queue_timeout=0.5)
     assert r.status == 200, await r.text()
     assert (await r.json())["queued_ms"] < 200
@@ -167,17 +183,18 @@ def test_many_agents_many_files():
         plugins = [SandboxPlugin(c, f"File{i}", f"docfile{i}x") for i in range(4)]
         for p in plugins:
             await p.__aenter__()
-        loop = asyncio.get_running_loop()
-        t0 = loop.time()
-        jobs = [call(c, {"op": "rmw", "pause": 0.02}, target=f"File{i}", agent=f"a{i}-{j}")
+        jobs = [call(c, {"op": "rmw", "pause": 0.02, "held": True}, target=f"File{i}", agent=f"a{i}-{j}")
                 for j in range(15) for i in range(4)]
         random.shuffle(jobs)
+        jobs = [asyncio.create_task(job) for job in jobs]
+        # every file has a script running at the same time, none waits for another file
+        assert await until(lambda: all(p.running for p in plugins), 20), [p.running for p in plugins]
+        for p in plugins:
+            p.d.release.set()
         rs = await asyncio.gather(*jobs)
-        elapsed = loop.time() - t0
         assert all(r.status == 200 for r in rs)
         assert [p.counter for p in plugins] == [15] * 4
         assert all(p.max_running == 1 for p in plugins)
-        assert elapsed < 15 * 0.02 * 2.5, f"files waited on each other ({elapsed:.2f}s)"
         for p in plugins:
             await p.__aexit__()
         await c.close()
@@ -188,10 +205,12 @@ def test_queue_is_first_come_first_served():
     async def go():
         c = await make_client()
         async with SandboxPlugin(c, "A", "docAAAAAA") as p:
+            waiting = lambda: [len(q["waiting"]) for q in bridge.QUEUE.values()]  # noqa: E731
             jobs = []
             for i in range(10):
-                jobs.append(asyncio.create_task(call(c, {"op": "sleep", "s": 0.03, "tag": i})))
-                await asyncio.sleep(0.01)
+                jobs.append(asyncio.create_task(call(c, {"op": "sleep", "s": 0.03, "tag": i, "held": True})))
+                assert await until(lambda: p.ran and waiting() == [i]), (p.ran, waiting())
+            p.d.release.set()
             await asyncio.gather(*jobs)
             assert p.ran == list(range(10))
         await c.close()
@@ -226,7 +245,7 @@ def test_chaos_mix_leaves_no_leaked_lock():
                     asyncio.get_running_loop().call_later(rng.uniform(0.01, 0.1), task.cancel)
                 tasks.append(task)
             results = await asyncio.gather(*tasks, return_exceptions=True)
-            await asyncio.sleep(0.3)
+            assert await until(quiet, 10)  # the scripts of callers who hung up end
 
             ok_writes = 0
             for kind, res in zip(kinds, results):
@@ -255,9 +274,10 @@ def test_plugin_dies_mid_queue():
         c = await make_client()
         p = SandboxPlugin(c, "A", "docAAAAAA")
         await p.__aenter__()
-        jobs = [asyncio.create_task(call(c, {"op": "sleep", "s": 0.3}, timeout=5))
+        jobs = [asyncio.create_task(call(c, {"op": "sleep", "s": 0, "held": True}, timeout=5))
                 for _ in range(6)]
-        await asyncio.sleep(0.1)
+        waiting = lambda: [len(q["waiting"]) for q in bridge.QUEUE.values()]  # noqa: E731
+        assert await until(lambda: p.running == 1 and waiting() == [5]), (p.running, waiting())
         await p.__aexit__()
         rs = await asyncio.wait_for(asyncio.gather(*jobs), timeout=8)
         assert all(r.status != 200 for r in rs[1:])
@@ -300,7 +320,7 @@ def test_reconnect_storm_keeps_one_queue():
         writers = [asyncio.create_task(call(c, {"op": "rmw", "pause": 0.01},
                                             target=conns[i % 3] if i % 2 else "docAAAAAA"))
                    for i in range(30)]
-        await asyncio.sleep(0.1)
+        assert await until(lambda: doc.running)
         await tabs[0].__aexit__()                         # a tab closes mid-run
         extra = SandboxPlugin(c, "A", "docAAAAAA", doc)   # a new one opens
         await extra.__aenter__()
@@ -429,7 +449,7 @@ def test_orphan_log_lines_do_not_lift_the_interlock():
         c = await make_client()
         ws = await c.ws_connect("/plugin", headers={"Origin": "null"})
         await ws.send_str(json.dumps({"type": "hello", "name": "A", "docSig": "docAAAAAA"}))
-        await asyncio.sleep(0.05)
+        assert await until(lambda: taken("A", "docAAAAAA"))
         task = asyncio.create_task(call(c, {"op": "x"}, timeout=0.2))
         msg = json.loads((await ws.receive()).data)
         while msg.get("type") != "exec":
@@ -441,8 +461,7 @@ def test_orphan_log_lines_do_not_lift_the_interlock():
         r = await call(c, {"op": "rmw"}, timeout=1)
         assert r.status == 409, "a log line from a running orphan lifted the interlock"
         await ws.send_str(json.dumps({"type": "result", "id": rid, "value": "done"}))
-        await asyncio.sleep(0.05)
-        assert bridge.ABANDONED == {}
+        assert await until(lambda: bridge.ABANDONED == {}), bridge.ABANDONED
         await ws.close()
         await c.close()
     run(go())
@@ -458,15 +477,14 @@ def test_reply_racing_the_timeout_lifts_the_interlock():
         c = await make_client()
         ws = await c.ws_connect("/plugin", headers={"Origin": "null"})
         await ws.send_str(json.dumps({"type": "hello", "name": "A", "docSig": "docAAAAAA"}))
-        await asyncio.sleep(0.05)
+        assert await until(lambda: taken("A", "docAAAAAA"))
         conn = next(iter(bridge.PLUGINS))
         fut = asyncio.get_running_loop().create_future()
         fut.cancel()                                   # wait_for gave up on it
         bridge.PENDING["rid-race"] = {"future": fut, "logs": [], "t0": 0, "conn": conn}
         bridge.ABANDONED["rid-race"] = {"conn": conn, "t0": 0, "timeout": 1}
         await ws.send_str(json.dumps({"type": "error", "id": "rid-race", "text": "aborted"}))
-        await asyncio.sleep(0.05)
-        assert bridge.ABANDONED == {}, "finished script left the file interlocked"
+        assert await until(lambda: bridge.ABANDONED == {}), "finished script left the file interlocked"
         bridge.PENDING.clear()
         await ws.close()
         await c.close()
@@ -482,13 +500,13 @@ def test_reply_landing_between_timeout_and_abandon_does_not_interlock():
         c = await make_client()
         ws = await c.ws_connect("/plugin", headers={"Origin": "null"})
         await ws.send_str(json.dumps({"type": "hello", "name": "A", "docSig": "docAAAAAA"}))
-        await asyncio.sleep(0.05)
+        assert await until(lambda: taken("A", "docAAAAAA"))
         conn = next(iter(bridge.PLUGINS))
         fut = asyncio.get_running_loop().create_future()
         fut.cancel()
         bridge.PENDING["rid-race2"] = {"future": fut, "logs": [], "t0": 0, "conn": conn}
         await ws.send_str(json.dumps({"type": "error", "id": "rid-race2", "text": "aborted"}))
-        await asyncio.sleep(0.05)                       # reply processed first...
+        assert await until(lambda: bridge.PENDING["rid-race2"].get("finished"))  # reply processed first...
         bridge._abandon("rid-race2", conn, 1, bridge.PLUGINS[conn]["ws"])  # ...then abandon
         assert bridge.ABANDONED == {}, "finished script left the file interlocked"
         bridge.PENDING.clear()
@@ -505,15 +523,14 @@ def test_caller_hanging_up_mid_run_keeps_the_file_interlocked():
     async def go():
         c = await make_client()
         async with SandboxPlugin(c, "A", "docAAAAAA") as p:
-            first = asyncio.create_task(call(c, {"op": "sleep", "s": 0.5}, timeout=5))
-            await asyncio.sleep(0.1)                 # the script is running now
+            first = asyncio.create_task(call(c, {"op": "sleep", "s": 0, "held": True}, timeout=5))
+            assert await until(lambda: p.running)    # the script is running now
             first.cancel()
             await asyncio.gather(first, return_exceptions=True)
-            await asyncio.sleep(0.05)
             r = await call(c, {"op": "rmw", "pause": 0}, timeout=2, queue_timeout=0.2)
             assert r.status in (409, 503), "next caller got in while the script still ran"
             assert p.max_running == 1
-            await asyncio.sleep(0.6)                 # the orphan finishes...
+            p.d.release.set()                        # the orphan finishes...
             await assert_file_is_free(c, "A")        # ...and the file frees itself
         await c.close()
     run(go())
@@ -529,8 +546,8 @@ def test_interlock_covers_every_tab_of_the_document():
         async with SandboxPlugin(c, "A", "docAAAAAA", doc) as tab1, \
                    SandboxPlugin(c, "A", "docAAAAAA", doc) as tab2:
             conns = [f["conn"] for f in (await (await c.get("/targets")).json())["files"]]
-            # past the timeout and the second the bridge waits on for a stuck call
-            r = await call(c, {"op": "sleep", "s": 1.6}, target=conns[0], timeout=0.2)
+            # still running past the timeout and the second the bridge waits on for a stuck call
+            r = await call(c, {"op": "sleep", "s": 0, "held": True}, target=conns[0], timeout=0.2)
             assert r.status == 504
             r = await call(c, {"op": "rmw", "pause": 0}, target=conns[1], timeout=1)
             assert r.status == 409, "the other tab let a writer in beside the orphan"
@@ -555,15 +572,22 @@ def test_a_window_with_a_script_is_never_dropped(script_first):
         first.pong_after = bridge.SLOT_PROBE_TIMEOUT + 0.5
         await first.__aenter__()
         second = SandboxPlugin(c, "F", "docFFFFFF", doc)
+        long = {"op": "sleep", "s": 0, "tag": "long", "held": True}
+        others = taken("F", "docFFFFFF")
         if script_first:
-            script = asyncio.create_task(call(c, {"op": "sleep", "s": 2, "tag": "long"}, target="F"))
-            await asyncio.sleep(0.2)
-            await second.__aenter__()
+            script = asyncio.create_task(call(c, long, target="F"))
+            assert await until(lambda: first.running)
+            await second.connect()
         else:
-            await second.__aenter__()   # the bridge pings the first window now
-            script = asyncio.create_task(call(c, {"op": "sleep", "s": 2, "tag": "long"}, target="F"))
-        await asyncio.sleep(bridge.SLOT_PROBE_TIMEOUT + 0.3)   # past the ping's second
-        r = await call(c, {"op": "sleep", "s": 0.01, "tag": "next"}, target="F")
+            await second.connect()
+            assert await until(lambda: first.pinged)   # the bridge pings the first window now
+            script = asyncio.create_task(call(c, long, target="F"))
+        # the bridge has made up its mind about the first window: past the ping's second
+        assert await until(lambda: taken("F", "docFFFFFF") - others, bridge.SLOT_PROBE_TIMEOUT + 5)
+        following = asyncio.create_task(call(c, {"op": "sleep", "s": 0.01, "tag": "next"}, target="F"))
+        assert await until(lambda: [len(q["waiting"]) for q in bridge.QUEUE.values()] == [1])
+        doc.release.set()
+        r = await following
         assert r.status == 200, await r.text()
         r = await script
         assert r.status == 200, await r.text()

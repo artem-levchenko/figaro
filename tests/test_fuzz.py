@@ -22,7 +22,7 @@ import aiohttp
 import pytest
 
 import bridge
-from test_bridge import make_client, run
+from test_bridge import make_client, quiet, run, taken, until
 from test_stress import Document, SandboxPlugin, call
 
 SEEDS = int(os.environ.get("FIGARO_FUZZ_SEEDS", "40"))
@@ -39,7 +39,8 @@ async def scenario(seed):
 
     async def open_tab(doc_id):
         p = SandboxPlugin(c, f"File-{doc_id}", doc_id, docs[doc_id])
-        await p.__aenter__()
+        await p.connect()
+        await asyncio.sleep(0.05)  # part of the random schedule: nothing here relies on it
         plugins.append(p)
 
     for doc_id in docs:
@@ -72,7 +73,10 @@ async def scenario(seed):
         if not any(p.doc == doc_id for p in plugins):
             await open_tab(doc_id)
     await asyncio.wait_for(asyncio.gather(*inflight, return_exceptions=True), timeout=20)
-    await asyncio.sleep(0.2)
+    # the bridge has taken every open tab, and the scripts of callers who left have ended
+    assert await until(lambda: all(i.get("hello") for i in bridge.PLUGINS.values()), 30), \
+        f"seed {seed}: a tab's hello wasn't taken"
+    assert await until(quiet, 10), f"seed {seed}: {bridge.PENDING} {bridge.ABANDONED} {bridge.QUEUE}"
 
     for doc_id, d in docs.items():
         assert d.max_running <= 1, f"seed {seed}: two scripts ran at once in {doc_id}"
@@ -140,7 +144,7 @@ def test_duplicate_and_late_results_are_ignored():
         c = await make_client()
         ws = await c.ws_connect("/plugin", headers={"Origin": "null"})
         await ws.send_str(json.dumps({"type": "hello", "name": "A", "docSig": "docAAAAAA"}))
-        await asyncio.sleep(0.05)
+        assert await until(lambda: taken("A", "docAAAAAA"))
         task = asyncio.create_task(call(c, {"op": "x"}, timeout=2))
         msg = json.loads((await ws.receive()).data)
         while msg.get("type") != "exec":
@@ -239,7 +243,7 @@ def test_thousands_of_execs_leave_no_residue():
                     t.cancel()
                 tasks.append(t)
             await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.sleep(0.2)
+        assert await until(quiet, 10)  # the scripts of callers who hung up end
         assert bridge.PENDING == {}
         assert bridge.ABANDONED == {}
         assert len(bridge.LOCKS) <= 3 and len(bridge.QUEUE) <= 3

@@ -6,12 +6,47 @@ import asyncio
 import json
 
 import bridge
-from test_bridge import FakePlugin, make_client, run
+from test_bridge import FakePlugin, hello, make_client, run, until
 
 
-async def hello(plugin, name, sig):
-    await plugin.ws.send_str(json.dumps({"type": "hello", "name": name, "docSig": sig}))
-    await asyncio.sleep(0.05)
+class Clock:
+    """The bridge's `time`, moved by hand: how long a script waited is then exact."""
+
+    def __init__(self):
+        self.now = 1_000_000.0
+
+    def time(self):
+        return self.now
+
+
+class GatedPlugin(FakePlugin):
+    """Holds each exec until the test releases it."""
+
+    def __init__(self, client):
+        super().__init__(client)
+        self.open = []  # (id, code) of the scripts it has and hasn't answered
+        self.most_open = 0
+
+    async def _pump(self):
+        async for msg in self.ws:
+            m = json.loads(msg.data)
+            self.received.append(m)
+            if m.get("type") == "ping":
+                await self.ws.send_str(json.dumps({"type": "pong"}))
+            elif m.get("type") == "exec":
+                self.seen_codes.append(m["code"])
+                self.open.append((m["id"], m["code"]))
+                self.most_open = max(self.most_open, len(self.open))
+
+    async def release(self):
+        rid, code = self.open.pop(0)
+        await self.ws.send_str(json.dumps({"type": "result", "id": rid, "text": code}))
+
+
+def queue_of(sig):
+    """(who runs, who waits) in the file's queue."""
+    q = bridge.QUEUE.get("doc:" + sig) or {"running": None, "waiting": []}
+    return q["running"] and q["running"]["agent"], [w["agent"] for w in q["waiting"]]
 
 
 class SlowPlugin(FakePlugin):
@@ -25,7 +60,9 @@ class SlowPlugin(FakePlugin):
         async for msg in self.ws:
             m = json.loads(msg.data)
             self.received.append(m)
-            if m.get("type") == "exec":
+            if m.get("type") == "ping":  # a real window answers, and so stays
+                await self.ws.send_str(json.dumps({"type": "pong"}))
+            elif m.get("type") == "exec":
                 self.seen_codes.append(m["code"])
                 asyncio.create_task(self._answer(m["id"], m["code"]))
 
@@ -39,18 +76,25 @@ def post(c, **body):
     return c.post("/exec", json=body)
 
 
-def test_writers_on_one_file_run_one_after_another():
+def test_writers_on_one_file_run_one_after_another(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(bridge, "time", clock)
+
     async def go():
         c = await make_client()
-        async with SlowPlugin(c, 0.3) as p:
+        async with GatedPlugin(c) as p:
             await hello(p, "A", "doc-a")
-            t0 = asyncio.get_running_loop().time()
-            rs = await asyncio.gather(*(post(c, code=f"w{i}", agent=f"agent{i}") for i in range(3)))
-            elapsed = asyncio.get_running_loop().time() - t0
+            jobs = [asyncio.create_task(post(c, code=f"w{i}", agent=f"agent{i}")) for i in range(3)]
+            assert await until(lambda: p.open and len(queue_of("doc-a")[1]) == 2), queue_of("doc-a")
+            for n in (1, 2, 3):
+                assert await until(lambda: len(p.seen_codes) == n and p.open)
+                clock.now += 0.3  # the script runs
+                await p.release()
+            rs = await asyncio.gather(*jobs)
             assert [r.status for r in rs] == [200, 200, 200]
-            assert elapsed >= 0.85, "writes overlapped instead of queueing"
+            assert p.most_open == 1, "writes overlapped instead of queueing"
             waited = sorted([(await r.json())["queued_ms"] for r in rs])
-            assert waited[0] < 100 and waited[-1] >= 500
+            assert [round(w, -1) for w in waited] == [0, 300, 600]
         await c.close()
     run(go())
 
@@ -58,13 +102,16 @@ def test_writers_on_one_file_run_one_after_another():
 def test_different_files_do_not_wait_for_each_other():
     async def go():
         c = await make_client()
-        async with SlowPlugin(c, 0.4) as a, SlowPlugin(c, 0.4) as b:
+        async with GatedPlugin(c) as a, GatedPlugin(c) as b:
             await hello(a, "A", "doc-a")
             await hello(b, "B", "doc-b")
-            t0 = asyncio.get_running_loop().time()
-            rs = await asyncio.gather(post(c, code="x", target="A"), post(c, code="y", target="B"))
+            jobs = [asyncio.create_task(post(c, code=code, target=name))
+                    for code, name in (("x", "A"), ("y", "B"))]
+            assert await until(lambda: a.open and b.open), "one file waited for the other"
+            await a.release()
+            await b.release()
+            rs = await asyncio.gather(*jobs)
             assert [r.status for r in rs] == [200, 200]
-            assert asyncio.get_running_loop().time() - t0 < 0.7
             assert a.seen_codes == ["x"] and b.seen_codes == ["y"]
         await c.close()
     run(go())
@@ -75,14 +122,15 @@ def test_busy_file_gives_up_without_running():
     and its script is never sent — so retrying it is safe."""
     async def go():
         c = await make_client()
-        async with SlowPlugin(c, 0.8) as p:
+        async with GatedPlugin(c) as p:
             await hello(p, "A", "doc-a")
             first = asyncio.create_task(post(c, code="long", agent="designer"))
-            await asyncio.sleep(0.1)
+            assert await until(lambda: p.open)  # the designer has the file
             r = await post(c, code="impatient", agent="copywriter", queue_timeout=0.2)
             body = await r.json()
             assert r.status == 503 and "file busy" in body["error"]
             assert body["busy"]["running"] == "designer"
+            await p.release()
             assert (await first).status == 200
             assert p.seen_codes == ["long"], "the impatient script must not run"
         await c.close()
@@ -134,15 +182,18 @@ def test_same_named_files_are_reachable_by_conn_id():
 def test_status_shows_who_is_running_and_waiting():
     async def go():
         c = await make_client()
-        async with SlowPlugin(c, 0.5) as p:
+        async with GatedPlugin(c) as p:
             await hello(p, "A", "doc-a")
             jobs = [asyncio.create_task(post(c, code="1", agent="designer"))]
-            await asyncio.sleep(0.1)  # let the designer take the file first
+            assert await until(lambda: p.open)  # the designer takes the file first
             jobs.append(asyncio.create_task(post(c, code="2", agent="copywriter")))
-            await asyncio.sleep(0.1)
+            assert await until(lambda: queue_of("doc-a")[1] == ["copywriter"])
             q = (await (await c.get("/status")).json())["files"][0]["queue"]
             assert q["running"]["agent"] == "designer"
             assert q["waiting"] == ["copywriter"]
+            await p.release()
+            assert await until(lambda: p.open)
+            await p.release()
             await asyncio.gather(*jobs)
             q = (await (await c.get("/status")).json())["files"][0]["queue"]
             assert q == {"running": None, "waiting": []}

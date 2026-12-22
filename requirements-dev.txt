@@ -1,2 +1,4 @@
 -r requirements.txt
 pytest>=8
+# `pytest -n 4` (AGENTS.md, Commands); 3.8 is the last one for Python 3.9
+pytest-xdist>=3.8
