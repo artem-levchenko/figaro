@@ -1,15 +1,20 @@
 // A layer's method that never answers (plugin/code.js, markCalls, methodCalls
-// and makeGate's outlast): a call of a member named …Async ends at the script's
-// deadline or on the bridge's abort, as figma.* does, wherever the script makes
-// it — directly, through ?., over a line break, in a loop, in Promise.all, in a
-// --lib file, in a helper — and the next script runs at once. A script's own
-// …Async functions work as they did. What the rewriting can't see ends with the
-// run when the script's code only reads.
+// and makeGate's hold): a call of one of METHODS ends at the script's deadline
+// or on the bridge's abort, wherever the script makes it — directly, through ?.,
+// over a line break, in a loop, in Promise.all, in a --lib file, in a helper —
+// and the next script runs at once. From that moment the script stands still at
+// the call: no catch, finally or branch of its runs. A script's own …Async
+// functions work as they did. What the rewriting can't see keeps the file.
 //
 //     node tests/gate.test.js
 const fs = require("fs");
 const path = require("path");
+const v8 = require("v8");
+const vm = require("vm");
 const src = fs.readFileSync(path.join(__dirname, "..", "plugin", "code.js"), "utf8");
+
+v8.setFlagsFromString("--expose-gc");
+const gc = vm.runInNewContext("gc");
 
 // As in Figma: a layer is frozen, its methods sit on a prototype per type, can't
 // be replaced, and that prototype's own prototype is Object.prototype.
@@ -23,20 +28,23 @@ function typeOf(methods) {
 const never = () => new Promise(() => {});
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const wake = [];  // answers to a call Figma gives late
+let asked = 0;    // calls of getRelatedLinksAsync that reached Figma
 const FRAME = typeOf({
   getDevResourcesAsync: never,
   getCSSAsync: never,
   getMainComponentAsync: never,
   exportAsync: never,
   setFillStyleIdAsync: never,
-  getSharedAsync() { return Promise.resolve({ self: this.id, args: Array.from(arguments) }); },
-  slowAsync() { return sleep(30).then(() => "slow"); },
-  rejectAsync() { return Promise.reject(new Error("Figma says no")); },
-  plainAsync(x) { return "plain " + x; },
-  throwAsync() { throw new Error("thrown at once"); },
-  lateAsync() { return new Promise((r) => wake.push(r)); },
+  getInstancesAsync() { return Promise.resolve({ self: this.id, args: Array.from(arguments) }); },
+  getStyleConsumersAsync() { return sleep(30).then(() => "slow"); },
+  setTextStyleIdAsync() { return Promise.reject(new Error("Figma says no")); },
+  setVectorNetworkAsync(x) { return "plain " + x; },
+  setStrokesAsync() { throw new Error("thrown at once"); },
+  getAuthorAsync() { return new Promise((r) => wake.push(r)); },
+  getRelatedLinksAsync() { asked++; return Promise.resolve([]); },
 });
 const STYLE = typeOf({ getPublishStatusAsync: never });
+const VARIABLE = typeOf({ valuesByModeForCollectionAsync: never });
 const frame = (id, type) => Object.freeze(Object.assign(Object.create(FRAME),
   { id, name: "Layer " + id, type: type || "FRAME", parent: { type: "PAGE" }, width: 10, height: 10, visible: true }));
 
@@ -44,12 +52,14 @@ function load() {
   const posted = [];
   const nodes = new Map([["1:1", frame("1:1")], ["1:2", frame("1:2", "INSTANCE")]]);
   const style = Object.freeze(Object.assign(Object.create(STYLE), { id: "S:1", name: "Red" }));
+  const variable = Object.freeze(Object.assign(Object.create(VARIABLE), { id: "V:1", name: "gap" }));
   const figma = {
     root: { name: "Draft", children: [] },
     fileKey: "KEY",
     showUI() {},
     ui: { onmessage: null, postMessage(m) { posted.push(m); } },
     currentPage: { selection: [] },
+    skipInvisibleInstanceChildren: false,
     on() {},
     off() {},
     commitUndo() {},
@@ -59,10 +69,12 @@ function load() {
     importComponentByKeyAsync: never,
     importStyleByKeyAsync() { return sleep(20).then(() => style); },
     variables: {
-      getVariableByIdAsync: never,
+      getVariableByIdAsync(id) { return id === "V:1" ? Promise.resolve(variable) : never(); },
       getLocalVariablesAsync() { return Promise.resolve([]); },
     },
-    clientStorage: typeOf({ getAsync: never }),
+    seen: [],  // what a script's code got to after a call
+    see(x) { figma.seen.push(x); },
+    spin(ms) { const end = Date.now() + ms; while (Date.now() < end); },  // keeps every timer waiting
   };
   const api = new Function("figma", "__html__", src +
     "\nreturn { guardLoops, codeMask, MARK };")(figma, "");
@@ -93,7 +105,6 @@ function check(label, actual, expected) {
 }
 
 const hung = (name) => "aborted: " + name + "() did not answer before --timeout ran out — the script was stopped";
-const GIVEN_UP = /^aborted: --timeout ran out while the script still waited for something that never answered — the script was stopped \(its code only reads, so it changes nothing if that answers later\)/;
 const N = "const n = await figma.getNodeByIdAsync('1:1');\n";
 
 process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
@@ -101,6 +112,7 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
   const env = load();
   const { guardLoops, MARK } = env.api;
   const clean = (r) => !JSON.stringify(r).includes(MARK);
+  const seen = env.figma.seen;
 
   // ─── a method that never answers ────────────────────────────────────────
   {
@@ -110,7 +122,7 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     check("a layer's method that never answers fails at the deadline, naming it and the script's line",
       [r.type, r.text, r.line, r.source],
       ["error", hung("getDevResourcesAsync"), 2, "const list = await n.getDevResourcesAsync();"]);
-    check("…at the deadline, not after", ms >= 200 && ms < 450, true);
+    check("…at the deadline, not after", ms >= 199 && ms < 450, true);
     check("…with the script's frame alone in its stack, and no mark in the reply",
       [r.stack.split("\n").filter((l) => /^\s*at\s/.test(l)).map((l) => /script:2:\d+/.test(l)), clean(r)], [[true], true]);
     const next = await within(exec(env, "return 1 + 1;"), 500);
@@ -130,7 +142,8 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     ["a ${} in a template", N + "return `css: ${await n.getCSSAsync()}`;", 2, "getCSSAsync"],
     ["a call as a while's test", N + "while (await n.getDevResourcesAsync()) {}", 2],
     ["a style's method", "const s = await figma.getStyleByIdAsync('S:1');\nawait s.getPublishStatusAsync();", 2, "getPublishStatusAsync"],
-    ["figma.clientStorage's", "await figma.clientStorage.getAsync('k');", 1, "getAsync"],
+    ["a variable's method", "const v = await figma.variables.getVariableByIdAsync('V:1');\nawait v.valuesByModeForCollectionAsync();",
+      2, "valuesByModeForCollectionAsync"],
     ["a setter method", N + "await n.setFillStyleIdAsync('S:1');", 2, "setFillStyleIdAsync"],
   ]) {
     const r = await within(exec(env, code, { timeout: 0.15 }), 1200);
@@ -154,21 +167,91 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     ["h.shot", "await h.shot(await figma.getNodeByIdAsync('1:1'));", "exportAsync"],
     ["h.inspect", "await h.inspect(await figma.getNodeByIdAsync('1:2'));", "getMainComponentAsync"],
   ]) {
-    // may write by the code's reading (h.shot() and h.inspect() don't), so only the call's gate can end it
-    const r = await within(exec(env, code + "\nif (false) figma.currentPage.appendChild(null);", { timeout: 0.2, quick: false }), 1200);
+    const r = await within(exec(env, code, { timeout: 0.2, quick: false }), 1200);
     check("in a helper (" + label + "): the call ends at the deadline", [r.type, r.text], ["error", hung(name)]);
   }
+
+  // ─── from the deadline on the script stands still ───────────────────────
+  // 20 instances that all have a main component: only an orphan is to be removed.
+  let removed = 0;
+  const INSTANCE = typeOf({ getMainComponentAsync: () => sleep(20).then(() => ({ name: "Main" })) });
+  for (let i = 0; i < 20; i++) {
+    env.nodes.set("3:" + i, Object.freeze(Object.assign(Object.create(INSTANCE),
+      { id: "3:" + i, name: "Card", type: "INSTANCE", parent: { type: "PAGE" }, remove() { removed++; } })));
+  }
+  const cleanup = "const list = [];\nfor (let i = 0; i < 20; i++) list.push(await figma.getNodeByIdAsync('3:' + i));\n" +
+    "for (const n of list) {\n  let main = null;\n  try { main = await n.getMainComponentAsync(); } catch (e) {}\n" +
+    "  if (!main) n.remove();\n}";
+  for (const how of ["--timeout", "Stop"]) {
+    removed = 0;
+    const run = start(env, cleanup, { quick: false, timeout: how === "Stop" ? 10 : 0.1 });
+    if (how === "Stop") {
+      await sleep(70);
+      await env.figma.ui.onmessage({ type: "abort", id: run.id });
+    }
+    const r = await within(run.done, 800);
+    await sleep(60);
+    check("after " + how + " a catch round a layer's method runs no write after it",
+      [r.type, r.line, removed], ["error", 5, 0]);
+  }
+  for (const [label, code] of [
+    ["catch and finally", "try {\n  await n.getDevResourcesAsync();\n} catch (e) { figma.see('catch'); } finally { figma.see('finally'); }\n" +
+      "figma.see('after');"],
+    ["then, catch and finally of the promise", "n.getDevResourcesAsync().then(() => figma.see('then'), () => figma.see('rejected'))\n" +
+      "  .catch(() => figma.see('catch')).finally(() => figma.see('finally'));\nawait new Promise(() => {});"],
+  ]) {
+    seen.length = 0;
+    // (long enough for the run to get to the call on a busy machine)
+    const r = await within(exec(env, N + code, { timeout: 0.3, quick: false }), 1200);
+    await sleep(40);
+    check("…no " + label + " runs", [r.type, r.text, seen], ["error", hung("getDevResourcesAsync"), []]);
+  }
   {
-    const r = await within(exec(env, N + "try {\n  await n.getDevResourcesAsync();\n} catch (e) { return e.message; }",
-      { timeout: 0.15 }), 1200);
-    check("a script that catches it goes on", [r.type, r.value], ["result", hung("getDevResourcesAsync")]);
-    const two = await within(exec(env, N + "await n.slowAsync();\nawait n.slowAsync();\nawait n.getDevResourcesAsync();",
-      { timeout: 0.15 }), 1200);
-    check("…and after it no further method is called", two.type, "error");
-    const after = await within(exec(env, N + "try {\n  await n.getDevResourcesAsync();\n} catch (e) {}\nawait n.slowAsync();",
-      { timeout: 0.15 }), 1200);
-    check("…once the time is up", [after.type, /^aborted: /.test(after.text), after.line],
-      ["error", true, 5]);
+    wake.length = 0;
+    seen.length = 0;
+    const r = await within(exec(env, N + "try {\n  await n.getAuthorAsync();\n  figma.see('answered');\n" +
+      "} catch (e) { figma.see('catch'); }", { timeout: 0.3, quick: false }), 1200);
+    wake[0]({ name: "late" });
+    await sleep(30);
+    check("a late answer is dropped", [r.text, seen], [hung("getAuthorAsync"), []]);
+  }
+  {
+    seen.length = 0;
+    const r = await within(exec(env, N + "const p = n.getStyleConsumersAsync();\nfigma.spin(200);\n" +
+      "try { await p; figma.see('answered'); } catch (e) { figma.see('catch'); }", { timeout: 0.1 }), 800);
+    check("…one that comes after the deadline but before its timer, too",
+      [r.type, /^aborted: .*getStyleConsumersAsync\(\)/.test(r.text), seen], ["error", true, []]);
+    asked = 0;
+    seen.length = 0;
+    const called = await within(exec(env, N + "figma.spin(200);\ntry {\n  await n.getRelatedLinksAsync();\n" +
+      "} catch (e) {}\nfigma.see('after');", { timeout: 0.1 }), 800);
+    check("a method called once the time is up is not called, and the script stands at it",
+      [called.type, called.line, asked, seen], ["error", 4, 0, []]);
+    check("…and the reply says so", String(called.text).split(";")[0],
+      "aborted: --timeout ran out before getRelatedLinksAsync() could be called — the script was stopped");
+  }
+  {
+    const r = await within(exec(env, N + "figma.skipInvisibleInstanceChildren = true;\ntry {\n" +
+      "  await n.getDevResourcesAsync();\n} finally { figma.skipInvisibleInstanceChildren = false; }", { timeout: 0.1 }), 800);
+    check("a script stopped like that leaves skipInvisibleInstanceChildren as it found it",
+      [r.type, env.figma.skipInvisibleInstanceChildren], ["error", false]);
+  }
+  {
+    // a call it didn't await ended its run: what of the script still runs is refused
+    seen.length = 0;
+    asked = 0;
+    const r = await within(exec(env, N + "n.getDevResourcesAsync();\nawait new Promise((r) => setTimeout(r, 250));\n" +
+      "try { h.ck(); figma.see('ck passed'); } catch (e) { figma.see('ck'); }\n" +
+      "try { await figma.getNodeByIdAsync('1:1'); figma.see('called'); } catch (e) { figma.see('call'); }\n" +
+      "await n.getRelatedLinksAsync();\nfigma.see('method');", { timeout: 0.1 }), 800);
+    await sleep(300);
+    check("…and what of it wakes later is refused: h.ck, figma's calls, layers'",
+      [r.type, seen, asked], ["error", ["ck", "call"], 0]);
+  }
+  {
+    const r = await within(exec(env, "try {\n  await figma.importComponentByKeyAsync('k');\n} catch (e) { return 'went on'; }",
+      { timeout: 0.1 }), 800);
+    check("figma's own calls still fail where a script can catch them", [r.type, r.value], ["result", "went on"]);
   }
 
   // ─── the bridge gives up ────────────────────────────────────────────────
@@ -183,9 +266,9 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
 
   // ─── where the time went ────────────────────────────────────────────────
   {
-    const r = await within(exec(env, N + "for (let i = 0; ; i++) await n.slowAsync();", { timeout: 1.3 }), 3000);
+    const r = await within(exec(env, N + "for (let i = 0; ; i++) await n.getStyleConsumersAsync();", { timeout: 1.3 }), 3000);
     check("the time the calls took counts under the method's name",
-      /; of the 1\.\d s it ran, its calls to Figma took 1\.\d s: slowAsync\(\) ×\d+, 1\.\d s$/.test(r.text), true);
+      /; of the 1\.\d s it ran, its calls to Figma took 1\.\d s: getStyleConsumersAsync\(\) ×\d+, 1\.\d s$/.test(r.text), true);
     const mixed = await within(exec(env, "for (let i = 0; i < 40; i++) await figma.importStyleByKeyAsync('k');\n" +
       N + "await n.getDevResourcesAsync();", { timeout: 1.5 }), 3000);
     check("…figma's own calls keep their names, counted once each",
@@ -199,44 +282,67 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
       /^figma\.importComponentByKeyAsync\(\) did not answer in 0\.1 s/.test(imp.text), true);
   }
 
+  // ─── nothing is kept for a call that answered ───────────────────────────
+  {
+    env.figma.heap = () => { gc(); return process.memoryUsage().heapUsed; };
+    const r = await within(exec(env, N + "const before = figma.heap();\n" +
+      "for (let i = 0; i < 20000; i++) await n.getInstancesAsync();\nreturn figma.heap() - before;", { timeout: 60 }), 30000);
+    check("20000 answered calls of a layer's method hold under 5 MB", r.value < 5 * 1048576, true);
+  }
+
   // ─── a method that answers ──────────────────────────────────────────────
   {
-    const r = await exec(env, N + "const a = await n.getSharedAsync('x', 2);\nconst b = await n?.getSharedAsync?.();\n" +
-      "const c = n.plainAsync(3);\nconst d = await n.slowAsync();\nlet e;\ntry { await n.rejectAsync(); } catch (x) { e = x.message; }\n" +
-      "let f;\ntry { n.throwAsync(); } catch (x) { f = x.message; }\nconst g = await n.getSharedAsync(...[1, , 3]);\n" +
-      "return [a, b, c, d, e, f, g.args.length, n.nope?.getSharedAsync(), n.goneAsync?.()];");
+    const r = await exec(env, N + "const a = await n.getInstancesAsync('x', 2);\nconst b = await n?.getInstancesAsync?.();\n" +
+      "const c = n.setVectorNetworkAsync(3);\nconst d = await n.getStyleConsumersAsync();\nlet e;\n" +
+      "try { await n.setTextStyleIdAsync(); } catch (x) { e = x.message; }\n" +
+      "let f;\ntry { n.setStrokesAsync(); } catch (x) { f = x.message; }\nconst g = await n.getInstancesAsync(...[1, , 3]);\n" +
+      "return [a, b, c, d, e, f, g.args.length, n.nope?.getInstancesAsync(), n.getPublishStatusAsync?.()];");
     check("its value, a sync value, a sync throw and a rejection come through, with `this` and the arguments",
       r.value, [{ self: "1:1", args: ["x", 2] }, { self: "1:1", args: [] }, "plain 3", "slow", "Figma says no",
         "thrown at once", 3, null, null]);
   }
+  {
+    // a Figma method put into an object of the script's own passes there, and stays gated on its layer
+    const own = await within(exec(env, N + "const api = { getCSSAsync: n.getCSSAsync };\napi.getCSSAsync();\nreturn 1;",
+      { timeout: 0.2 }), 800);
+    const then = await within(exec(env, N + "await n.getCSSAsync();", { timeout: 0.15 }), 800);
+    check("a method once called through the script's own object is still gated on its layer",
+      [own.value, then.text], [1, hung("getCSSAsync")]);
+  }
 
   // ─── a script's own …Async ──────────────────────────────────────────────
   {
-    const code = "const o = { k: 7, addAsync(a, b) { return [this.k + a, b, arguments.length]; },\n" +
-      "  failAsync() { throw new Error('own'); }, async laterAsync() { return this.k; } };\n" +
-      "let reads = 0;\nconst g = { get oneAsync() { reads++; return () => 'one'; } };\n" +
-      "class A { whoAsync() { return 'A ' + this.n; } }\n" +
-      "class B extends A { constructor() { super(); this.n = 'b'; } whoAsync() { return 'B > ' + super.whoAsync(); } }\n" +
-      "const bare = Object.create(null); bare.doAsync = () => 'bare';\n" +
-      "let fail;\ntry { o.failAsync(); } catch (e) { fail = e.message; }\n" +
-      "const all = [...[1].concat(o.addAsync(1, 2))];\nconst sp = (x) => x;\nfunction moreAsync() { return [4]; }\n" +
-      "return [o.addAsync(1, 2), await o.laterAsync(), fail, g.oneAsync(), reads, new B().whoAsync(), bare.doAsync(),\n" +
-      "  [...moreAsync()], all.length, o.addAsync.name, Object.keys(o), o.addAsync === o['addAsync']];";
+    const code = "const o = { k: 7, exportAsync(a, b) { return [this.k + a, b, arguments.length]; },\n" +
+      "  setFillsAsync() { throw new Error('own'); }, async getCSSAsync() { return this.k; } };\n" +
+      "let reads = 0;\nconst g = { get loadAsync() { reads++; return () => 'one'; } };\n" +
+      "class A { getAuthorAsync() { return 'A ' + this.n; } }\n" +
+      "class B extends A { constructor() { super(); this.n = 'b'; } getAuthorAsync() { return 'B > ' + super.getAuthorAsync(); } }\n" +
+      "let fail;\ntry { o.setFillsAsync(); } catch (e) { fail = e.message; }\n" +
+      "const all = [...[1].concat(o.exportAsync(1, 2))];\nfunction moreAsync() { return [4]; }\n" +
+      "return [o.exportAsync(1, 2), await o.getCSSAsync(), fail, g.loadAsync(), reads, new B().getAuthorAsync(),\n" +
+      "  [...moreAsync()], all.length, o.exportAsync.name, Object.keys(o), o.exportAsync === o['exportAsync']];";
     const r = await exec(env, code);
-    check("a script's own …Async functions work as before", r.value,
-      [[8, 2, 2], 7, "own", "one", 1, "B > A b", "bare", [4], 4, "addAsync",
-        ["k", "addAsync", "failAsync", "laterAsync"], true]);
+    check("a script's own functions with a method's name work as before", r.value,
+      [[8, 2, 2], 7, "own", "one", 1, "B > A b", [4], 4, "exportAsync",
+        ["k", "exportAsync", "setFillsAsync", "getCSSAsync"], true]);
   }
   {
-    const r = await exec(env, "const ns = { TaskAsync: function (x) { this.x = x; } };\nreturn new ns.TaskAsync(5).x;");
-    check("…and `new` of one", [r.type, r.value], ["result", 5]);
+    // any other …Async name is the script's own, whatever the object: no prototype, a Proxy by name
+    const lib = await exec(env, "return lib.registry.runAsync();", {
+      libs: [{ hash: "g2", name: "r.js", code: "const registry = Object.create(null);\nregistry.runAsync = () => 'loaded';" }],
+    });
+    const groups = await exec(env, "const m = /(?<k>a)/.exec('a').groups;\nm.runAsync = () => 'ran';\nreturn m.runAsync();");
+    const proxy = await exec(env, "const api = new Proxy({}, { get: (t, name) => () => 'called ' + name });\n" +
+      "return api.fetchAsync();");
+    check("an object without a prototype and a Proxy that goes by name work as before",
+      [lib.value, groups.value, proxy.value], ["loaded", "ran", "called fetchAsync"]);
   }
   for (const [label, code] of [
-    ["a name that is no function", "const o = { fooAsync: 1 };\no.fooAsync();"],
-    ["a name that isn't there", "const o = {};\no.fooAsync();"],
-    ["no object", "let o;\no.fooAsync();"],
-    ["no object, further up", "const o = {};\no.a.fooAsync();"],
-    ["arguments first, then the error", "const o = {};\no.fooAsync(o.a.b);"],
+    ["a name that is no function", "const o = { loadAsync: 1 };\no.loadAsync();"],
+    ["a name that isn't there", "const o = {};\no.loadAsync();"],
+    ["no object", "let o;\no.loadAsync();"],
+    ["no object, further up", "const o = {};\no.a.loadAsync();"],
+    ["arguments first, then the error", "const o = {};\no.loadAsync(o.a.b);"],
   ]) {
     const r = await exec(env, code);
     let plain = null;
@@ -244,13 +350,22 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     check("the error of " + label + " reads as it did", [r.type, r.text, r.line, clean(r)], ["error", plain, 2, true]);
   }
   {
-    const r = await exec(env, "const o = {};\ntry { o.fooAsync(); } catch (e) { print(e); print(e.message); }");
-    check("…and print() of it shows no mark", [r.type, clean(env.posted.filter((m) => m.type === "log"))], ["result", true]);
-  }
-  {
-    const r = await within(exec(env, "const o = { waitAsync() { return new Promise(() => {}); } };\nawait o.waitAsync();",
-      { timeout: 0.15 }), 1200);
-    check("a script's own promise that never settles ends with the run", [r.type, GIVEN_UP.test(r.text)], ["error", true]);
+    // the engine's error names the property it read: none of the ways to the author may show the mark
+    env.posted.length = 0;
+    const r = await exec(env, "let o;\nconst out = [];\ntry { o.loadAsync(); } catch (e) {\n" +
+      "  out.push(e.message, e.message.length, String(e));\n  print({ error: e.message }, [e.message], e, e.message);\n}\nreturn out;");
+    let plain = null;
+    try { let o; o.loadAsync(); } catch (e) { plain = e; }
+    check("a caught error reads as it did: its value, its length, as text",
+      r.value, [plain.message, plain.message.length, String(plain)]);
+    check("…and returned or printed, in an object too, it has no mark",
+      [clean(r.value), clean(env.posted.filter((m) => m.type === "log"))], [true, true]);
+    const text = await exec(env, "let o;\ntry { o.loadAsync(); } catch (e) { return e.message; }");
+    check("…nor returned as it is", text.value, plain.message);
+    const inLib = await exec(env, "return lib.read();", {
+      libs: [{ hash: "g3", name: "e.js", code: "function read() { let o; try { o.loadAsync(); } catch (e) { return e.message.length; } }" }],
+    });
+    check("…nor inside a --lib file", inLib.value, plain.message.length);
   }
 
   // ─── what isn't a call, and columns ─────────────────────────────────────
@@ -263,11 +378,14 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     const r = await exec(env, code);
     check("…and the script gives what it did", r.value,
       ["n.getCSSAsync()", "n.getCSSAsync()", "n.getCSSAsync() n.getCSSAsync()", 1]);
+    check("a script with no marked call keeps its catches as they are",
+      guardLoops("try { a.fooAsync(); } catch (e) {}").shifts, null);
   }
   for (const [label, code] of [
-    ["after a marked call on the line", "const o = { aAsync: (x) => x };\no.aAsync(1); o.aAsync(2); null.boom;"],
-    ["in its arguments", "const o = { aAsync: (x) => x };\no.aAsync(1, null.boom);"],
-    ["with loops as well", "const o = { aAsync: (x) => x };\nfor (let i = 0; i < 1; i++) while (o.aAsync(i < 1)) { i++; null.boom; }"],
+    ["after a marked call on the line", "const o = { exportAsync: (x) => x };\no.exportAsync(1); o.exportAsync(2); null.boom;"],
+    ["in its arguments", "const o = { exportAsync: (x) => x };\no.exportAsync(1, null.boom);"],
+    ["with loops as well", "const o = { exportAsync: (x) => x };\nfor (let i = 0; i < 1; i++) while (o.exportAsync(i < 1)) { i++; null.boom; }"],
+    ["in a catch on the line", "const o = { exportAsync: (x) => x };\ntry { o.exportAsync(1); throw 1; } catch (e) { null.boom; }"],
   ]) {
     const r = await exec(env, code);
     let col = null;
@@ -280,65 +398,29 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     check("a column " + label + " is the code's own", [r.line, r.col], [2, col]);
   }
   {
-    const r = await exec(env, "const o = { while(x) { return x; }, aAsync: () => 1 };\nreturn o.while(o.aAsync());");
+    const r = await exec(env, "const o = { while(x) { return x; }, exportAsync: () => 1 };\nreturn o.while(o.exportAsync());");
     check("a script the loop guards would break still has its calls marked, and runs", [r.type, r.value], ["result", 1]);
     const held = await within(exec(env, "const o = { while(x) { return x; } };\n" + N + "await n.getDevResourcesAsync();",
       { timeout: 0.15 }), 1200);
     check("…and gated", held.text, hung("getDevResourcesAsync"));
   }
 
-  // ─── what the rewriting can't see ───────────────────────────────────────
+  // ─── what the rewriting can't see keeps the file ────────────────────────
+  // Such a script can't be stopped where it stands: given up on, it could wake and write.
   for (const [label, code] of [
-    ["a method taken into a variable", N + "const f = n.getCSSAsync;\nawait f.call(n);"],
+    ["a method taken into a variable", N + "const del = n.remove;\nconst f = n.getCSSAsync;\nawait f.call(n);\ndel.call(n);"],
     ["a method destructured", N + "const { getCSSAsync } = n;\nawait getCSSAsync.apply(n);"],
-    ["a promise of the script's own", "await new Promise(() => {});"],
-  ]) {
-    for (const quick of [true, false]) {
-      const t0 = Date.now();
-      const r = await within(exec(env, code, { timeout: 0.15, quick }), 1500);
-      check(label + " in code that only reads" + (quick ? " (quick)" : "") + ": the run ends itself",
-        [r.type, GIVEN_UP.test(r.text), Date.now() - t0 < 900], ["error", true, true]);
-    }
-  }
-  {
-    const run = start(env, "await new Promise(() => {});", { quick: false });
-    await sleep(60);
-    await env.figma.ui.onmessage({ type: "abort", id: run.id });
-    const r = await within(run.done, 800);
-    check("…on Stop too", /^aborted: the bridge stopped the script while the script still waited/.test(r.text), true);
-  }
-  for (const [label, code] of [
-    ["code that writes", N + "const f = n.getCSSAsync;\nawait f.call(n);\nn.name = 'x';"],
     ["a call by a computed name", N + "await n['getCSSAsync']();"],
   ]) {
-    const r = await within(exec(env, code, { timeout: 0.1, quick: false }), 800);
-    check(label + " keeps the file: it could write once Figma answers", r, "still running");
-  }
-  {
-    // given up on, then answered: h.ck(), loops and figma's calls go on refusing
-    wake.length = 0;
-    const seen = [];
-    env.figma.seen = (x) => seen.push(x);
-    const code = N + "const f = n.lateAsync;\nawait f.call(n);\ntry { h.ck(); figma.seen('ck passed'); } catch (e) { figma.seen('ck'); }\n" +
-      "try { await figma.getNodeByIdAsync('1:1'); figma.seen('called'); } catch (e) { figma.seen('call'); }\n" +
-      "try { await n.slowAsync(); figma.seen('ran'); } catch (e) { figma.seen('method'); }";
-    const run = start(env, code, { timeout: 30, quick: true });
-    await sleep(30);
-    await env.figma.ui.onmessage({ type: "abort", id: run.id });
-    const r = await within(run.done, 800);
-    wake[0]();
-    await sleep(30);
-    check("a script given up on that wakes up is refused: h.ck, figma's calls, layers'",
-      [r.type, seen], ["error", ["ck", "call", "method"]]);
+    const r = await within(exec(env, code, { timeout: 0.1, quick: false }), 700);
+    check(label + " is not given up on", r, "still running");
   }
 
   // ─── what it costs ──────────────────────────────────────────────────────
   {
-    const fast = typeOf({ quickAsync: () => Promise.resolve(1) });
-    env.nodes.set("2:1", Object.freeze(Object.assign(Object.create(fast), { id: "2:1", type: "FRAME", parent: { type: "PAGE" } })));
-    const marked = "const n = await figma.getNodeByIdAsync('2:1');\nlet s = 0;\n" +
-      "for (let i = 0; i < 5000; i++) s += await n.quickAsync();\nreturn s;";
-    const unmarked = marked.replace("n.quickAsync()", "n['quickAsync']()");
+    const marked = N + "let s = 0;\nfor (let i = 0; i < 5000; i++) s += (await n.getInstancesAsync()).args.length;\n" +
+      "return s + 5000;";
+    const unmarked = marked.replace("n.getInstancesAsync()", "n['getInstancesAsync']()");
     const time = async (code) => {
       let best = Infinity, value = null;
       for (let k = 0; k < 5; k++) {

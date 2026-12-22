@@ -55,7 +55,7 @@ node tests/commands.test.js              # links, quick reads, --lib, inspect, s
 node tests/ui.test.js                    # the plugin window: islands, buttons; the tone plays only during scripts
 node tests/window.test.js                # the window's height and place: grows down, moves up, comes back, scrolls
 node tests/loops.test.js                 # a loop that never ends stops at --timeout; strings, comments, lines stay
-node tests/gate.test.js                  # a layer's method that never answers ends at --timeout; a script's own …Async stay
+node tests/gate.test.js                  # a layer's method that never answers ends the script at --timeout; its own …Async stay
 node tests/variants.test.js              # h.variant: short names and #ids, "true"/"false"; h.bN with a key
 
 export FIGARO_TEST_FILE="<link to a draft of yours>"   # the live tests need the plugin running in it
@@ -305,7 +305,7 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   anything else as JSON, indented up to 1 MB and compact past it. The bridge's `result` and the CLI's print
   come from it; it imports only `json`, so the CLI loads it without the bridge.
 - `plugin/` — `manifest.json`, `code.js` (the `HELPERS` object behind `h.*`, running scripts with a deadline,
-  a guard in every loop's head that ends it there and marked `…Async` calls (`guardLoops`), change tracking and whose change it was
+  a guard in every loop's head that ends it there and marked calls of layers' methods (`guardLoops`), change tracking and whose change it was
   (`codeMayWrite`), undo, selecting a layer from the window, the window's size and place (`fitWindow`), and
   its view, which a file keeps on this computer (`keepView`, `clientStorage`), and `close`, the ✕'s
   `figma.closePlugin()`),
@@ -534,14 +534,23 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   2026-12-22: the file stayed red until a reload). Its methods are non-writable and non-configurable on a
   prototype per layer type, whose own prototype is `Object.prototype`, which takes new properties; a proxy
   round a layer would break identity, and Figma's methods refuse it as an argument (checked live). So
-  `compileScript` and `compileLib` rewrite `x.fooAsync(a)` to `x.fooAsync⁠(CALL, a)` (`markCalls`, in the
-  same pass as the loop guards), where the name ends in two zero-width joiners (`MARK`) and is a getter on
-  `Object.prototype`: a Figma method (non-writable, non-configurable) comes out going through the run's gate,
-  anything else as it was. `unmark` takes the joiners off what a reply quotes, and `forward`'s proxy answers
-  a marked name with its own member. Helpers call layers' methods through `layerCall`. A call the rewriting
-  can't see (`f.call(node)`, `node["x"]()`) isn't timed: for a script whose code only reads, the run itself
-  ends `LATE_MS` after the deadline (`outlast`); one that may write keeps the file, since it could wake and
-  write under the next caller.
+  `compileScript` and `compileLib` rewrite `x.exportAsync(a)` to `x.exportAsync⁠(CALL, a)` (`markCalls`, in the
+  same pass as the loop guards), only for the names in `METHODS`: the async methods of layers, styles,
+  variables and collections, from the typings and from a frame in Figma. The marked name ends in two
+  zero-width joiners (`MARK`) and is a getter on `Object.prototype`: a Figma method (non-writable,
+  non-configurable) comes out going through the run's gate (`hold`), anything else as it was. A script's
+  object that doesn't inherit `Object.prototype`, or a Proxy that goes by name, meets the marked name if it
+  is one of `METHODS`. `unmark` takes the joiners off a reply's value, logs and errors, and each `catch (e)` of
+  a script with a marked call hands `e` to it, as the engine's TypeError quotes the name (a `.catch(…)`
+  handler still sees them).
+  From the deadline or the abort on, a held call never settles, in flight or new, so the script stands still
+  at it and no `catch` or write after it runs (with a rejecting promise, a `try` round `getMainComponentAsync`
+  removed 16 instances of 20 that had one). The run is ended from outside with that call's error,
+  `figma.skipInvisibleInstanceChildren` is put back, as the script's `finally` won't, and what of it still
+  wakes is refused as after Stop. `figma.*` calls still fail where the script can catch them. Helpers call
+  layers' methods through `layerCall`. A call the rewriting can't see (`f.call(node)`, `node["x"]()`) isn't
+  timed and keeps the file: given up on, the script could wake and write under the next caller, and its text
+  doesn't say for sure that it won't.
 - **The helpers that import by key fall back to the open page** (`importOrCopy`, `figaro icomp` too through
   `h.importComp`): only when the import hit its limit, a look through the page's layers (`COPY_LAYERS`,
   `COPY_MS`, ending before the script's deadline) for a component or a variable with that key, with a `⚠`

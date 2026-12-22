@@ -83,6 +83,14 @@ function safeStringify(value) {
 // 50k-item array took ~0.6 s to come back. `text` is only sent when the value
 // can't express it: no return value (logs or "Done"), or NaN / BigInt / etc.
 function resultMessage(id, result, logs) {
+  const reply = valueMessage(id, result, logs);
+  for (const key of ["value", "valueJson", "text"]) {  // no mark of a marked call in what the author gets
+    if (typeof reply[key] === "string") reply[key] = unmark(reply[key]);
+  }
+  return reply;
+}
+
+function valueMessage(id, result, logs) {
   const t = typeof result;
   if (result === undefined) {
     return { type: "result", id, value: null, text: asText(result, logs) };
@@ -611,42 +619,87 @@ function seconds(ms) {
 function callName(name) {
   return (name.charAt(0) === "." ? name.slice(1) : "figma." + name) + "()";
 }
-const LATE_MS = 250;  // a run that is still waiting this long after its deadline is given up (outlast)
 function makeGate(id, deadline, importMs, shortMs) {
   let fail;
   const lost = new Promise((_, reject) => { fail = reject; });
   lost.catch(() => {});  // a script that awaited nothing never looks at it
   const started = Date.now();
-  const timer = deadline === Infinity ? null : setTimeout(() => fail("timeout"), Math.max(0, deadline - started));
+  // A layer's methods (hold) are not raced: once the time is up or the bridge gave up, a call of one,
+  // in flight or new, never settles, so the script stands still at it and no catch or branch of its
+  // runs; `stopped` ends the run instead, with the call's error. figma.*'s calls fail (race).
+  const waiting = new Set();  // the method calls not answered yet, oldest first
+  let endRun, over = false;
+  const stopped = new Promise((_, reject) => { endRun = reject; });
+  stopped.catch(() => {});
+  // the oldest method call still waiting ends the run
+  const end = () => {
+    for (const call of waiting) {
+      // Many calls that each answered used the time up, not this one.
+      if (Date.now() >= deadline && call.tally.n > 1 && Date.now() - call.t0 < (Date.now() - started) / 2) {
+        call.error.message = "aborted: --timeout ran out while the script waited for " + callName(call.name) + " — " +
+          "the script was stopped";
+      }
+      return endRun(call.error);
+    }
+  };
+  const abandon = (why) => {
+    fail(why);
+    over = true;
+    setTimeout(end, 0);  // after figma.*'s calls have failed and the script's catch round them has run
+  };
+  const timer = deadline === Infinity ? null : setTimeout(() => abandon("timeout"), Math.max(0, deadline - started));
+  // the time is up from the deadline on, the timer fired or not (it can wait behind a busy script)
+  const expired = () => {
+    if (!over && Date.now() >= deadline) abandon("timeout");
+    return over;
+  };
   const calls = new Map();  // name -> { n, ms, open: the calls not answered yet, each { t0 } }
   const limits = new Set();  // the library limits' timers still running
   const silent = new Set();  // the kinds of library call whose limit was last hit
   const slowKinds = new Set();  // those where one that hit its limit answered after all
-  GATES.set(id, fail);
-  let late = null;  // outlast's timer
+  GATES.set(id, abandon);
+  const tallyOf = (name) => {
+    const tally = calls.get(name) || { n: 0, ms: 0, open: new Set() };
+    calls.set(name, tally);
+    tally.n++;
+    return tally;
+  };
   return {
-    // The run itself, for a script whose code only reads: a wait the gate can't time (a method
-    // taken into a variable, a promise of the script's own) ends with the run, and the file is
-    // free. Not for code that may write: Figma can still answer later, and the script would go
-    // on and write under the next caller, so it keeps the file.
-    outlast(run, gaveUp) {
-      return Promise.race([run, lost.then(null, (why) => new Promise((_, reject) => {
-        late = setTimeout(() => {
-          gaveUp();
-          reject(new Error("aborted: " + (why === "timeout" ? "--timeout ran out" : "the bridge stopped the script") +
-            " while the script still waited for something that never answered — the script was stopped " +
-            "(its code only reads, so it changes nothing if that answers later)"));
-        }, LATE_MS);
-      }))]);
+    stopped,  // rejects when a layer's method ends the run
+    // A layer's method's promise: its answer, or nothing at all from the moment the time is up.
+    hold(p, name, isAborted) {
+      // made here, so its stack has the script's line that awaited the call
+      const error = new Error("aborted: " + callName(name) + " did not answer before --timeout ran out — " +
+        "the script was stopped");
+      const call = { t0: Date.now(), name, error, tally: tallyOf(name) };
+      call.tally.open.add(call);
+      waiting.add(call);
+      return new Promise((resolve, reject) => {
+        const answer = (settle, value) => {
+          if (expired() || isAborted()) return end();  // a late answer is dropped
+          waiting.delete(call);
+          call.tally.open.delete(call);
+          call.tally.ms += Date.now() - call.t0;
+          settle(value);
+        };
+        p.then((v) => answer(resolve, v), (e) => answer(reject, e));
+      });
     },
+    // A call of a layer's method made once the time is up: not made at all, and it never settles.
+    stall(name) {
+      const why = Date.now() >= deadline ? "--timeout ran out" : "the bridge stopped the script";
+      waiting.add({ t0: Date.now(), name, tally: { n: 1 }, error: new Error("aborted: " + why + " before " +
+        callName(name) + " could be called — the script was stopped") });
+      end();
+      return new Promise(() => {});
+    },
+    expired,
     race(p, name) {
       // made here, so its stack has the script's line that awaited the call
       const hung = new Error("aborted: " + callName(name) + " did not answer before --timeout ran out — " +
         "the script was stopped");
       const t0 = Date.now();
-      const tally = calls.get(name) || { n: 0, ms: 0, open: new Set() };
-      calls.set(name, tally);
-      tally.n++;
+      const tally = tallyOf(name);
       const call = { t0 };  // its own object: two calls can start in the same millisecond
       tally.open.add(call);
       let limit = null;  // the library limit's timer
@@ -707,7 +760,6 @@ function makeGate(id, deadline, importMs, shortMs) {
     },
     close() {
       if (timer !== null) clearTimeout(timer);
-      if (late !== null) clearTimeout(late);
       for (const t of limits) clearTimeout(t);
       limits.clear();
       GATES.delete(id);
@@ -940,7 +992,7 @@ figma.ui.onmessage = async (msg) => {
     }
   };
   const print = (...args) => {
-    const text = args.map(printable).join(" ");
+    const text = unmark(args.map(printable).join(" "));
     logs.push(text);
     unsent.push(text);
     if (unsent.length >= 200) flushLogs();
@@ -986,7 +1038,9 @@ figma.ui.onmessage = async (msg) => {
   const given = typeof msg.importTimeout === "number" && msg.importTimeout > 0;
   const gate = makeGate(id, deadline, given ? msg.importTimeout * 1000 : IMPORT_LIMIT_MS,
     given ? Infinity : IMPORT_SHORT_MS);
-  let gaveUp = false;  // the run ended while the script still waited (outlast)
+  const skipInvisible = figma.skipInvisibleInstanceChildren;
+  let cut = null;  // the error that ended the run while the script stood still (gate.stopped)
+  gate.stopped.catch((e) => { cut = e; });
   try {
     const fig = scriptFigma(h.aborted, print, gate);
     h[SCRIPT_FIGMA] = fig;  // a helper's import by key ends at the deadline too
@@ -998,8 +1052,7 @@ figma.ui.onmessage = async (msg) => {
     const lib = loadLibs(msg.libs, fig, print, h, libErrors, guard, call);  // --lib files
     const script = compileScript(code);
     shifts = script.shifts;
-    const running = script.fn(fig, print, h, lib, guard(null), call);
-    result = await (writes && writes.any ? running : gate.outlast(running, () => { gaveUp = true; }));
+    result = await Promise.race([script.fn(fig, print, h, lib, guard(null), call), gate.stopped]);
     ok = true;
   } catch (e) {
     error = e;
@@ -1021,9 +1074,14 @@ figma.ui.onmessage = async (msg) => {
     CURRENT_PRINT = () => {};
     gate.close();
   }
+  const stoodStill = cut !== null && error === cut;
+  // its `finally` never runs: what it may have left on for the next scripts is put back
+  if (stoodStill && figma.skipInvisibleInstanceChildren !== skipInvisible) {
+    figma.skipInvisibleInstanceChildren = skipInvisible;
+  }
   const outcome = run ? await finishRun(run) : { fields: {}, error: null };
-  // a script given up on may wake: its h.ck(), loops and calls to Figma must go on refusing
-  if (gaveUp) markAborted(id);
+  // what of it still runs (a timer, a promise of its own) must go on being refused
+  if (stoodStill) markAborted(id);
   else ABORTED.delete(id);
   if (libErrors.missing.length) outcome.fields.libMissing = libErrors.missing;
   if (checkpoint) outcome.fields.checkpoint = checkpoint;
@@ -2623,22 +2681,44 @@ const GUARD_N = "$figaroN" + RUN_ID;  // names a script can't know beforehand
 const GUARD_G = "$figaroG" + RUN_ID;
 const GUARD_STEP_MAX = 1024;          // rounds between two looks at the clock, at most
 
-// A call of a member whose name ends in Async — a layer's, a style's or a
-// variable's method as much as figma's — is made under a marked name, with the
-// run's `call` as its first argument: x.fooAsync(a) runs x.fooAsync⁠(CALL, a).
-// Figma's methods can't be replaced (non-writable, non-configurable) and a
-// proxy round a layer would break its identity, so the marked name is a getter
-// on Object.prototype: a Figma method comes out going through `call`, whose
-// promise ends at the deadline; anything else — a script's own function, a
-// value that is no function — comes out as it was, `call` dropped. The mark is
-// two zero-width joiners: valid in a name, not seen, and taken off what a reply
-// quotes (unmark). Calls the rewriting can't see (f.call(n), n["x"]()) are left.
+// The async methods of the Plugin API's layers, styles, variables and collections
+// (its typings, and the names found on a frame in Figma). Only their calls are
+// marked: any other name ending in Async is the script's own.
+const METHODS = new Set([
+  "addAnimationEntryAsync", "addDevResourceAsync", "addRelatedLinkAsync", "deleteDevResourceAsync",
+  "deleteRelatedLinkAsync", "editDevResourceAsync", "editRelatedLinkAsync", "exportAsync", "getAuthorAsync",
+  "getCSSAsync", "getDevResourcesAsync", "getInstancesAsync", "getMainComponentAsync", "getPublishStatusAsync",
+  "getRelatedLinksAsync", "getStyleConsumersAsync", "loadAsync", "setDevResourcePreviewAsync",
+  "setEffectStyleIdAsync", "setFillStyleIdAsync", "setFillsAsync", "setGridStyleIdAsync",
+  "setRangeFillStyleIdAsync", "setRangeTextStyleIdAsync", "setReactionsAsync", "setRelatedLinkPreviewAsync",
+  "setStrokeStyleIdAsync", "setStrokesAsync", "setTextStyleIdAsync", "setVectorNetworkAsync",
+  "valuesByModeForCollectionAsync",
+]);
+
+// A call of one of them is made under a marked name, with the run's `call` as
+// its first argument: x.exportAsync(a) runs x.exportAsync⁠(CALL, a). Figma's
+// methods can't be replaced (non-writable, non-configurable) and a proxy round a
+// layer would break its identity, so the marked name is a getter on
+// Object.prototype: a Figma method comes out going through `call`; anything else
+// — a script's own function of that name, a value that is no function — comes out
+// as it was, `call` dropped. The mark is two zero-width joiners: valid in a name,
+// not seen, and taken off whatever the author gets (unmark). Calls the rewriting
+// can't see (f.call(n), n["x"]()) are left.
 const MARK = "\u200c\u200d";
 const CALL_G = "$figaroC" + RUN_ID;
-const MARKED = new WeakMap();  // function -> {name, marked}: what a marked name last gave for it
+const GATED = new WeakMap();  // Figma's method -> { name, marked }
+const PASSED = new WeakMap();  // any other function -> what drops `call` and runs it
 
 function unmark(text) {
   return text.indexOf(MARK) === -1 ? text : text.split(MARK).join("");
+}
+
+// The engine's own TypeError names the marked name ("cannot read property …" of
+// undefined): a script's catch gets it without the mark.
+function unmarkError(e) {
+  try {
+    if (e && typeof e.message === "string" && e.message.indexOf(MARK) !== -1) e.message = unmark(e.message);
+  } catch (_) { /* a frozen error keeps its text */ }
 }
 
 // Figma's methods sit on the layer's prototype, non-writable and non-configurable;
@@ -2652,15 +2732,19 @@ function figmasMethod(target, name) {
 }
 
 function markedFunction(target, name, fn) {
-  if (typeof fn !== "function") return fn;  // x.fooAsync?.() stays undefined, x.fooAsync() fails as it did
-  let kept = MARKED.get(fn);
-  if (!kept || kept.name !== name) {
-    const marked = figmasMethod(target, name)
-      ? function (call, ...args) { return call(fn, this, args, name); }
-      : function (call, ...args) { return new.target ? new fn(...args) : fn.apply(this, args); };
-    MARKED.set(fn, kept = { name, marked });
+  if (typeof fn !== "function") return fn;  // x.loadAsync?.() stays undefined, x.loadAsync() fails as it did
+  // Figma's method or not is told by where it is found, each time: the same function put into an
+  // object of the script's own passes there and stays gated on its layer
+  if (figmasMethod(target, name)) {
+    let kept = GATED.get(fn);
+    if (!kept || kept.name !== name) {
+      GATED.set(fn, kept = { name, marked: function (call, ...args) { return call(fn, this, args, name); } });
+    }
+    return kept.marked;
   }
-  return kept.marked;
+  let marked = PASSED.get(fn);
+  if (!marked) PASSED.set(fn, marked = function (call, ...args) { return fn.apply(this, args); });
+  return marked;
 }
 
 function markName(name) {
@@ -2672,31 +2756,36 @@ function markName(name) {
   });
 }
 
-// What a marked call of a Figma method goes through: it ends at the deadline or on abort, and
-// its time is counted under the method's name.
+// What a marked call of a Figma method goes through (gate.hold): past the deadline or the abort
+// it never settles, and its time is counted under the method's name.
 function methodCalls(isAborted, gate) {
-  return (fn, self, args, name) => {
-    if (isAborted()) throw new Error(ABORTED_TEXT);
+  const call = (fn, self, args, name) => {
+    if (gate.expired() || isAborted()) return gate.stall("." + name);
     const p = fn.apply(self, args);
-    return p && typeof p.then === "function" ? gate.race(p, "." + name) : p;
+    return p && typeof p.then === "function" ? gate.hold(p, "." + name, isAborted) : p;
   };
+  call.unmark = unmarkError;
+  return call;
 }
 
-// The insertions that mark the calls of …Async members in `mask` (codeMask).
+// The insertions that mark the calls of METHODS in `mask` (codeMask), and that
+// hand each error a script catches to `unmark`.
 function markCalls(mask, ins) {
-  // An object with no prototype has no marked names: a script that makes one and has …Async
-  // members of its own runs as it is.
-  if (/\bObject\s*\.\s*create\s*\(\s*null\b|__proto__\s*:\s*null\b|\bsetPrototypeOf\b/.test(mask) &&
-      /(?:^|[^.\w$])[\w$]*Async\b|\.\s*[\w$]*Async\s*=(?!=)/.test(mask)) return;
   const member = /\.\s*([A-Za-z_$][\w$]*Async)(?=(\s*(?:\?\.\s*)?\())/g;
-  let m;
+  let m, marks = false;
   while ((m = member.exec(mask))) {
-    if (mask[m.index - 1] === ".") continue;  // ...spreadAsync()
+    if (!METHODS.has(m[1]) || mask[m.index - 1] === ".") continue;  // ...loadAsync() spreads a call
     // super.x() looks x up on the class above and calls it with `this`: a getter would find this.x
     if (/(?:^|[^\w$.])super\s*$/.test(mask.slice(Math.max(0, m.index - 16), m.index))) continue;
     try { markName(m[1]); } catch (e) { return; }  // Object.prototype takes nothing: no marks
     const end = m.index + m[0].length;
     ins.push([end, MARK], [end + m[2].length, CALL_G + ","]);
+    marks = true;
+  }
+  if (!marks) return;
+  const caught = /(^|[^\w$.\s])\s*catch\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{/g;
+  while ((m = caught.exec(mask))) {
+    ins.push([m.index + m[0].length, CALL_G + ".unmark(" + m[2] + ");"]);
   }
 }
 
@@ -2867,7 +2956,7 @@ function scriptPositions(stack, lineCount, shifts) {
 // leads back to itself or a BigInt, as well as it can, never failing the script.
 function printable(a) {
   const isError = (v) => v instanceof Error || Object.prototype.toString.call(v) === "[object Error]";
-  if (isError(a) || a === null || typeof a !== "object") return unmark(String(a));
+  if (isError(a) || a === null || typeof a !== "object") return String(a);
   const plain = (v) => (typeof v === "bigint" || isError(v) ? String(v) : v);
   try {
     return JSON.stringify(a, (key, v) => plain(v), 2);
@@ -3000,17 +3089,8 @@ function nodeHere(id) {
 // even without h.ck(), and a call that never settles ends at the deadline.
 function forward(target, overrides, guard, path, guarded) {
   const bound = new Map();
-  const marked = new Map();
   return new Proxy({}, {
-    get(self, key, receiver) {
-      // a marked call (markCalls) of figma's: the same function as ever, the `call` dropped
-      if (typeof key === "string" && key.endsWith(MARK)) {
-        const plain = this.get(self, key.slice(0, -MARK.length), receiver);
-        if (typeof plain !== "function") return plain;
-        let fn = marked.get(plain);
-        if (!fn) marked.set(plain, fn = function (call, ...args) { return plain.apply(this, args); });
-        return fn;
-      }
+    get(_, key) {
       if (Object.prototype.hasOwnProperty.call(overrides, key)) return overrides[key];
       const value = target[key];
       if (typeof value !== "function") return value;
@@ -3553,9 +3633,7 @@ async function inspectTree(root, opts, ctx) {
   };
   const component = async (n) => {
     let mc = null;
-    try { mc = await layerCall(ctx, n, "getMainComponentAsync"); } catch (e) {
-      if (stopped(e)) throw e;  // else: its library is gone
-    }
+    try { mc = await layerCall(ctx, n, "getMainComponentAsync"); } catch (e) { /* its library is gone */ }
     if (!mc) return undefined;
     const set = mc.parent && mc.parent.type === "COMPONENT_SET" ? mc.parent : null;
     const label = set ? set.name + " / " + mc.name : mc.name;
@@ -4891,10 +4969,7 @@ async function auditRun(root, opts, env) {
       why = 'it is named "' + auditShort(n.name, 30) + '"';
     } else if (n.type === "INSTANCE") {
       let main = null;
-      try { main = await layerCall(env.h, n, "getMainComponentAsync"); } catch (e) {
-        if (stopped(e)) throw e;
-        main = null;
-      }
+      try { main = await layerCall(env.h, n, "getMainComponentAsync"); } catch (e) { main = null; }
       const names = main ? [main.name, main.parent && main.parent.type === "COMPONENT_SET" ? main.parent.name : ""] : [];
       if (names.some((s) => auditWords(s).some((x) => AUDIT_BUTTON.has(x)))) why = 'its component is "' + auditShort(names[1] || names[0], 30) + '"';
     }
