@@ -94,7 +94,7 @@ The auto-layout helpers load the text's fonts themselves and explain what Figma 
 |---|---|
 | `await h.variant(inst, props)` | `inst.setProperties(props)`. Property names short (`"Label"`, `"Size"`) or full (`"Label#12:0"`); `"true"`/`"false"` for a BOOLEAN become booleans |
 | `await h.variantsOf(inst)` | `{current, groups, all}` — which variants the set has |
-| `await h.importComp(key)` | a component of a **published** library, by key |
+| `await h.importComp(key)` | a component of a **published** library, by key (`figaro ds` lists them) |
 | `h.cloneNext(node, {direction, gap, name})` | a copy right after the node in its parent, `gap` px (100) to the `right`, `left`, `up` or `down`; in auto-layout it takes the next place. Not for a page |
 
 A component the file already has (its own or a library's; `inspect` prints its id) needs no import:
@@ -232,8 +232,8 @@ Import by key takes only what is published in an enabled library, and at times F
 minutes, then does again: the call fails at `--import-timeout` (20 s). `figaro doctor` says whether library
 requests answer right now.
 
-**The variables of the enabled libraries** (the collections list holds variables only; components can't be
-listed this way). When Figma doesn't answer `teamLibrary` (the call fails at `--import-timeout`), take the
+**The variables of the enabled libraries** (the collections list holds variables only; a library's
+components and styles, with their keys, are `figaro ds`, not the Plugin API). When Figma doesn't answer `teamLibrary` (the call fails at `--import-timeout`), take the
 variables' keys from `figaro inspect` of the layers that already use them.
 
 ```js

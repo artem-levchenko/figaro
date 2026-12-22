@@ -227,6 +227,15 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   `comments_text.py` is the CLI's side: the quick scripts that find each pin's layer and the layer a new comment
   goes on, and the text they print. A new route or field of the board needs the older
   window/bridge cases of "Rules" kept.
+- `bridge_library.py` — `POST /library {file}`: the published component sets, components and styles of a file (a
+  link or a file key, checked before it goes in a REST path), from REST with the designer's token
+  (`bridge_comments` has the token, the client and `FigmaError`), trimmed, with each variant under its set
+  (`join`: the docs don't say what `containing_frame` holds for a variant, so a node id or a name is read).
+  `published(key, token)` is the REST part for other callers. It needs no plugin and no file. A 401 marks the
+  token refused; a missing scope and a 403 don't; Figma's 404 is answered with a 409, as 404 means an older
+  bridge. `catalog.py` is the CLI's side of `figaro ds`, lazy imported by `cli_extras.py`: the catalogue kept
+  in `<STATE_DIR>/libraries/<file key>.json` (folder 0700, file 0600, `FRESH` a day; a file that publishes
+  nothing is not kept), the search and the text.
 - `bridge_review.py` — the Reviewer, a built-in agent in each file's Agents (`board.files[].reviewer`, only
   with the settings' Reviewer on). Its switch is per file, kept by file key in `reviewer.json` next to the token,
   off by default. `bridge_board.finished` hands it the layers a script changed (`track`: the ids of `changes.top`

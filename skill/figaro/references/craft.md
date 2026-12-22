@@ -39,6 +39,21 @@ try {
 Library styles and variables don't show here: `figaro inspect` of the layers that use them prints their
 names, ids and keys. Library variables can also be listed through `figma.teamLibrary` (`helpers.md`).
 
+**Before you draw a button, a field or an icon, look for it.** First among what the page already uses (the
+script above: its `components`, with an `example` instance to copy), then in the library:
+
+```sh
+figaro ds "<link to the library file>" button primary   # names, variants, keys
+figaro ds icon search                                   # every library read before on this computer
+```
+
+`ds` needs the library file's link the first time: ask the user for it. It lists components and styles, not
+variables. Take the key it prints: `await h.importComp(key)` for a component or a variant,
+`(await figma.importComponentSetByKeyAsync(key)).defaultVariant` for a set,
+`await figma.importStyleByKeyAsync(key)` for a style. An import by key can still hang (`pitfalls.md`,
+"Connection and the queue"): import in a short script of its own. Draw one of your own only when neither has
+it, and say so in your report.
+
 ## Start from the UI that exists
 
 - **A screen or block like one that exists** — clone it (`figaro clone <layer> --right`) and edit the copy.

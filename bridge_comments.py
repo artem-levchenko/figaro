@@ -169,11 +169,12 @@ def asks():
 
 class FigmaError(Exception):
     """The answer isn't a 200: `status` is Figma's (0: no answer), `why` one of
-    rejected, nofile, busy, network; `said` is Figma's own message, if it gave one."""
+    rejected, nofile, busy, network; `said` is Figma's own message, if it gave one, and
+    `retry_after` the seconds a 429 asks to wait."""
 
-    def __init__(self, status, why, said=""):
+    def __init__(self, status, why, said="", retry_after=None):
         super().__init__(f"{why} ({status})")
-        self.status, self.why, self.said = status, why, said
+        self.status, self.why, self.said, self.retry_after = status, why, said, retry_after
 
 
 def _said(data):
@@ -184,11 +185,12 @@ def _said(data):
     return str(text)[:200] if isinstance(text, str) else ""
 
 
-async def _call(method, path, token, body=None):
+async def _call(method, path, token, body=None, timeout=None):
     """The JSON of a request; FigmaError otherwise. The token goes in a header and
     nowhere else, and no error says it."""
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=TIMEOUT)) as session:
+        total = aiohttp.ClientTimeout(total=timeout or TIMEOUT)
+        async with aiohttp.ClientSession(timeout=total) as session:
             async with session.request(method, API + path, headers={"X-Figma-Token": token},
                                        json=body) as r:
                 try:
@@ -201,7 +203,8 @@ async def _call(method, path, token, body=None):
                     return data
                 why = ("rejected" if r.status in (401, 403) else "nofile" if r.status == 404
                        else "busy" if r.status == 429 or r.status >= 500 else "rejected")
-                raise FigmaError(r.status, why, _said(data))
+                after = r.headers.get("Retry-After", "")
+                raise FigmaError(r.status, why, _said(data), int(after) if after.isdecimal() else None)
     except FigmaError:
         raise
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError):

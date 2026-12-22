@@ -285,6 +285,7 @@ $ figaro shot 12:34
 | `figaro inspect <layer>` | Reads a layer: layout, styles, variables, keys |
 | `figaro shot <layer>` | Saves a picture of it for the agent to open |
 | `figaro diff <layer>` | Says what changed in it since the agent left it |
+| `figaro ds <library> [words]` | Finds a library's components and styles, with their keys |
 | `figaro exec` | Runs a script with the whole Plugin API |
 | `figaro text <layer> "…"` | Changes a text, loading its fonts |
 | `figaro image <layer> <file>` | Fills a layer with a picture from a file |
@@ -314,6 +315,8 @@ Look
   figaro diff <layer>             what changed in a layer since then; page for every snapped frame; --json
   figaro comments [<link>]        the file's open Figma comments, each with the layer it is pinned to (needs a Figma token, see Settings);
                                   with a link to a comment, that one thread, resolved or not
+  figaro ds <library> [words]     a library's published components and styles, with their keys; the library is a
+                                  link to its file (needs a Figma token); --refresh, --json, --limit
 
 Change
   figaro exec …                   run a script (see Scripts below)
@@ -515,10 +518,14 @@ in every window and across restarts: the bridge keeps them in
 Under them is the **Figma token**, which is optional, and under it the version:
 what is new in it, ↻ to look for a new release now, and where Figaro runs.
 
-**The Figma token** lets agents read and answer the comments in your files:
-Figma's Plugin API can't see them, and only Figma's REST API can, to an app with
-your personal access token. In Figma: account menu → Settings → Security →
-Generate new token, that can read and write comments and read file versions.
+**The Figma token** lets agents read and answer the comments in your files, and
+find the components and styles of your libraries (`figaro ds`): Figma's Plugin API
+can do neither, and only Figma's REST API can, to an app with your personal access
+token. In Figma: account menu → Settings → Security → Generate new token, that can
+read and write comments (`file_comments:read`, `file_comments:write`), read file
+versions (`file_versions:read`) and, for `figaro ds`, read published components and
+styles (`library_content:read`). A token made before `figaro ds` lacks the last one:
+make a new one, press Remove and paste it.
 Paste it in the field and press Save: Figaro checks it by reading the open
 file's version history, and keeps it on your computer only, in a file of its own
 next to the bridge's API token that only you can read (`~/.figaro/figma-token`).
@@ -544,7 +551,7 @@ agent is at work: `bash start-bridge.sh` in Figaro's folder, or
 | `FIGARO_NO_UPDATE_CHECK` | — | `1` stops the bridge from checking GitHub for a new release |
 | `FIGARO_TOKEN_FILE` | `~/.figaro/token-8788` | Where the bridge saves [its token](#privacy) and the command reads it: give both the same file |
 | `FIGARO_IDLE_EXIT` | `3h` | How long the bridge waits with no plugin and no requests before it exits: seconds, `30m` or `3h`; `0` keeps it running |
-| `FIGARO_STATE_DIR` | `~/.cache/figaro` | Where the time of each file's last checkpoint is kept |
+| `FIGARO_STATE_DIR` | `~/.cache/figaro` | Where the time of each file's last checkpoint, the snapshots for `diff` and the libraries `ds` read are kept |
 
 **The command** reads these on every call:
 
@@ -619,12 +626,14 @@ scripts and the pictures it takes stay on your computer and in Figma.
   `FIGARO_NO_UPDATE_CHECK=1` turns it off. Figaro never updates itself: its
   code changes when you press **Update** or pull it yourself, and
   `FIGARO_UPDATE_BUTTON=off` takes that button away.
-- With a [Figma token](#settings), which only `figaro comments` and
-  `figaro comment` need, the bridge also talks to Figma's REST API: when you
-  save the token, to check it on the open file's version history, and when an
-  agent runs them, to read that file's comments or to post what the agent
-  writes there. Nothing else goes there, and the token stays in
-  `~/.figaro/figma-token`.
+- With a [Figma token](#settings), which only `figaro comments`,
+  `figaro comment` and `figaro ds` need, the bridge also talks to Figma's REST
+  API: when you save the token, to check it on the open file's version history,
+  and when an agent runs them, to read that file's comments, to post what the
+  agent writes there, or to list what a library publishes. Nothing else goes
+  there, and the token stays in `~/.figaro/figma-token`. The list of a library
+  (names, descriptions, keys) is kept on your computer for a day, in
+  `~/.cache/figaro/libraries`, readable by you alone.
 
 ---
 

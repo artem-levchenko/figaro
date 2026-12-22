@@ -44,6 +44,7 @@ import bridge_board  # noqa: E402
 import bridge_comments  # noqa: E402
 import bridge_exec  # noqa: E402
 import bridge_idle  # noqa: E402
+import bridge_library  # noqa: E402
 import bridge_review  # noqa: E402
 import bridge_settings  # noqa: E402
 import bridge_update  # noqa: E402
@@ -95,8 +96,8 @@ def _file_digest(path: Path):
 
 # The bridge runs its helper modules too — a changed bridge_exec.py is old code just the same.
 _BRIDGE_CODE = [Path(__file__).resolve()] + [
-    HERE / n for n in ("bridge_board.py", "bridge_comments.py", "bridge_exec.py", "bridge_idle.py", "bridge_review.py",
-                       "bridge_settings.py",
+    HERE / n for n in ("bridge_board.py", "bridge_comments.py", "bridge_exec.py", "bridge_idle.py", "bridge_library.py",
+                       "bridge_review.py", "bridge_settings.py",
                        "bridge_update.py", "figma_links.py", "figaro_token.py", "result_text.py")]
 BRIDGE_DIGEST = [_file_digest(p) for p in _BRIDGE_CODE]
 
@@ -1547,6 +1548,8 @@ async def root_handler(request: web.Request) -> web.Response:
                               "{…, react: id, emoji?} | {…, delete: id} -> a new comment on a layer, a "
                               "reply, a reaction, or deleting one Figaro posted; with the designer's "
                               "Figma token"),
+            "POST /library": ("{file} -> the components, component sets and styles a library publishes, "
+                              "with their keys; with the designer's Figma token"),
             "WS /plugin": "Figma plugin connects here (one per open file)",
         },
     })
@@ -1568,6 +1571,7 @@ def build_app() -> web.Application:
     bridge_exec.install(app)  # /undo, /reload
     bridge_board.install(app)  # /done, /forget, /notes
     bridge_comments.install(app)  # /comments
+    bridge_library.install(app)  # /library
     return app
 
 

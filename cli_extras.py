@@ -4,7 +4,8 @@ figaro.py calls in here for:
 - Figma links in place of `-T` and of node ids (figma_links);
 - starting the bridge when nothing answers on its port;
 - `inspect`, `shot`, `link`, `image`, `exec --shot`, `exec --lib`, `exec --image`;
-- `snap`, `diff` and the snapshots `done` keeps (snapshots.py).
+- `snap`, `diff` and the snapshots `done` keeps (snapshots.py);
+- `ds`, a library's published components and styles (catalog.py).
 
 It reaches figaro.py's own functions (`_exec`, `_emit`, `node_expr`)
 through `CLI`, which figaro.py sets with attach() — importing it from here
@@ -29,7 +30,7 @@ import figma_links
 
 # This module loads on every call of the CLI, so what only some commands need is imported
 # where it is used: subprocess, tempfile (starting the bridge), http.client (`fetch`; email
-# and ssl come with it), the text of `inspect`, `comments` and `notes`, and snapshots.py.
+# and ssl come with it), the text of `inspect`, `comments` and `notes`, snapshots.py and catalog.py.
 
 HERE = Path(__file__).resolve().parent
 START = HERE / "start-bridge.sh"
@@ -845,6 +846,13 @@ def snap_after_done(snap):
         say(line)
 
 
+# ─── ds ──────────────────────────────────────────────────────────────────
+
+def cmd_ds(args):
+    import catalog
+    return catalog.run(args, CLI)
+
+
 # ─── comments ────────────────────────────────────────────────────────────
 
 def cmd_comments(args):
@@ -1271,6 +1279,16 @@ def add_parsers(sub, common):
     act.add_argument("--delete", metavar="ID|LINK", help="delete a comment Figaro posted")
     p.add_argument("--at", metavar="X,Y", help="where the pin goes in the layer, px from its top left "
                                                "corner (default: a little in from it)")
+
+    p = sub.add_parser("ds", help="a library's published components and styles, with their keys "
+                                  "(needs the designer's Figma token; no plugin or open file)")
+    common(p)
+    p.add_argument("words", nargs="*", metavar="<library> <words>",
+                   help="a link to the library file or its key, then words to find (without the library: "
+                        "every one kept on this computer; without words: what it has). -T is not read")
+    p.add_argument("--refresh", action="store_true", help="read the library again now (kept for 24 hours)")
+    p.add_argument("--json", action="store_true", help="print the data as JSON")
+    p.add_argument("--limit", type=above_zero, default=30, metavar="N", help="matches shown (default 30)")
 
     p = sub.add_parser("notes", help="the designer's answer to the reviewer's notes on what you changed "
                                      "(after figaro done says the reviewer is on); read once")

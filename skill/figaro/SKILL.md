@@ -46,7 +46,8 @@ The references next to this file — read each one when you reach its step:
 1. **Look at what is there.** When the user says they changed something ("I updated it a bit"), run
    `figaro diff <link>` first (section 3): it names what differs since the frame was snapped, so you keep
    their changes. Then `inspect` the layer you work on and its neighbours; the styles, variables and
-   components of the file and its libraries (`craft.md`, "What is already there"). Use what exists.
+   components of the file and its libraries (`craft.md`, "What is already there"). Use what exists: before you
+   draw a button, a field or an icon, look for it on the page and then in the library (`figaro ds`).
 2. **Change it in one script** (`exec`, section 4). One script is one action on the file and one Cmd+Z step.
 3. **Check the report.** After a script the CLI prints `changed: +3 −1 ~14 (fills, characters)` and
    `created: "Card" <link>` — is that what you meant to change?
@@ -86,6 +87,7 @@ The references next to this file — read each one when you reach its step:
 | `figaro variant <instance> "Size=L" "Label=Pay now" "Icon=false"` | an instance's variant and properties; short or full names (`Label#12:0`) |
 | `figaro clone <layer> --right [--gap 100] [--name N]` | a copy next to the layer: `--left`, `--up`, `--down` |
 | `figaro image <layer> <file> [--mode fill\|fit\|crop\|tile]` | fills a layer with a picture from a file, instead of the fills it has. PNG, JPEG or GIF by the file's bytes, up to 4096 px wide and high (Figma's limit) and 30 MB; the CLI refuses anything else before it asks Figma, and says why. `fill` (the default) covers the layer, `fit` shows the whole picture, `crop` starts with the whole picture stretched to the layer, `tile` repeats it at its own size. The layer needs fills: a frame, rectangle, ellipse, shape or text — not a group; put the picture on a rectangle inside it. The file goes in the request, not in the command line, so a large one is fine. `undo` takes it back |
+| `figaro ds "<library link>" [words…]` | **the published components and styles of a library, with their keys** — the Plugin API can't list them. `figaro ds "<link>" button primary` finds what has every word in its name, page, frame or description, names first: a component set is one entry (its axes and values, the set's key, and the key of the variant that fits the words, else of a plain one), then single components and styles; 30 at most (`--limit N`). Without words: how many there are, by page. Without a link: every library read before on this computer. It reads Figma's REST API with the designer's token (the scope `library_content:read`), so no plugin and no open file are needed, and the link is the **library file's**, not your working file's (`-T` is not read): ask the user for it once. Kept for 24 hours, `--refresh` reads it anew; `--json` for data. It lists no variables: those come from `figma.teamLibrary` (`helpers.md`, "Recipes"). Use a key with `h.importComp(key)`, `importComponentSetByKeyAsync` or `importStyleByKeyAsync`; an import needs the library enabled in your file, and can hang (`references/pitfalls.md`, "Connection and the queue") |
 | `figaro icomp <key>` | an instance of a published library component on the current page |
 | `figaro rm <layer>…` | delete; finds every id first, so one wrong id deletes nothing |
 | `figaro undo` | undo the file's last script, when that is safe (section 5) |
@@ -102,7 +104,7 @@ it wins over a `-T` given as a file name; a `-T` key or link of another file is 
 `variant` refuse a link to a comment (it would change the layer the comment is pinned to): give the layer's own link or id.
 `<layer>` is an id (`12:34` or `12-34`), a layer link, `sel` (the first selected layer; `shot`, `link` and `rm`
 take every selected one) or `page` (the current page). Quote ids with a `;` (`I12:3;4:5`). Every command but
-`targets` and `status` takes `-T` and `-A`; those that run a script (`exec`, the readers and the writers below,
+`targets` and `status` takes `-T` and `-A` (`ds` reads a library, not the file of `-T`); those that run a script (`exec`, the readers and the writers below,
 not `doctor`) also take `--timeout` (seconds) and `--raw` (the whole JSON answer; with `--raw` read `value`, the script's returned value, not `result`, which is text).
 
 The readers `inspect`, `shot`, `tree`, `find`, `sel`, `link`, `snap`, `diff` and `doctor` change nothing in
