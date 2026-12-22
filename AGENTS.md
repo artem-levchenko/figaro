@@ -117,7 +117,8 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   `--no-checkpoint`, `--lib`, `--shot`), `figaro wait` (polls `/status`, so it works with older bridges;
   `_pick_file` mirrors the bridge's `resolve_target`). `find` takes `page` (the page the designer has open) or
   `file` (every page: `h.find` of `figma.root` goes page by page, `h.ck()` between pages, 500 results, each with
-  its `page` and `pageId`); `node_expr` refuses `file` for every other command (`refuse_file` for `rm`, `shot`).
+  its `page` and `pageId`); `node_expr` refuses `file` for every other command (`refuse_file` for `rm`, `shot`),
+  and `libs` takes it as its own argument.
 - `cli_extras.py` — links in arguments, starting the bridge on demand, `inspect`, `shot`, `link`, `image`,
   `--lib`, `exec --shot`, `exec --image` (a file is checked here: format by its bytes, 4096 px, 30 MB), and
   `probe`: before the token goes anywhere, `GET /` must answer as the bridge (`"service": "figaro-bridge"`).
@@ -239,6 +240,20 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   not kept), the search (the name of a True/False axis picks its True variant; an axis nobody asked about is
   preferred False) and the text. `ds` takes its flags anywhere among its words (`main` joins what argparse
   leaves over).
+  `POST /library/keys {components, styles}` asks Figma which file single published keys are from (40 at most;
+  404 is `gone`, which is also a file the account can't open; a refusal of the scope, the token or the limit
+  ends the asking, `stopped`). Its `files`, and `POST /library` for a file that isn't open, get their names from
+  `GET /v1/files/:key/meta` (the scope `file_metadata:read`), best effort: it never fails a reply.
+- `library_report.py` — `figaro libs`, lazy imported by `cli_extras.py`: two read-only quick scripts (the
+  layers' components, styles and variables, with a layer limit, a time budget and a limit on the library
+  request; `--publish`, the publish status of the file's own things) and the text. An instance is read by its
+  main component, its overrides and the nested instances swapped in it (`own` of the main components tells a
+  swap from what the component holds, which is the library's and isn't counted); a local main component
+  is walked once, wherever it is. Variables are placed by their collection's key among
+  `figma.teamLibrary`'s (a file may hold one collection under several ids, and under its old name);
+  components and styles by the catalogues and `POST /library/keys`, whose answers `catalog.py` keeps, with
+  the files' names, in `libraries/_keys.json` ("published no more" is asked again after a day, a file key
+  only with what is left of the 40). Nothing is ever published.
 - `bridge_review.py` — the Reviewer, a built-in agent in each file's Agents (`board.files[].reviewer`, only
   with the settings' Reviewer on). Its switch is per file, kept by file key in `reviewer.json` next to the token,
   off by default. `bridge_board.finished` hands it the layers a script changed (`track`: the ids of `changes.top`

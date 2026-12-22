@@ -10,9 +10,20 @@ plugin and no open file.
         sets:       [{key, name, page, frame, description, variants: [[name, key]]}]
         components: [{key, name, page, frame, description}]
         styles:     [{key, name, type, page, frame, description}]
-        `name` is the file's, when it is open with Figaro, else null. A field with
-        nothing in it is left out, and every list is empty for a file that publishes
+        `name` is the file's, when it is open with Figaro or Figma says it (`GET
+        /v1/files/:key/meta`, the scope file_metadata:read; best effort), else null. A field
+        with nothing in it is left out, and every list is empty for a file that publishes
         nothing.
+
+    POST /library/keys  {components?: [key], styles?: [key], files?: [file key]}
+        at most KEYS_MAX keys together, and as many files
+        -> {ok, components: {key: {file} | {gone: true}}, styles: {…}, names: {file key: name},
+            stopped: null | {why, error, retry_after?}}
+        Which file each published key is from, for `figaro libs`: the Plugin API can't say.
+        `gone`: Figma has no such published component or style (404). A key the account may not
+        read, and every key after a refusal that would meet the rest too (`stopped`: the scope,
+        the token, the limit, no answer), is in neither. `names` has what is known of the files
+        found and of `files`, asked about as the `name` above is.
 
     Errors: 400 a `file` that is no link or key; 403 `needs_token`, `token_rejected`
     (Figma's 401), `needs_scope` or a file the account can't open; 409 Figma has no such
@@ -21,6 +32,8 @@ plugin and no open file.
 """
 from __future__ import annotations
 
+import asyncio
+import re
 import time
 
 from aiohttp import web
@@ -35,9 +48,16 @@ NAME_MAX = 200
 VARIANT_MAX = 400      # a variant's name holds every property and its value
 DESCRIPTION_MAX = 200
 LISTS = ("component_sets", "components", "styles")
+KEYS_MAX = 40          # keys one request asks about: each is a request to Figma, and they have a limit
+KEYS_AT_ONCE = 4
+KEYS_WITHIN = 45       # s: after it no more keys are asked, so the reply still reaches the CLI
+NAME_TIMEOUT = 8       # s for a file's name: the reply is as good without it
+ASSETS = ("components", "styles")
+ASSET_KEY = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")  # it goes in a REST path
 
-SCOPES = ("library_content:read, file_versions:read (the window checks a token with it), and for comments "
-          "file_comments:read and file_comments:write")
+SCOPES = ("library_content:read, library_assets:read, file_metadata:read (a library's name), "
+          "file_versions:read (the window checks a token with it), and for comments file_comments:read and "
+          "file_comments:write")
 NEW_TOKEN = ("Tell the designer to make a new token in Figma (Settings → Security → Generate new token) with "
              f"{SCOPES}, and to put it in the Figaro window's settings (⚙ → Figma token: Remove the old one "
              "first)")
@@ -194,6 +214,31 @@ def _open_name(key):
     return None
 
 
+async def _meta_name(key, token):
+    """A file's name from `GET /v1/files/:key/meta` (the scope file_metadata:read), or None."""
+    data = await bridge_comments._call("GET", f"/v1/files/{key}/meta", token, timeout=NAME_TIMEOUT)
+    file = data.get("file") if isinstance(data, dict) else None
+    name = file.get("name") if isinstance(file, dict) else None
+    return _text(name, NAME_MAX) or None
+
+
+async def _names(keys, token, ask=True, until=None):
+    """{file key: name} of the open files, else (`ask`) from Figma. Best effort: what it doesn't
+    say is left out, and after a refusal the others would meet too it is not asked again. A
+    refusal here never marks the token refused."""
+    out = {}
+    for key in keys:
+        name = _open_name(key)
+        if not name and ask and (until is None or time.monotonic() < until):
+            try:
+                name = await _meta_name(key, token)
+            except bridge_comments.FigmaError as e:
+                ask = e.status in (403, 404) and "scope" not in e.said.lower()  # about this file only
+        if name:
+            out[key] = name
+    return out
+
+
 async def library_handler(request: web.Request) -> web.Response:
     body, error = await bridge_exec._body(request)
     if error:
@@ -217,9 +262,91 @@ async def library_handler(request: web.Request) -> web.Response:
             bridge_comments._refused(e, None, None, "read")
         return _fail(text.replace(token, "…"), status, **extra)
     bridge_comments._accepted()
-    return web.json_response(dict(data, ok=True, fileKey=key, name=_open_name(key),
+    name = (await _names([key], token)).get(key)
+    return web.json_response(dict(data, ok=True, fileKey=key, name=name,
                                   elapsed_ms=int((time.time() - t0) * 1000)))
+
+
+# ─── POST /library/keys ──────────────────────────────────────────────────
+
+async def _file_of(what, key, token):
+    data = await bridge_comments._call("GET", f"/v1/{what}/{key}", token)
+    meta = data.get("meta") if isinstance(data, dict) else None
+    file_key = meta.get("file_key") if isinstance(meta, dict) else None
+    if not isinstance(file_key, str) or not figma_links.FILE_KEY.match(file_key):
+        raise bridge_comments.FigmaError(200, "network")
+    return file_key
+
+
+def _stops(e):
+    """(why, text, more fields) of a refusal that the other keys would meet too; None for one
+    that is about this key alone."""
+    if e.status in (401, 403) and "scope" in e.said.lower():
+        return "needs_scope", f"the Figma token lacks the scope library_assets:read. {NEW_TOKEN}", {}
+    if e.status == 401:
+        return "token_rejected", f"Figma didn't accept the token Figaro has: it may have expired. {NEW_TOKEN}", {}
+    if e.status in (400, 403, 404):
+        return None
+    if e.status == 429:
+        after = e.retry_after
+        return "limit", "Figma's limit on library requests is used up: run it again " + (
+            f"in {_wait(after)}" if after is not None else "in a minute"), (
+            {"retry_after": after} if after is not None else {})
+    return "network", bridge_comments.FAILS["network" if e.why == "network" else "busy"][1], {}
+
+
+async def keys_handler(request: web.Request) -> web.Response:
+    body, error = await bridge_exec._body(request)
+    if error:
+        return error
+    wanted = []
+    for what in ASSETS:
+        keys = body.get(what, [])
+        if not isinstance(keys, list) or not all(isinstance(k, str) and ASSET_KEY.match(k) for k in keys):
+            return _fail(f"'{what}' is a list of published keys", 400)
+        wanted += [(what, k) for k in keys]
+    if len(wanted) > KEYS_MAX:
+        return _fail(f"at most {KEYS_MAX} keys a request", 400)
+    named = body.get("files", [])  # files the caller has no name for
+    if not isinstance(named, list) or len(named) > KEYS_MAX or not all(
+            isinstance(k, str) and figma_links.FILE_KEY.match(k) for k in named):
+        return _fail(f"'files' is a list of at most {KEYS_MAX} file keys", 400)
+    token = bridge_comments.STATE["token"]
+    if not token:
+        return _fail("no Figma token yet", 403, needs_token=True)
+    found = {what: {} for what in ASSETS}
+    stopped, until = [], time.monotonic() + KEYS_WITHIN
+    free = asyncio.Semaphore(KEYS_AT_ONCE)
+
+    async def ask(what, key):
+        async with free:
+            if stopped or time.monotonic() > until:
+                return
+            try:
+                found[what][key] = {"file": await _file_of(what, key, token)}
+            except bridge_comments.FigmaError as e:
+                if e.status == 404:
+                    found[what][key] = {"gone": True}
+                    return
+                stop = _stops(e)
+                if stop and not stopped:
+                    why, text, extra = stop
+                    print(f"[figma] library keys: {e.why} (HTTP {e.status})")
+                    stopped.append(dict(extra, why=why, error=text.replace(token, "…")))
+                    if why == "token_rejected":
+                        bridge_comments._refused(e, None, None, "read")
+                return
+            bridge_comments._accepted()
+
+    if wanted:
+        await ask(*wanted[0])  # alone: a refusal of the token or the scope spends one request, not four
+        await asyncio.gather(*[ask(*pair) for pair in wanted[1:]])
+    files = {a["file"] for answers in found.values() for a in answers.values() if "file" in a}
+    refused = bool(stopped) and stopped[0]["why"] != "needs_scope"  # that one is library_assets:read's
+    names = await _names(sorted(files.union(named)), token, ask=not refused, until=until)
+    return web.json_response(dict(found, ok=True, names=names, stopped=stopped[0] if stopped else None))
 
 
 def install(app: web.Application):
     app.router.add_post("/library", library_handler)
+    app.router.add_post("/library/keys", keys_handler)

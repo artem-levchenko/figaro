@@ -1550,6 +1550,8 @@ async def root_handler(request: web.Request) -> web.Response:
                               "Figma token"),
             "POST /library": ("{file} -> the components, component sets and styles a library publishes, "
                               "with their keys; with the designer's Figma token"),
+            "POST /library/keys": ("{components?, styles?} -> the file each published key is from; with "
+                                   "the designer's Figma token"),
             "WS /plugin": "Figma plugin connects here (one per open file)",
         },
     })

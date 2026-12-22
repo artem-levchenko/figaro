@@ -286,6 +286,7 @@ $ figaro shot 12:34
 | `figaro shot <layer>` | Saves a picture of it for the agent to open |
 | `figaro diff <layer>` | Says what changed in it since the agent left it |
 | `figaro ds <library> [words]` | Finds a library's components and styles, with their keys |
+| `figaro libs [page\|file\|<layer>]` | Names the libraries a file uses and what in it is dead or foreign |
 | `figaro exec` | Runs a script with the whole Plugin API |
 | `figaro text <layer> "…"` | Changes a text, loading its fonts |
 | `figaro image <layer> <file>` | Fills a layer with a picture from a file |
@@ -317,6 +318,9 @@ Look
                                   with a link to a comment, that one thread, resolved or not
   figaro ds <library> [words]     a library's published components and styles, with their keys; the library is a
                                   link to its file (needs a Figma token); --refresh, --json, --limit
+  figaro libs [page|file|<layer>] the libraries the layers use and what is dead or foreign (a Figma token
+                                  names them all and finds the unpublished); --publish: what a library file has
+                                  still to publish; --json, --all
 
 Change
   figaro exec …                   run a script (see Scripts below)
@@ -519,13 +523,15 @@ Under them is the **Figma token**, which is optional, and under it the version:
 what is new in it, ↻ to look for a new release now, and where Figaro runs.
 
 **The Figma token** lets agents read and answer the comments in your files, and
-find the components and styles of your libraries (`figaro ds`): Figma's Plugin API
+find the components and styles of your libraries (`figaro ds`, `figaro libs`): Figma's Plugin API
 can do neither, and only Figma's REST API can, to an app with your personal access
 token. In Figma: account menu → Settings → Security → Generate new token, that can
 read and write comments (`file_comments:read`, `file_comments:write`), read file
-versions (`file_versions:read`) and, for `figaro ds`, read published components and
-styles (`library_content:read`). A token made before `figaro ds` lacks the last one:
-make a new one, press Remove and paste it.
+versions (`file_versions:read`), for `figaro ds`, read published components and
+styles of files (`library_content:read`) and, for `figaro libs`, read single published
+components and styles (`library_assets:read`). With `file_metadata:read` too, both name a
+library that isn't open. A token made before those commands lacks these: make a new one,
+press Remove and paste it.
 Paste it in the field and press Save: Figaro checks it by reading the open
 file's version history, and keeps it on your computer only, in a file of its own
 next to the bridge's API token that only you can read (`~/.figaro/figma-token`).
@@ -551,7 +557,7 @@ agent is at work: `bash start-bridge.sh` in Figaro's folder, or
 | `FIGARO_NO_UPDATE_CHECK` | — | `1` stops the bridge from checking GitHub for a new release |
 | `FIGARO_TOKEN_FILE` | `~/.figaro/token-8788` | Where the bridge saves [its token](#privacy) and the command reads it: give both the same file |
 | `FIGARO_IDLE_EXIT` | `3h` | How long the bridge waits with no plugin and no requests before it exits: seconds, `30m` or `3h`; `0` keeps it running |
-| `FIGARO_STATE_DIR` | `~/.cache/figaro` | Where the time of each file's last checkpoint, the snapshots for `diff` and the libraries `ds` read are kept |
+| `FIGARO_STATE_DIR` | `~/.cache/figaro` | Where the time of each file's last checkpoint, the snapshots for `diff` and what `ds` and `libs` read of libraries are kept |
 
 **The command** reads these on every call:
 
@@ -627,14 +633,17 @@ scripts and the pictures it takes stay on your computer and in Figma.
   code changes when you press **Update** or pull it yourself, and
   `FIGARO_UPDATE_BUTTON=off` takes that button away.
 - With a [Figma token](#settings), which only `figaro comments`,
-  `figaro comment` and `figaro ds` need, the bridge also talks to Figma's REST
-  API: when you save the token, to check it on the open file's version history,
+  `figaro comment`, `figaro ds` and `figaro libs` use (`libs` works without one),
+  the bridge also talks to Figma's REST API: when you save the token, to check it on the open file's version history,
   and when an agent runs them, to read that file's comments, to post what the
-  agent writes there, or to list what a library publishes. Nothing else goes
+  agent writes there, to list what a library publishes, to ask which library
+  a published component or style that your file uses is from (`libs`, by its key), and
+  what a library's file is called (`ds`, `libs`). Nothing else goes
   there, and the token stays in `~/.figaro/figma-token`. The list of a library
   (names, descriptions, keys) is kept on your computer, in
   `~/.cache/figaro/libraries`, readable by you alone: after a day it is read
-  again, and until that works the kept one stays. One not used for 90 days goes
+  again, and until that works the kept one stays. So are the answers `libs`
+  got about single keys and the names of their libraries. One not used for 90 days goes
   when another is saved; delete the folder to remove them all.
 
 ---

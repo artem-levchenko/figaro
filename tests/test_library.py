@@ -80,6 +80,7 @@ class FakeLibrary:
 
     async def __aenter__(self):
         app = web.Application()
+        app.router.add_get("/v1/files/{key}/meta", self.meta)  # the name, best effort: not one of the lists
         app.router.add_get("/v1/files/{key}/{what}", self.listing)
         self.server = TestServer(app)
         await self.server.start_server()
@@ -88,6 +89,9 @@ class FakeLibrary:
 
     async def __aexit__(self, *exc):
         await self.server.close()
+
+    async def meta(self, request):
+        return web.json_response({"status": 404, "err": "Not found"}, status=404)
 
     async def listing(self, request):
         got = request.headers.get("X-Figma-Token")

@@ -5,7 +5,8 @@ figaro.py calls in here for:
 - starting the bridge when nothing answers on its port;
 - `inspect`, `shot`, `link`, `image`, `exec --shot`, `exec --lib`, `exec --image`;
 - `snap`, `diff` and the snapshots `done` keeps (snapshots.py);
-- `ds`, a library's published components and styles (catalog.py).
+- `ds`, a library's published components and styles (catalog.py);
+- `libs`, what a file takes from libraries and what it has to publish (library_report.py).
 
 It reaches figaro.py's own functions (`_exec`, `_emit`, `node_expr`)
 through `CLI`, which figaro.py sets with attach() — importing it from here
@@ -30,7 +31,8 @@ import figma_links
 
 # This module loads on every call of the CLI, so what only some commands need is imported
 # where it is used: subprocess, tempfile (starting the bridge), http.client (`fetch`; email
-# and ssl come with it), the text of `inspect`, `comments` and `notes`, snapshots.py and catalog.py.
+# and ssl come with it), the text of `inspect`, `comments` and `notes`, snapshots.py, catalog.py and
+# library_report.py.
 
 HERE = Path(__file__).resolve().parent
 START = HERE / "start-bridge.sh"
@@ -853,6 +855,13 @@ def cmd_ds(args):
     return catalog.run(args, CLI)
 
 
+# ─── libs ────────────────────────────────────────────────────────────────
+
+def cmd_libs(args):
+    import library_report
+    return library_report.run(args, CLI)
+
+
 # ─── comments ────────────────────────────────────────────────────────────
 
 def cmd_comments(args):
@@ -1289,6 +1298,18 @@ def add_parsers(sub, common):
     p.add_argument("--refresh", action="store_true", help="read the library again now (by itself: after a day)")
     p.add_argument("--json", action="store_true", help="print the data as JSON")
     p.add_argument("--limit", type=above_zero, default=30, metavar="N", help="matches shown (default 30)")
+
+    p = sub.add_parser("libs", help="the libraries a file uses, what of them is dead or foreign, and "
+                                    "(--publish) what a library file has still to publish")
+    common(p)
+    p.add_argument("node_id", nargs="?", default=None, metavar="page|file|<layer>",
+                   help="what to look at: the open page (default), every page, a layer (an id or a "
+                        "link) or `sel`")
+    p.add_argument("--publish", action="store_true",
+                   help="the file's own components, styles and variables that are new or changed since "
+                        "it was last published; publishes nothing")
+    p.add_argument("--json", action="store_true", help="print the data as JSON")
+    p.add_argument("--all", action="store_true", help="every line (30 a section without it)")
 
     p = sub.add_parser("notes", help="the designer's answer to the reviewer's notes on what you changed "
                                      "(after figaro done says the reviewer is on); read once")

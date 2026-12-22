@@ -1549,7 +1549,8 @@ def test_an_ipv6_bridge_is_asked_with_the_host_in_brackets(monkeypatch, host):
 
 # What the CLI loads on every call costs time on every call (tens of ms together); a command that
 # needs more imports it where it is used.
-HEAVY = ("http.client", "urllib.request", "urllib.error", "subprocess", "tempfile", "ssl", "snapshots", "catalog")
+HEAVY = ("http.client", "urllib.request", "urllib.error", "subprocess", "tempfile", "ssl", "snapshots", "catalog",
+         "library_report")
 LOADED = ("import sys; sys.path.insert(0, %r); sys.argv = ['figaro'] + %r\n"
           "import figaro\n"
           "try:\n"

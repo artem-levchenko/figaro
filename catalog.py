@@ -72,7 +72,10 @@ def load(key):
 
 def save(catalogue):
     """Keep it, readable only by the user, in one replace."""
-    path = path_of(catalogue["fileKey"])
+    _write(path_of(catalogue["fileKey"]), catalogue)
+
+
+def _write(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         os.chmod(path.parent, 0o700)
@@ -82,7 +85,7 @@ def save(catalogue):
     try:
         fd = os.open(str(part), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(catalogue, ensure_ascii=False, separators=(",", ":")))
+            f.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
         try:
             os.chmod(part, 0o600)
         except OSError:
@@ -128,6 +131,43 @@ def kept():
         return sorted(p.stem for p in folder().glob("*.json") if KEY.match(p.stem))
     except OSError:
         return []
+
+
+# ─── what Figma said about single keys (`libs`) ──────────────────────────
+
+def keys_path():
+    return folder() / "_keys.json"  # no file key starts with "_", so `kept` passes it by
+
+
+def _kept_about_keys(part, sound):
+    try:
+        data = json.loads(keys_path().read_text(encoding="utf-8"))
+        if data.get("version") == VERSION:
+            return {k: a for k, a in data[part].items()
+                    if isinstance(a, dict) and isinstance(a.get("at"), (int, float)) and sound(a)}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        pass
+    return {}
+
+
+def key_answers():
+    """{"components:<key>" or "styles:<key>": {file, at} or {gone: True, at}}: which file a key
+    is from, or that Figma's REST API had no such published thing at `at`."""
+    try:
+        os.utime(keys_path())  # it was used: `_sweep` leaves it
+    except OSError:
+        pass
+    return _kept_about_keys("keys", lambda a: a.get("gone") is True or isinstance(a.get("file"), str))
+
+
+def file_names():
+    """{file key: {name, at}}: what the files of those keys are called."""
+    return _kept_about_keys("names", lambda a: isinstance(a.get("name"), str))
+
+
+def keep_keys(new, names=None):
+    _write(keys_path(), {"version": VERSION, "keys": dict(key_answers(), **new),
+                         "names": dict(file_names(), **(names or {}))})
 
 
 # ─── reading ─────────────────────────────────────────────────────────────
