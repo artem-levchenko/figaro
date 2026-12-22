@@ -140,9 +140,11 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   `DONE_FRAMES`, none over `DONE_LAYERS` (2000; `snap` takes 20000), within `DONE_BUDGET`. The script sizes
   each frame first and reads the small ones first, and one that fails or runs out of time doesn't lose the
   others. `diff` also reads each instance's main component (`own`), so what a swap or a variant switch brings
-  by itself is not told. A failure is one ⚠ line and `done` succeeds. A report lists 30 changed layers per script
-  (`plugin/code.js` `ITEMS_MAX`), so a frame changed only past them is not named. An older bridge sends no
-  `snap`.
+  by itself is not told. All of `done`'s share is within `DONE_WAIT`: one pass over each older snapshot's text
+  (`holding`), then the read with what is left. A failure is one ⚠ line and `done` succeeds. A report lists 30
+  changed layers per script (`plugin/code.js` `ITEMS_MAX`), so `snap` has `partial: true` after a cut report, or
+  a script that failed or ran out of time with changes, and `done` says that not everything was kept. An older
+  bridge sends no `snap`.
 - `bridge_board.py` — what every plugin window shows (the `board`: each file's agents — at work from their
   first script until five quiet minutes or `figaro done`, its note, a failed last script, the user's Stop —
   and recent changes; a read leaves a done or a Stop on show, and `figaro doctor`'s checks (`probe`) stay

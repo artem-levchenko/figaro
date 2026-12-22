@@ -20,6 +20,7 @@ from test_bridge import make_client, run
 from test_cli import FakeBridge, cli, no_autostart  # noqa: F401  (the fixture)
 from test_exec import CAPS as OLD_CAPS, FakePlugin
 
+KEY = "K" * 22  # a made-up key in the form of Figma's
 needs_node = pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
 
 # ─── the script, on a stub of Figma ──────────────────────────────────────
@@ -398,6 +399,22 @@ AL = {"mode": "HORIZONTAL", "pad": [12, 12, 12, 12], "wrap": False, "gap": 8, "m
     ({}, {"rot": 45}, ["rotation 0° → 45°"]),
     ({}, {"opacity": 0.5}, ["opacity 100% → 50%"]),
     ({}, {"blend": "MULTIPLY"}, ["blend mode pass through → multiply"]),
+    # shares of 1 are compared finer than pixels
+    ({"opacity": 0.1}, {"opacity": 0.11}, ["opacity 10% → 11%"]),
+    ({}, {"opacity": 0.99}, ["opacity 100% → 99%"]),
+    ({"opacity": 0.5, "vars": {"opacity": {"id": "V:o", "name": "Dim"}}},
+     {"opacity": 0.51, "vars": {"opacity": {"id": "V:o", "name": "Dim"}}}, ["opacity Dim: value 50% → 51%"]),
+    ({"fills": [dict(solid("#000000"), opacity=0.04)]}, {"fills": [dict(solid("#000000"), opacity=0.05)]},
+     ["fill #000000 4% → #000000 5%"]),
+    ({"fills": [{"type": "GRADIENT_LINEAR", "stops": [{"at": 0.5, "color": "#000000"}]}]},
+     {"fills": [{"type": "GRADIENT_LINEAR", "stops": [{"at": 0.51, "color": "#000000"}]}]},
+     ["fill linear gradient(#000000) changed"]),
+    ({"fills": [{"type": "GRADIENT_LINEAR", "stops": [{"at": 0, "color": "#000000", "a": 0.5}]}]},
+     {"fills": [{"type": "GRADIENT_LINEAR", "stops": [{"at": 0, "color": "#000000", "a": 0.49}]}]},
+     ["fill linear gradient(#000000) changed"]),
+    ({"effects": [{"type": "DROP_SHADOW", "color": "#000000", "alpha": 0.25}]},
+     {"effects": [{"type": "DROP_SHADOW", "color": "#000000", "alpha": 0.26}]},
+     ["effect drop shadow #000000 25% → drop shadow #000000 26%"]),
     ({}, {"radius": [8, 8, 8, 8]}, ["radius 0 → 8"]),
     ({"radius": [8, 8, 8, 8]}, {"radius": [8, 8, 0, 0]}, ["radius 8 → 8 8 0 0"]),
     ({}, {"clip": True}, ["clips content"]),
@@ -422,7 +439,8 @@ AL = {"mode": "HORIZONTAL", "pad": [12, 12, 12, 12], "wrap": False, "gap": 8, "m
     ({"strokes": [solid("#000000")], "strokeWeight": [1, 1, 1, 1], "strokeAlign": "INSIDE"},
      {"strokes": [solid("#000000")], "strokeWeight": [2, 2, 2, 2], "strokeAlign": "CENTER"},
      ["stroke weight 1 → 2", "stroke align inside → center"]),
-    ({}, {"effects": [{"type": "DROP_SHADOW", "color": "#000000 25%", "offset": [0, 4], "radius": 8}]},
+    ({}, {"effects": [{"type": "DROP_SHADOW", "color": "#000000", "alpha": 0.25, "offset": [0, 4],
+                       "radius": 8}]},
      ["effect added: drop shadow #000000 25% offset 0 4 blur 8"]),
     ({"effects": [{"type": "LAYER_BLUR", "radius": 4}]}, {"effects": [{"type": "LAYER_BLUR", "radius": 8}]},
      ["effect layer blur 4 → layer blur 8"]),
@@ -484,6 +502,7 @@ def test_a_long_text_is_cut_around_the_first_difference():
 def test_a_number_that_only_rounds_differently_is_no_change():
     assert texts({"x": 1.0, "w": 100}, {"x": 1.019, "w": 100.01}) == []
     assert texts({"x": 1.0}, {"x": 1.03}) == ["moved 1, 0 → 1.03, 0"]
+    assert texts({"opacity": 0.5}, {"opacity": 0.5001}) == []
 
 
 def test_an_auto_layout_child_that_was_only_pushed_is_no_change():
@@ -567,45 +586,105 @@ def test_instance_overrides_new_reset_and_after_a_variant_switch():
     assert lines(instance(), instance(override("#000000", ("locked",)))) == []
 
 
+def layer_override(path, fill, mains=None, fields=("fills",)):
+    x = {"path": path, "fields": list(fields), "state": node("s", path[-1], fills=[solid(fill)]),
+         "base": node("b", path[-1], fills=[solid("#111111")])}
+    if mains:
+        x["mains"] = mains
+    return x
+
+
+def a_list(over):
+    return node("1:9", "List", "INSTANCE", inst={"main": {"id": "5:0", "name": "List"}, "props": {}, "over": over})
+
+
+def test_an_override_moved_between_two_layers_of_one_name_is_two_changes():
+    row = [[1, "5:1"]]  # both rows are instances of the same component
+    before = a_list({"I1:9;1:1;5:1": layer_override(["Item", "Label"], "#ff0000", row)})
+    after = a_list({"I1:9;1:2;5:1": layer_override(["Item", "Label"], "#ff0000", row)})
+    assert [snapshots.entry_line(e) for e in snapshots.compare(before, after)] == [
+        "List > Item > Label (I1:9;1:2;5:1): fill #111111 → #ff0000",
+        "List > Item > Label (I1:9;1:1;5:1): fill #ff0000 → #111111 (override reset)",
+    ]
+
+
+def test_a_swapped_nested_instance_pairs_its_layers_by_name():
+    def nested(main):
+        return {"path": ["Icon"], "fields": ["mainComponent"],
+                "state": node("I1:9;2:0", "Icon", "INSTANCE", inst={"main": {"id": main, "name": main}, "props": {}}),
+                "base": node("2:0", "Icon", "INSTANCE", inst={"main": {"id": "A", "name": "A"}, "props": {}})}
+
+    def lines(a, b):
+        return [snapshots.entry_line(e) for e in snapshots.compare(a_list(a), a_list(b))]
+
+    before = {"I1:9;2:0;3:1": layer_override(["Icon", "Shape"], "#ff0000", [[1, "A"]])}
+    kept = {"I1:9;2:0": nested("B"), "I1:9;2:0;4:1": layer_override(["Icon", "Shape"], "#ff0000", [[1, "B"]])}
+    assert lines(before, kept) == ["List > Icon (I1:9;2:0): component A → B"]
+    # not kept: what the layer shows now is the new component's, which wasn't read
+    assert lines(before, {"I1:9;2:0": nested("B")}) == [
+        "List > Icon (I1:9;2:0): component A → B",
+        "List > Icon > Shape (I1:9;2:0;3:1): fill was #ff0000 (override gone with the swap)",
+    ]
+
+
+@needs_node
+def test_the_script_names_the_components_of_the_instances_above_an_override():
+    spec = design()
+    card = spec["pages"][0]["children"][0]["children"][0]
+    chip = next(c for c in card["children"] if c["id"] == "1:30")
+    chip["children"].append(layer("I1:30;5:9", "Icon", "INSTANCE", main="6:1", componentProperties={},
+                                  overrides=[], children=[layer("I1:30;5:9;6:2", "Shape", "RECTANGLE")]))
+    chip["overrides"] = [{"id": "I1:30;5:9;6:2", "overriddenFields": ["fills"]},
+                         {"id": "I1:30;5:3", "overriddenFields": ["fills"]}]
+    over = read(spec)[0]["results"][0]["tree"]["kids"][1]["inst"]["over"]
+    assert over["I1:30;5:9;6:2"]["mains"] == [[1, "6:1"]] and "mains" not in over["I1:30;5:3"]
+
+
 # ─── the files ───────────────────────────────────────────────────────────
 
 def a_record(node_id="1:10", tree=None, taken=None, **kw):
     r = {"version": snapshots.VERSION, "taken": taken or time.time(), "how": "snap", "by": None,
-         "file": "Draft", "fileKey": "KEY", "node": node_id, "page": {"id": "0:1", "name": "Page 1"},
+         "file": "Draft", "fileKey": KEY, "node": node_id, "page": {"id": "0:1", "name": "Page 1"},
          "parent": {"id": "0:1", "name": "Page 1", "type": "PAGE"}, "top": True, "pageTop": [node_id],
          "tree": tree or node(node_id, "Card")}
     return dict(r, **kw)
 
 
 def test_snapshots_are_private_files_and_one_a_layer():
-    snapshots.save("KEY", [a_record()])
-    snapshots.save("KEY", [a_record(tree=node("1:10", "Card", kids=[node("I1:2;3:4")]))])
-    [path] = snapshots.folder("KEY").iterdir()
+    snapshots.save(KEY, [a_record()])
+    snapshots.save(KEY, [a_record(tree=node("1:10", "Card", kids=[node("I1:2;3:4")]))])
+    [path] = snapshots.folder(KEY).iterdir()
     assert path.name == "1-10.json"
-    assert snapshots.path_of("KEY", "I1:2;3:4").name == "I1-2_3-4.json"
-    record, why = snapshots.load("KEY", "1:10")
+    assert snapshots.path_of(KEY, "I1:2;3:4").name == "I1-2_3-4.json"
+    record, why = snapshots.load(KEY, "1:10")
     assert why is None and record["tree"]["kids"][0]["id"] == "I1:2;3:4"
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o600
         assert path.parent.stat().st_mode & 0o777 == 0o700
         assert path.parent.parent.stat().st_mode & 0o777 == 0o700
-    assert snapshots.holding("KEY", ["I1:2;3:4"]) == ["1:10"]
-    assert snapshots.holding("KEY", ["3:4"]) == []
-    assert snapshots.find_inside("KEY", "I1:2;3:4")["node"] == "1:10"
+    assert snapshots.holding(KEY, ["I1:2;3:4"]) == (["1:10"], True)
+    assert snapshots.holding(KEY, ["3:4"]) == ([], True)
+    assert snapshots.find_inside(KEY, "I1:2;3:4")["node"] == "1:10"
 
 
-def test_a_file_without_a_key_goes_by_its_name():
-    assert snapshots.file_id(None, "My/draft é") == "name-My_draft_"
-    assert snapshots.file_id("AbC123", "x") == "AbC123"
+def test_a_file_without_a_key_goes_by_its_name_and_a_hash_of_it():
+    assert snapshots.file_id(KEY, "x") == KEY
+    a, b = snapshots.file_id(None, "Σχέδιο"), snapshots.file_id(None, "Δοκιμή")
+    assert a != b and a.startswith("name-_-") and snapshots.file_id(None, "Σχέδιο") == a
+    assert snapshots.file_id(None, "My draft") != snapshots.file_id(None, "My_draft")
+    assert len(snapshots.file_id(None, "x" * 900)) < 80
+    # what is no Figma key never becomes a path
+    for bad in ("..", "a/b", "K" * 21):
+        assert snapshots.file_id(bad, "x").startswith("name-x-")
 
 
 @pytest.mark.parametrize("content", ["{", "[1]", '{"version": 2}', "\xff"])
 def test_a_broken_snapshot_is_reported_not_used(content):
-    snapshots.folder("KEY").mkdir(parents=True)
-    snapshots.path_of("KEY", "1:10").write_bytes(content.encode("latin-1"))
-    record, why = snapshots.load("KEY", "1:10")
+    snapshots.folder(KEY).mkdir(parents=True)
+    snapshots.path_of(KEY, "1:10").write_bytes(content.encode("latin-1"))
+    record, why = snapshots.load(KEY, "1:10")
     assert record is None and ("broken" in why or "can't be read" in why)
-    records, broken = snapshots.load_all("KEY")
+    records, broken = snapshots.load_all(KEY)
     assert records == [] and len(broken) == 1
 
 
@@ -613,15 +692,78 @@ def test_old_snapshots_and_those_past_sixty_go():
     old = time.time() - (snapshots.KEEP_DAYS + 1) * 86400
     snapshots.save("OTHER", [a_record("9:9")])
     os.utime(snapshots.path_of("OTHER", "9:9"), (old, old))
-    snapshots.save("KEY", [a_record(f"1:{i}") for i in range(30)])
+    snapshots.save(KEY, [a_record(f"1:{i}") for i in range(30)])
     past = time.time() - 1000
-    for path in snapshots.folder("KEY").iterdir():
+    for path in snapshots.folder(KEY).iterdir():
         os.utime(path, (past, past))
-    snapshots.save("KEY", [a_record(f"2:{i}") for i in range(40)])
-    names = {p.name for p in snapshots.folder("KEY").iterdir()}
+    snapshots.save(KEY, [a_record(f"2:{i}") for i in range(40)])
+    names = {p.name for p in snapshots.folder(KEY).iterdir()}
     assert len(names) == snapshots.KEEP_PER_FILE
     assert {f"2-{i}.json" for i in range(40)} <= names
     assert not snapshots.folder("OTHER").exists()  # the old one, and its empty folder
+
+
+def test_a_write_that_fails_leaves_no_half_file(monkeypatch):
+    def full(*a):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(snapshots.os, "replace", full)
+    with pytest.raises(OSError):
+        snapshots.save(KEY, [a_record()])
+    assert list(snapshots.folder(KEY).iterdir()) == []
+
+
+class Clock:
+    """_clock for the test: time passes only when a snapshot's text is looked through."""
+
+    def __init__(self, monkeypatch, per_file):
+        self.now, self.looks = 100.0, 0
+        named = snapshots._named
+
+        def look(text):
+            self.looks += 1
+            self.now += per_file
+            return named(text)
+
+        monkeypatch.setattr(snapshots, "_clock", lambda: self.now)
+        monkeypatch.setattr(snapshots, "_named", look)
+
+
+def many_snapshots():
+    snapshots.save(KEY, [a_record(f"1:{i}", tree=node(f"1:{i}", "F", kids=[node(f"2:{i}")])) for i in range(30)])
+
+
+def done_with(clock_per_file, monkeypatch, **snap):
+    many_snapshots()
+    clock = Clock(monkeypatch, clock_per_file)
+    calls = []
+
+    def request(method, path, payload, timeout):
+        calls.append((payload, timeout))
+        return 200, answer(result())
+
+    lines = snapshots.after_done(dict({"fileKey": KEY, "changed": ["2:1", "2:2"], "removed": []}, **snap), request)
+    return clock, calls, lines
+
+
+def test_done_looks_once_through_each_old_snapshot(monkeypatch):
+    clock, [(payload, timeout)], lines = done_with(0.001, monkeypatch)
+    assert clock.looks == 30  # once a file, however many layers changed
+    assert timeout == pytest.approx(snapshots.DONE_WAIT - 0.03)
+    assert lines and "not everything" not in lines[0]
+
+
+def test_done_stops_looking_in_time_and_leaves_the_read_the_rest(monkeypatch):
+    clock, [(payload, timeout)], lines = done_with(0.4, monkeypatch)
+    assert clock.looks == 3  # it had 1 s of the 3 for that
+    assert timeout == pytest.approx(3 - 1.2) and payload["timeout"] == pytest.approx(3 - 1.2)
+    assert "not everything you changed was kept" in lines[0] and "figaro snap <frame>" in lines[0]
+
+
+def test_done_sends_nothing_when_the_time_is_gone(monkeypatch):
+    clock, calls, lines = done_with(5, monkeypatch)
+    assert clock.looks == 1 and calls == []
+    assert "the 3 s were gone" in lines[0] and "from before these changes" in lines[0]
 
 
 # ─── snap and diff, the commands ─────────────────────────────────────────
@@ -634,7 +776,7 @@ def result(node_id="1:10", tree=None, **kw):
 
 
 def answer(*results, **kw):
-    return {"ok": True, "value": dict({"fileKey": "KEY", "file": "Draft", "results": list(results),
+    return {"ok": True, "value": dict({"fileKey": KEY, "file": "Draft", "results": list(results),
                                        "more": 0, "pageTops": {"0:1": ["1:10"]}, "counts": {}}, **kw)}
 
 
@@ -643,7 +785,7 @@ def test_snap_keeps_the_layer_and_says_so(monkeypatch, capsys):
     assert code == 0
     assert 'kept how "Card" FRAME 1:10 looks now (1 layer)' in out and "figaro diff" in err
     assert calls[0]["quick"] is True
-    record, _ = snapshots.load("KEY", "1:10")
+    record, _ = snapshots.load(KEY, "1:10")
     assert (record["how"], record["top"], record["pageTop"]) == ("snap", True, ["1:10"])
 
 
@@ -653,15 +795,15 @@ def test_snap_refuses_a_layer_over_the_limit_and_the_file_alias(monkeypatch, cap
     code, out, err, _ = cli(monkeypatch, capsys, "snap", "1:10", "1:11", "1:12", bridge_reply=reply)
     assert code == 1
     assert "over 20000 layers: snap the frames inside it" in err and "no node 1:11" in err
-    assert snapshots.load("KEY", "1:12")[0] and snapshots.load("KEY", "1:10") == (None, None)
+    assert snapshots.load(KEY, "1:12")[0] and snapshots.load(KEY, "1:10") == (None, None)
     code, _, _, calls = cli(monkeypatch, capsys, "snap", "file", bridge_reply=answer())
     assert code != 0 and not calls
 
 
 def test_diff_compares_with_the_snapshot_and_keeps_it(monkeypatch, capsys):
-    snapshots.save("KEY", [a_record(by="designer", how="done",
+    snapshots.save(KEY, [a_record(by="designer", how="done",
                                     tree=node("1:10", "Card", fills=[solid("#999999", GRAY)]))])
-    before = snapshots.path_of("KEY", "1:10").read_bytes()
+    before = snapshots.path_of(KEY, "1:10").read_bytes()
     reply = answer(result(tree=node("1:10", "Card", fills=[solid("#0055ff", BLUE)])))
     for _ in range(2):  # diff never changes the snapshot: it can run again
         code, out, _, calls = cli(monkeypatch, capsys, "diff", "1:10", bridge_reply=reply)
@@ -670,11 +812,11 @@ def test_diff_compares_with_the_snapshot_and_keeps_it(monkeypatch, capsys):
     assert "may be the designer's changes or another agent's" in out
     assert "Card (1:10): fill Gray/500 → Blue/600" in out
     assert out.count("figma.com") == 1
-    assert snapshots.path_of("KEY", "1:10").read_bytes() == before
+    assert snapshots.path_of(KEY, "1:10").read_bytes() == before
 
 
 def test_diff_with_no_changes_is_one_line(monkeypatch, capsys):
-    snapshots.save("KEY", [a_record()])
+    snapshots.save(KEY, [a_record()])
     code, out, _, _ = cli(monkeypatch, capsys, "diff", "1:10", bridge_reply=answer(result()))
     assert code == 0 and out.startswith('no changes in "Card" FRAME 1:10 since ') and out.count("\n") == 1
 
@@ -682,7 +824,7 @@ def test_diff_with_no_changes_is_one_line(monkeypatch, capsys):
 def test_diff_uses_an_ancestor_s_snapshot_for_the_part_asked(monkeypatch, capsys):
     inner = node("1:20", "Button", al=AL, kids=[node("1:21", "Label")])
     tree = node("1:10", "Card", kids=[inner, node("1:30", "Other")])
-    snapshots.save("KEY", [a_record(tree=tree)])
+    snapshots.save(KEY, [a_record(tree=tree)])
     now = copy.deepcopy(inner)
     now["al"] = dict(AL, gap=16)
     asked = result("1:20", tree=now, name="Button", top=False, parent={"id": "1:10", "name": "Card"},
@@ -700,7 +842,7 @@ def test_diff_uses_an_ancestor_s_snapshot_for_the_part_asked(monkeypatch, capsys
 
 def test_diff_of_a_layer_inside_an_instance_compares_the_instance(monkeypatch, capsys):
     chip = node("1:30", "Chip", "INSTANCE", inst={"main": {"id": "5:2", "name": "Chip"}, "props": {}})
-    snapshots.save("KEY", [a_record(tree=node("1:10", "Card", kids=[chip]))])
+    snapshots.save(KEY, [a_record(tree=node("1:10", "Card", kids=[chip]))])
     inside = result("I1:30;5:3", name="Badge", type="TEXT", top=False, chain=[
         {"id": "1:30", "name": "Chip", "type": "INSTANCE"}, {"id": "1:10", "name": "Card", "type": "FRAME"}],
         tree=node("I1:30;5:3", "Badge", "TEXT"))
@@ -723,14 +865,14 @@ def test_a_text_bound_to_another_variable_is_told():
 def test_diff_without_a_snapshot_or_with_a_broken_one(monkeypatch, capsys):
     code, out, err, _ = cli(monkeypatch, capsys, "diff", "1:10", bridge_reply=answer(result()))
     assert code == 1 and "figaro snap" in err and not out
-    snapshots.folder("KEY").mkdir(parents=True)
-    snapshots.path_of("KEY", "1:10").write_text("{", encoding="utf-8")
+    snapshots.folder(KEY).mkdir(parents=True)
+    snapshots.path_of(KEY, "1:10").write_text("{", encoding="utf-8")
     code, _, err, _ = cli(monkeypatch, capsys, "diff", "1:10", bridge_reply=answer(result()))
     assert code == 1 and "is broken" in err and "figaro snap" in err
 
 
 def test_diff_of_a_removed_layer_and_of_one_never_there(monkeypatch, capsys):
-    snapshots.save("KEY", [a_record(tree=node("1:10", "Card", kids=[node("1:20", "Button", kids=[node("1:21")])]))])
+    snapshots.save(KEY, [a_record(tree=node("1:10", "Card", kids=[node("1:20", "Button", kids=[node("1:21")])]))])
     gone = answer({"id": "1:20", "gone": True, "error": "no node 1:20"})
     code, out, _, _ = cli(monkeypatch, capsys, "diff", "1:20", bridge_reply=gone)
     assert code == 0 and "removed: Button (FRAME 1:20, 1 layer inside)" in out
@@ -742,7 +884,7 @@ def test_diff_of_a_removed_layer_and_of_one_never_there(monkeypatch, capsys):
 def test_diff_prints_sixty_layers_unless_all_and_json_has_the_data(monkeypatch, capsys):
     before = node("1:10", "Card", kids=[node(f"2:{i}", f"r{i}") for i in range(70)])
     after = node("1:10", "Card", kids=[node(f"2:{i}", f"r{i}", x=5) for i in range(70)])
-    snapshots.save("KEY", [a_record(tree=before)])
+    snapshots.save(KEY, [a_record(tree=before)])
     reply = answer(result(tree=after))
     _, out, _, _ = cli(monkeypatch, capsys, "diff", "1:10", bridge_reply=reply)
     assert "70 layers changed" in out and out.count("moved 0, 0") == 60 and "… 10 more layers: --all" in out
@@ -757,12 +899,12 @@ def test_diff_prints_sixty_layers_unless_all_and_json_has_the_data(monkeypatch, 
 
 
 def test_diff_page_compares_every_snapped_frame_and_names_new_ones(monkeypatch, capsys):
-    snapshots.save("KEY", [
+    snapshots.save(KEY, [
         a_record(pageTop=["1:10", "1:50", "1:60"], taken=time.time() - 60),
         a_record("1:50", tree=node("1:50", "Old"), pageTop=["1:10", "1:50", "1:60"]),
         a_record("1:21", tree=node("1:21", "Inner"), top=False),
     ])
-    page = {"ok": True, "value": {"fileKey": "KEY", "file": "Draft", "page": {"id": "0:1", "name": "Page 1"},
+    page = {"ok": True, "value": {"fileKey": KEY, "file": "Draft", "page": {"id": "0:1", "name": "Page 1"},
                                   "top": [{"id": i, "name": n, "type": "FRAME", "parent": "0:1"} for i, n in
                                           (("1:10", "Card"), ("1:60", "Was there"), ("1:70", "Fresh"))]}}
     read_ = answer(result(tree=node("1:10", "Card", w=120)), {"id": "1:50", "gone": True},
@@ -778,17 +920,30 @@ def test_diff_page_compares_every_snapped_frame_and_names_new_ones(monkeypatch, 
 
 
 def test_diff_page_without_snapshots(monkeypatch, capsys):
-    page = {"ok": True, "value": {"fileKey": "KEY", "file": "Draft", "page": {"id": "0:1", "name": "Page 1"},
+    page = {"ok": True, "value": {"fileKey": KEY, "file": "Draft", "page": {"id": "0:1", "name": "Page 1"},
                                   "top": []}}
     code, _, err, _ = cli(monkeypatch, capsys, "diff", "page", bridge_reply=page)
     assert code == 1 and "figaro snap" in err
+
+
+@pytest.mark.parametrize("layers, said", [
+    ([None], "nothing compared"),
+    ([None, []], "not all compared"),
+])
+def test_diff_page_with_a_frame_not_compared_does_not_say_no_changes(layers, said):
+    since = {"taken": time.time(), "how": "snap", "by": None, "node": "1:1"}
+    groups = [dict({"node": {"id": f"1:{i}", "name": "Home", "type": "FRAME"}, "since": since, "layers": got or []},
+                   **({} if got is not None else {"note": "has over 20000 layers: not compared"}))
+              for i, got in enumerate(layers)]
+    out = snapshots.render_page({"page": {"id": "0:1", "name": "Page 1"}, "added": [], "snapped": groups})
+    assert out[0].endswith(said) and "has over 20000 layers: not compared" in "\n".join(out)
 
 
 # ─── done ────────────────────────────────────────────────────────────────
 
 def done_reply(changed=("1:21",), removed=()):
     return {"ok": True, "file": "Draft", "text": "hi",
-            "snap": {"fileKey": "KEY", "changed": list(changed), "removed": list(removed)}}
+            "snap": {"fileKey": KEY, "changed": list(changed), "removed": list(removed)}}
 
 
 def test_done_keeps_the_frames_the_agent_changed(monkeypatch, capsys):
@@ -797,9 +952,9 @@ def test_done_keeps_the_frames_the_agent_changed(monkeypatch, capsys):
     assert code == 0
     assert 'kept how 2 frames look now: "figaro diff" shows what changes in them later' in err
     assert calls[1]["quick"] is True and calls[1]["probe"] is True and calls[1]["agent"] == "designer"
-    assert calls[1]["target"] == "KEY" and calls[1]["timeout"] == snapshots.DONE_RUN
+    assert calls[1]["target"] == KEY and calls[1]["timeout"] == snapshots.DONE_RUN
     assert '"frames": true' in calls[1]["code"] and '"maxRoots": 10' in calls[1]["code"]
-    record, _ = snapshots.load("KEY", "1:10")
+    record, _ = snapshots.load(KEY, "1:10")
     assert (record["how"], record["by"]) == ("done", "designer")
 
 
@@ -811,18 +966,36 @@ def test_done_names_what_it_did_not_keep(monkeypatch, capsys):
     assert code == 0
     assert '"Big" 1:30 (over 2000 layers)' in err and '"Slow" 1:31 (out of time)' in err
     assert '"Odd" 1:32 (couldn\'t be read: boom)' in err
+    assert "an older snapshot, if there is one, is from before these changes" in err
     assert "2 more frames (at most 10 a done)" in err
 
 
+def test_done_says_that_not_everything_was_kept(monkeypatch, capsys):
+    reply = done_reply()
+    reply["snap"]["partial"] = True
+    code, _, err, _ = cli(monkeypatch, capsys, "done", bridge_reply=FakeBridge(reply, answer(result())))
+    [line] = [x for x in err.splitlines() if "kept" in x]  # one line says both
+    assert code == 0 and "kept how 1 frame looks now" in line
+    assert line.endswith('not everything you changed was kept for "figaro diff": figaro snap <frame> keeps one')
+    # nothing named at all, as after a script that failed midway
+    reply = done_reply(changed=())
+    reply["snap"]["partial"] = True
+    code, _, err, calls = cli(monkeypatch, capsys, "done", bridge_reply=reply)
+    assert code == 0 and len(calls) == 1
+    assert [x.strip() for x in err.splitlines() if "kept" in x] == [
+        'not everything you changed was kept for "figaro diff": figaro snap <frame> keeps one']
+
+
 def test_done_reads_again_the_snapshots_that_had_a_changed_or_removed_layer(monkeypatch, capsys):
-    snapshots.save("KEY", [a_record(tree=node("1:10", "Card", kids=[node("1:21")])),
+    snapshots.save(KEY, [a_record(tree=node("1:10", "Card", kids=[node("1:21")])),
                            a_record("1:50", tree=node("1:50", "Old"))])
     reply = answer(result(), {"id": "1:50", "gone": True})
     fake = FakeBridge(done_reply(changed=(), removed=("1:21", "1:50")), reply)
     code, _, _, calls = cli(monkeypatch, capsys, "done", bridge_reply=fake)
-    assert code == 0 and '"also": ["1:10", "1:50"]' in calls[1]["code"]
-    assert snapshots.load("KEY", "1:50") == (None, None)  # its frame is gone
-    assert snapshots.load("KEY", "1:10")[0]
+    job = json.loads(calls[1]["code"].split("const job = ", 1)[1].split(";\n", 1)[0])
+    assert code == 0 and sorted(job["also"]) == ["1:10", "1:50"]
+    assert snapshots.load(KEY, "1:50") == (None, None)  # its frame is gone
+    assert snapshots.load(KEY, "1:10")[0]
 
 
 @pytest.mark.parametrize("reply", [
@@ -875,5 +1048,35 @@ def test_done_answers_with_the_layers_changed_since_the_last_one():
             assert "snap" not in await (await c.post("/done", json={"agent": "a"})).json()
             await c.post("/exec", json={"code": "x", "agent": "a", "read_only": True})
             assert "snap" not in await (await c.post("/done", json={"agent": "a"})).json()
+        await c.close()
+    run(go())
+
+
+def test_done_is_told_when_a_report_did_not_name_everything():
+    changes = {"created": 0, "deleted": 0, "changed": 1, "items": [{"id": "1:21", "op": "~", "type": "TEXT"}]}
+    replies = {
+        "cut": {"value": 1, "changes": dict(changes, more=4)},
+        "cut top": {"value": 1, "changes": dict(changes, topMore=1)},
+        "failed": {"type": "error", "text": "boom", "changes": changes},
+        "failed early": {"type": "error", "text": "boom"},
+        "whole": {"value": 1, "changes": changes},
+    }
+
+    async def go():
+        c = await make_client()
+        async with FakePlugin(c, name="Draft", key="KEY1", caps=OLD_CAPS + ("board",),
+                              reply=lambda m: replies.get(m["code"], {"value": 1}), delay=0) as p:
+            async def done(code, **body):
+                await c.post("/exec", json=dict({"code": code, "agent": "a"}, **body))
+                return (await (await c.post("/done", json={"agent": "a"})).json()).get("snap")
+
+            for code in ("cut", "cut top", "failed"):
+                assert (await done(code))["partial"] is True, code
+                assert "snap" not in await (await c.post("/done", json={"agent": "a"})).json()  # told once
+            assert await done("failed early") is None
+            assert "partial" not in await done("whole")
+            assert await done("cut", read_only=True) is None
+            p.delay = 1.3  # longer than the script's time and the bridge's grace after it
+            assert (await done("slow", timeout=0.1))["partial"] is True
         await c.close()
     run(go())

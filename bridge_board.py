@@ -311,6 +311,8 @@ def finished(entry, mtype, fields, result):
     now = time.time()
     f = _file(key)
     a = _agent(f, name)
+    if mtype == "exec" and _unreported(fields, result):
+        a["partial"] = True
     if entry.get("stopped"):
         changed()
         return
@@ -337,6 +339,19 @@ def finished(entry, mtype, fields, result):
     changed()
 
 
+def _unreported(fields, result):
+    """Whether a script may have changed layers its report doesn't name: a list that was cut,
+    or a script that failed, or lost its window, on the way. `done` then says so (snapshots.py)."""
+    if fields.get("readOnly"):
+        return False
+    changes = result.get("changes")
+    changes = changes if isinstance(changes, dict) else {}
+    if result.get("type") == "error":
+        return result.get("text") == bridge.DISCONNECTED or any(
+            changes.get(k) for k in ("created", "deleted", "changed"))
+    return bool(changes.get("more") or changes.get("topMore"))
+
+
 def _removed(a, changes):
     """The layers a script of the agent removed, until its next done (`snap` there): the changed
     ones are the Reviewer's (bridge_review.TRACK)."""
@@ -358,6 +373,8 @@ def timed_out(entry, mtype, fields, timeout):
     f = _file(key)
     a = _agent(f, name)
     _touch(a, now, bool((fields or {}).get("readOnly")))
+    if not (fields or {}).get("readOnly"):
+        a["partial"] = True  # it may still be changing layers, and no report of it is tracked
     a["error"] = {"text": f"timed out after {timeout:g} s: it may still be running", "line": None,
                   "at": now}
     _add(f, {"agent": name, "at": now, "kind": "err", "summary": "Script timed out"})
@@ -585,11 +602,14 @@ async def done_handler(request: web.Request) -> web.Response:
     # `figaro diff` (snapshots.py). Read before the Reviewer's check takes the ids.
     ids = list(bridge_review.TRACK.get(doc, {}).get(_who(agent)) or {})
     removed = list(a.pop("removed", {}))
+    partial = a.pop("partial", False)
     review = await bridge_review.on_done(request, conn_id, info, doc, _who(agent))
     if review:
         reply["review"] = review
-    if ids or removed:
+    if ids or removed or partial:
         reply["snap"] = {"fileKey": info.get("fileKey"), "changed": ids, "removed": removed}
+        if partial:  # not all it changed is named here: `done` says so
+            reply["snap"]["partial"] = True
     return web.json_response(reply)
 
 

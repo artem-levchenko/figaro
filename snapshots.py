@@ -38,9 +38,14 @@ DONE_LAYERS = 2000     # and none with more layers than this: more take longer t
 DONE_QUEUE = 1.0       # seconds it waits for the file
 DONE_RUN = 2.0         # seconds the script may take on the bridge
 DONE_BUDGET = 1500     # ms after which the script starts no more layers
-DONE_WAIT = 3.0        # seconds `done` waits for the whole read, at most
+DONE_WAIT = 3.0        # seconds `done` waits for all of it: the older snapshots and the read
+DONE_LEAST = 0.5       # with less of them left, nothing is sent: a read given up midway holds the file
 PRINT_MAX = 60         # layers `diff` prints without --all
-TOL = 0.02             # a smaller difference between numbers is rounding
+TOL = 0.02             # px and degrees: a smaller difference is rounding
+SHARE_TOL = 0.0005     # the same for a share of 1: an opacity, an alpha, a gradient's stops
+SHARES = ("opacity", "alpha", "a", "at", "turn")  # the keys of a paint or an effect that hold shares
+_ID = re.compile(r'"id":"([^"\\]*)"')  # every id a snapshot file names
+_clock = time.monotonic
 
 WHO = "these may be the designer's changes or another agent's: Figaro can't tell who made them"
 
@@ -118,7 +123,10 @@ const effects = async (list) => {
     if (e.radius) x.radius = r(e.radius);
     if (e.spread) x.spread = r(e.spread);
     if (e.offset) x.offset = [r(e.offset.x), r(e.offset.y)];
-    if (e.color) x.color = hex(e.color) + (e.color.a !== undefined && e.color.a !== 1 ? " " + Math.round(e.color.a * 100) + "%" : "");
+    if (e.color) {
+      x.color = hex(e.color);
+      if (e.color.a !== undefined && e.color.a !== 1) x.alpha = r(e.color.a);
+    }
     for (const k of Object.keys(e.boundVariables || {})) {
       const v = await alias(e.boundVariables[k]);
       if (v) (x.vars || (x.vars = {}))[k] = v;
@@ -270,6 +278,15 @@ const baseId = (id) => {
   const parts = id.slice(1).split(";");
   return parts.length < 2 ? null : parts.length === 2 ? parts[1] : "I" + parts.slice(1).join(";");
 };
+const mainIds = new Map();  // a nested instance's id -> its main component's
+const mainId = async (i) => {
+  if (!mainIds.has(i.id)) {
+    let main = null;
+    try { main = await i.getMainComponentAsync(); } catch (e) { h.ck(); }
+    mainIds.set(i.id, main ? main.id : null);
+  }
+  return mainIds.get(i.id);
+};
 const overridesOf = async (n) => {
   const got = {};
   for (const ov of safe(() => n.overrides) || []) {
@@ -281,6 +298,14 @@ const overridesOf = async (n) => {
     for (let p = layer; p && p.id !== n.id; p = p.parent) path.unshift(p.name);
     const base = baseId(ov.id) && safe(() => figma.getNodeById(baseId(ov.id)));
     const x = { path, fields: ov.overriddenFields, state: await state(layer) };
+    // the components of the instances between: another one there means other layers, with other ids
+    const mains = [];
+    let depth = path.length;
+    for (let p = layer.parent; p && p.id !== n.id; p = p.parent) {
+      depth--;
+      if (p.type === "INSTANCE") mains.unshift([depth, await mainId(p)]);
+    }
+    if (mains.length) x.mains = mains;
     if (base) x.base = await state(base);
     got[ov.id] = x;
   }
@@ -434,8 +459,14 @@ def _safe(text):
 
 
 def file_id(file_key, file_name):
-    """What a file's snapshots are kept under: its key; without one, its name."""
-    return _safe(file_key) if file_key else "name-" + _safe(file_name)
+    """What a file's snapshots are kept under: its key; without one (or with what is no Figma
+    key, which must not become a path), its name and a hash of the name."""
+    if file_key and figma_links.FILE_KEY.match(file_key):
+        return file_key
+    import hashlib
+    name = str(file_name)
+    digest = hashlib.sha1(name.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+    return f"name-{_safe(name)[:60]}-{digest}"
 
 
 def folder(fid):
@@ -470,14 +501,21 @@ def save(fid, records):
     for r in records:
         path = path_of(fid, r["node"])
         part = path.with_name(f"{path.name}.{os.getpid()}.part")
-        fd = os.open(str(part), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")))
         try:
-            os.chmod(part, 0o600)
-        except OSError:
-            pass
-        os.replace(part, path)
+            fd = os.open(str(part), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")))
+            try:
+                os.chmod(part, 0o600)
+            except OSError:
+                pass
+            os.replace(part, path)
+        except BaseException:  # a full disk, Ctrl+C: no half a file is left behind
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            raise
         written.append(path)
     prune(fid, written)
 
@@ -518,6 +556,16 @@ def _valid(r):
             and isinstance(r.get("node"), str))
 
 
+def _parse(path, text):
+    try:
+        r = json.loads(text)
+    except (ValueError, RecursionError):
+        r = None
+    if not _valid(r):
+        return None, f"the snapshot {path} is broken"
+    return r, None
+
+
 def load_path(path):
     """(snapshot, None), (None, None) when there is none, or (None, why) when the file
     is not one this Figaro can read."""
@@ -527,13 +575,7 @@ def load_path(path):
         return None, None
     except (OSError, UnicodeDecodeError) as e:
         return None, f"the snapshot {path} can't be read ({e})"
-    try:
-        r = json.loads(text)
-    except (ValueError, RecursionError):
-        r = None
-    if not _valid(r):
-        return None, f"the snapshot {path} is broken"
-    return r, None
+    return _parse(path, text)
 
 
 def load(fid, node_id):
@@ -552,30 +594,55 @@ def load_all(fid):
     return records, broken
 
 
-def _ids(tree):
-    stack = [tree]
+def _walk(tree):
+    """(layer, its parent or None, the names from the top) of every layer of a snapshot's
+    tree, parents first, siblings in their order."""
+    stack = [(tree, None, [tree.get("name")])]
     while stack:
-        n = stack.pop()
-        yield n["id"]
-        stack.extend(n.get("kids") or [])
+        n, parent, path = stack.pop()
+        yield n, parent, path
+        stack.extend((c, n, path + [c.get("name")]) for c in reversed(n.get("kids") or []))
 
 
-def holding(fid, ids):
-    """The layers whose snapshot has one of `ids` inside (or is one of them)."""
+def _ids(tree):
+    return (n["id"] for n, _, _ in _walk(tree))
+
+
+def subtree(tree, node_id):
+    """(node, its parent node or None) in a snapshot's tree; (None, None) when it isn't there."""
+    return next(((n, parent) for n, parent, _ in _walk(tree) if n["id"] == node_id), (None, None))
+
+
+def _mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _named(text):
+    return _ID.findall(text)
+
+
+def holding(fid, ids, until=None):
+    """(the layers whose snapshot has one of `ids` inside or is one of them, whether every
+    snapshot was looked at). One pass over each file's text, and only a file that names one is
+    parsed; the newest first, none after `until` on _clock."""
     ids = set(ids)
-    needles = [f'"id":{json.dumps(i, ensure_ascii=False)}' for i in ids]
     roots = []
-    for path in sorted(folder(fid).glob("*.json")) if needles else []:
+    for path in sorted(folder(fid).glob("*.json"), key=_mtime, reverse=True) if ids else []:
+        if until is not None and _clock() >= until:
+            return roots, False
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        if not any(n in text for n in needles):
-            continue  # cheap: most snapshots don't have them
-        r, _ = load_path(path)
-        if r and ids.intersection(_ids(r["tree"])):
+        if ids.isdisjoint(_named(text)):
+            continue
+        r, _ = _parse(path, text)
+        if r and not ids.isdisjoint(_ids(r["tree"])):
             roots.append(r["node"])
-    return roots
+    return roots, True
 
 
 def find_inside(fid, node_id):
@@ -584,17 +651,6 @@ def find_inside(fid, node_id):
         if node_id in _ids(r["tree"]):
             return r
     return None
-
-
-def subtree(tree, node_id):
-    """(node, its parent node or None) in a snapshot's tree; (None, None) when it isn't there."""
-    stack = [(tree, None)]
-    while stack:
-        n, parent = stack.pop()
-        if n["id"] == node_id:
-            return n, parent
-        stack.extend((c, n) for c in n.get("kids") or [])
-    return None, None
 
 
 # ─── the comparison ───────────────────────────────────────────────────────
@@ -611,16 +667,16 @@ PADS = ("paddingTop", "paddingRight", "paddingBottom", "paddingLeft")
 WEIGHTS = ("strokeTopWeight", "strokeRightWeight", "strokeBottomWeight", "strokeLeftWeight")
 
 
-def same(a, b):
-    """Equal, numbers within rounding."""
+def same(a, b, tol=TOL):
+    """Equal, numbers within rounding: `tol`, and SHARE_TOL under the keys of SHARES."""
     if isinstance(a, bool) or isinstance(b, bool):
         return a is b
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return abs(a - b) < TOL - 1e-9
+        return abs(a - b) < tol - 1e-9
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+        return len(a) == len(b) and all(same(x, y, tol) for x, y in zip(a, b))
     if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+        return a.keys() == b.keys() and all(same(a[k], b[k], SHARE_TOL if k in SHARES else tol) for k in a)
     return a == b
 
 
@@ -650,20 +706,19 @@ def change(prop, before, after, text):
 
 class Side:
     """One value of a property: `ids` of the tokens behind it (variables, a style; None where a
-    part of it has none), `sig` to compare by, `label` (the token's name, else the value) and
-    `value` as text."""
+    part of it has none), `sig` to compare by (numbers within `tol`), `label` (the token's
+    name, else the value) and `value` as text. For a list of paints or effects: its `style`,
+    and `has`, whether there is anything."""
 
-    def __init__(self, ids, sig, label, value):
+    def __init__(self, ids, sig, label, value, tol=TOL, style=None, has=True):
         self.ids, self.sig, self.label, self.value = tuple(ids), sig, label, value
-
-    def key(self):
-        return self.ids, self.sig
+        self.tol, self.style, self.has = tol, style, has
 
 
 def tokened(prop, a, b):
     """The change from one Side to another, or None. A new token is "fill A → B"; the same token
     with another value is "fill A: value x → y"."""
-    if a.ids == b.ids and same(a.sig, b.sig):
+    if a.ids == b.ids and same(a.sig, b.sig, a.tol):
         return None
     if a.ids == b.ids and any(a.ids):
         what = f"value {a.value} → {b.value}" if a.value != b.value else "value changed"
@@ -708,7 +763,7 @@ def _paint_value(p):
     else:
         out = kind.lower()
     if p.get("opacity") is not None:
-        out += f" {round(p['opacity'] * 100)}%"
+        out += f" {num(p['opacity'] * 100)}%"
     if p.get("blend"):
         out += f" {p['blend'].lower()}"
     return out
@@ -716,42 +771,49 @@ def _paint_value(p):
 
 def _paint_side(paints, style):
     paints = paints if isinstance(paints, list) else []
+    has = bool(paints or style)
     sig = [{k: v for k, v in p.items() if k != "var"} for p in paints]
     for p in sig:  # a stop's token is in its own id; its name may change without the paint changing
         if p.get("stops"):
             p["stops"] = [dict(s, var=s["var"]["id"]) if s.get("var") else s for s in p["stops"]]
     value = ", ".join(_paint_value(p) for p in paints) or "none"
     if style:
-        return Side((style["id"],), sig, style["name"], value)
+        return Side((style["id"],), sig, style["name"], value, style=style, has=has)
     label = ", ".join(p["var"]["name"] if p.get("var") else _paint_value(p) for p in paints) or "none"
-    return Side([p["var"]["id"] if p.get("var") else None for p in paints], sig, label, value)
+    return Side([p["var"]["id"] if p.get("var") else None for p in paints], sig, label, value, has=has)
+
+
+def _listed(prop, a, b, extra=""):
+    """The change of a list that can have a style (fills, strokes, effects): added, removed,
+    another style, a new value of the same one, else as any tokened value."""
+    if b.has and not a.has:
+        return change(prop, None, b.label, f"{prop} added: {b.label}{extra}")
+    if a.has and not b.has:
+        return change(prop, a.label, None, f"{prop} removed (was {a.label})")
+    if not (a.style or b.style):
+        return tokened(prop, a, b)
+    if (a.style or {}).get("id") != (b.style or {}).get("id"):
+        return change(prop, a.label, b.label, f"{prop} style {a.label} → {b.label}")
+    c = tokened(f"{prop} style", a, b)
+    return c and dict(c, prop=prop)
 
 
 def paints_change(prop, a, a_style, b, b_style, extra=""):
     """A change of a fill or stroke list, with its style."""
     if a == "mixed" or b == "mixed":
         return None if a == b else change(prop, str(a), str(b), f"{prop} changed (mixed)")
-    sa, sb = _paint_side(a, a_style), _paint_side(b, b_style)
-    if not a and not a_style and (b or b_style):
-        return change(prop, None, sb.label, f"{prop} added: {sb.label}{extra}")
-    if not b and not b_style and (a or a_style):
-        return change(prop, sa.label, None, f"{prop} removed (was {sa.label})")
-    if a_style or b_style:
-        if (a_style or {}).get("id") != (b_style or {}).get("id"):
-            return change(prop, sa.label, sb.label, f"{prop} style {(a_style or {}).get('name', sa.label)} → "
-                                                    f"{(b_style or {}).get('name', sb.label)}")
-        if same(sa.sig, sb.sig):
-            return None
-        return change(prop, sa.value, sb.value, f"{prop} style {sb.label}: value {sa.value} → {sb.value}")
-    return tokened(prop, sa, sb)
+    return _listed(prop, _paint_side(a, a_style), _paint_side(b, b_style), extra)
 
 
 def _effect(e):
     name = e.get("type", "").replace("_", " ").lower()
     out = [name]
     v = e.get("vars") or {}
-    if v.get("color") or e.get("color"):
-        out.append(v["color"]["name"] if v.get("color") else e["color"])
+    if v.get("color"):
+        out.append(v["color"]["name"])
+    elif e.get("color"):
+        alpha = e.get("alpha")
+        out.append(e["color"] + (f" {num(alpha * 100)}%" if alpha is not None else ""))
     if e.get("offset"):
         out.append("offset " + " ".join(num(x) for x in e["offset"]))
     blur = "" if name.endswith("blur") else "blur "  # "layer blur 4", "drop shadow … blur 8"
@@ -765,6 +827,7 @@ def _effect(e):
 
 def _effect_side(effects, style):
     effects = effects or []
+    has = bool(effects or style)
     ids, sig, values = [], [], []
     for e in effects:
         v = e.get("vars") or {}
@@ -773,22 +836,9 @@ def _effect_side(effects, style):
         values.append(_effect(dict(e, vars={})))
     value = ", ".join(values) or "none"
     if style:
-        return Side((style["id"],), sig, style["name"], value)
-    return Side(ids or [None] * len(effects), sig, ", ".join(_effect(e) for e in effects) or "none", value)
-
-
-def effects_change(a, b):
-    ea, eb = a.get("effects"), b.get("effects")
-    sa, sb = a.get("effectStyle"), b.get("effectStyle")
-    x, y = _effect_side(ea, sa), _effect_side(eb, sb)
-    if not ea and not sa and (eb or sb):
-        return change("effect", None, y.label, f"effect added: {y.label}")
-    if not eb and not sb and (ea or sa):
-        return change("effect", x.label, None, f"effect removed (was {x.label})")
-    if (sa or {}).get("id") != (sb or {}).get("id"):
-        return change("effect", x.label, y.label,
-                      f"effect style {(sa or {}).get('name', x.label)} → {(sb or {}).get('name', y.label)}")
-    return tokened("effect", x, y)
+        return Side((style["id"],), sig, style["name"], value, style=style, has=has)
+    label = ", ".join(_effect(e) for e in effects) or "none"
+    return Side(ids or [None] * len(effects), sig, label, value, has=has)
 
 
 # ─── text ─────────────────────────────────────────────────────────────────
@@ -888,17 +938,6 @@ def _attr_change(word, a, b, chars, chars_same, side, one=tokened):
                                        f"{'mixed (' + after + ')' if len(ub) > 1 else after}")
 
 
-def _paint_word(word, a, b):
-    """A segment's fill, told as paints_change tells a layer's."""
-    if a.key() == b.key():
-        return None
-    if a.value == "none":
-        return change(word, None, b.label, f"{word} added: {b.label}")
-    if b.value == "none":
-        return change(word, a.label, None, f"{word} removed (was {a.label})")
-    return tokened(word, a, b)
-
-
 def text_changes(a, b):
     out = []
     if a.get("chars") != b.get("chars"):
@@ -929,7 +968,7 @@ def text_changes(a, b):
             if name and attr in ("font", "size", "lineHeight", "letterSpacing"):
                 c = dict(c, text=f"text style {name}: {c['text']}")
             out.append(c)
-    fill = _attr_change("fill", sa, sb, chars, chars_same, _fill_side, _paint_word)
+    fill = _attr_change("fill", sa, sb, chars, chars_same, _fill_side, _listed)
     if fill:
         out.append(fill)
     return out
@@ -1022,11 +1061,10 @@ def node_changes(a, b, pos=True, size=True, only=None):
         add(change("rotation", x, y, f"rotation {x} → {y}"))
     if want("opacity"):
         x, y = a.get("opacity", 1), b.get("opacity", 1)
-        if not same(x, y) or (va.get("opacity") or {}).get("id") != (vb.get("opacity") or {}).get("id"):
-            sx, sy = f"{num(x * 100)}%", f"{num(y * 100)}%"
-            av, bv = va.get("opacity"), vb.get("opacity")
-            add(tokened("opacity", Side((av["id"] if av else None,), x, av["name"] if av else sx, sx),
-                        Side((bv["id"] if bv else None,), y, bv["name"] if bv else sy, sy)))
+        sx, sy = f"{num(x * 100)}%", f"{num(y * 100)}%"
+        av, bv = va.get("opacity"), vb.get("opacity")
+        add(tokened("opacity", Side((av["id"] if av else None,), x, av["name"] if av else sx, sx, tol=SHARE_TOL),
+                    Side((bv["id"] if bv else None,), y, bv["name"] if bv else sy, sy, tol=SHARE_TOL)))
     if want("blend") and a.get("blend", "PASS_THROUGH") != b.get("blend", "PASS_THROUGH"):
         x, y = (v.get("blend", "PASS_THROUGH").lower().replace("_", " ") for v in (a, b))
         add(change("blend mode", x, y, f"blend mode {x} → {y}"))
@@ -1050,7 +1088,8 @@ def node_changes(a, b, pos=True, size=True, only=None):
                 x, y = str(a.get("strokeAlign")).lower(), str(b.get("strokeAlign")).lower()
                 add(change("stroke align", x, y, f"stroke align {x} → {y}"))
     if want("effects"):
-        add(effects_change(a, b))
+        add(_listed("effect", _effect_side(a.get("effects"), a.get("effectStyle")),
+                    _effect_side(b.get("effects"), b.get("effectStyle"))))
     if want("al"):
         out.extend(_layout_changes(a.get("al"), b.get("al"), va, vb))
     if want("sizing"):
@@ -1174,28 +1213,42 @@ def _groups(layer, fields):
     return got
 
 
+def _under_a_swap(x, entries):
+    """Whether an instance above this override's layer, inside the outer one, has another
+    component by `entries`, the overrides now."""
+    for depth, main in x.get("mains") or []:
+        for y in entries:
+            now = ((y["state"].get("inst") or {}).get("main") or {}).get("id")
+            if y["path"] == x["path"][:depth] and now and now != main:
+                return True
+    return False
+
+
 def _override_entries(a, b, path):
     """The layers inside an instance whose overrides differ, as entries under `path`."""
     old = dict((a.get("inst") or {}).get("over") or {})
     new = dict((b.get("inst") or {}).get("over") or {})
+    now = list(new.values())
+    swapped = _swapped(a, b)
     pairs = [(i, old.pop(i), new.pop(i)) for i in list(new) if i in old]
-    # A switched variant gives the same layers other ids: what is left pairs up by its names.
+    # Another component gives the same layers other ids: only then they pair up by their names.
     names = {}
     for i, o in old.items():
         names.setdefault(tuple(o["path"]), []).append(i)
     for i in list(new):
-        match = names.get(tuple(new[i]["path"]))
+        same_names = names.get(tuple(new[i]["path"])) or []
+        match = next((j for j in same_names if swapped or old[j].get("mains") != new[i].get("mains")), None)
         if match:
-            pairs.append((i, old.pop(match.pop(0)), new.pop(i)))
+            same_names.remove(match)
+            pairs.append((i, old.pop(match), new.pop(i)))
     pairs += [(i, None, n) for i, n in new.items()] + [(i, o, None) for i, o in old.items()]
-    swapped = _swapped(a, b)
     out = []
     for nid, x, y in pairs:
         layer = (y or x)["state"]
         groups = _groups(layer, list((x or {}).get("fields") or []) + list((y or {}).get("fields") or []))
         if x and y:
             changes = node_changes(x["state"], y["state"], pos=False, only=groups)
-            if swapped and y.get("base"):
+            if (swapped or x.get("mains") != y.get("mains")) and y.get("base"):
                 changes = _beyond(changes, y["base"], y["state"], only=groups)
         elif y:  # overridden since: what it replaced is the component's own layer
             changes = node_changes(y["base"], y["state"], pos=False, only=groups) if y.get("base") else []
@@ -1204,7 +1257,7 @@ def _override_entries(a, b, path):
                 changes = [change("override", None, fields, f"now overrides {fields}")]
         else:
             changes = node_changes(x["state"], x["base"], pos=False, only=groups) if x.get("base") else []
-            if swapped:  # what it shows now is the new component's, which wasn't read
+            if swapped or _under_a_swap(x, now):  # it shows the new component's, which wasn't read
                 changes = [dict(c, to=None, text=f"{c['prop']} was "
                                 f"{quote(c['from']) if c['prop'] == 'text' else c['from']} "
                                 "(override gone with the swap)") for c in changes]
@@ -1222,16 +1275,7 @@ def _override_entries(a, b, path):
 
 def _index(tree):
     """{id: (node, parent id, names from the top)}, in the tree's order."""
-    out = {}
-
-    def walk(n, parent, path):
-        path = path + [n.get("name")]
-        out[n["id"]] = (n, parent, path)
-        for c in n.get("kids") or []:
-            walk(c, n["id"], path)
-
-    walk(tree, None, [])
-    return out
+    return {n["id"]: (n, parent["id"] if parent else None, path) for n, parent, path in _walk(tree)}
 
 
 def _kids(node):
@@ -1287,27 +1331,19 @@ def _delta(old, new, nid):
     return (b.get("x", 0) - a.get("x", 0), b.get("y", 0) - a.get("y", 0))
 
 
-def _pure_move(old, new, gid):
-    """A group that only moved: the same size, the same layers, each moved as far as it."""
-    a, b = old[gid][0], new[gid][0]
-    if not (same(a.get("w"), b.get("w")) and same(a.get("h"), b.get("h"))) or set(_kids(a)) != set(_kids(b)):
-        return False
-    delta = _delta(old, new, gid)
-    return all(same(list(_delta(old, new, c)), list(delta)) for c in _kids(b))
-
-
 def _group_follows(old, new, gid):
-    """Whether a group's place and size only follow what happened to its layers."""
-    if _pure_move(old, new, gid):
-        return False
-    before, after = _kids(old[gid][0]), _kids(new[gid][0])
-    if set(before) != set(after):
+    """Whether a group's place and size only follow what happened to its layers. Not when it
+    moved as a whole: the same size, the same layers, each moved as far as it."""
+    a, b = old[gid][0], new[gid][0]
+    if set(_kids(a)) != set(_kids(b)):
         return True
-    for c in after:
-        a, b = old[c][0], new[c][0]
-        if not same(list(_delta(old, new, c)), [0, 0]) or not same([a.get("w"), a.get("h")], [b.get("w"), b.get("h")]):
-            return True
-    return False
+    moved = list(_delta(old, new, gid))
+    if same([a.get("w"), a.get("h")], [b.get("w"), b.get("h")]) \
+            and all(same(list(_delta(old, new, c)), moved) for c in _kids(b)):
+        return False
+    return any(not same(list(_delta(old, new, c)), [0, 0])
+               or not same([old[c][0].get("w"), old[c][0].get("h")], [new[c][0].get("w"), new[c][0].get("h")])
+               for c in _kids(b))
 
 
 def compare(before, after, moved_from=None, moved_to=None):
@@ -1434,7 +1470,10 @@ def render_page(data, limit=PRINT_MAX):
     notes = [f'{_layer(g["node"])} {g["note"]} ({when(g["since"])})' for g in groups if g.get("note")]
     if not every and not notes:
         return [f'{head}no changes']
-    out = [head + _totals_text(every), WHO]
+    counted = _totals_text(every)
+    if notes and not every:  # "no changes" would be said of what wasn't looked at
+        counted = "nothing compared" if len(notes) == len(groups) else "not all compared"
+    out = [head + counted, WHO]
     left = None if limit is None else limit
     quiet = []
     hidden = 0
@@ -1706,30 +1745,43 @@ def _diff_page(args, cli):
 
 # ─── done ─────────────────────────────────────────────────────────────────
 
+NOT_ALL = "not everything you changed was kept for \"figaro diff\""
+OLDER = "an older snapshot, if there is one, is from before these changes"
+SNAP_IT = "figaro snap <frame> keeps one"
+
+
 def after_done(snap, request, agent=None, target=None):
     """What `figaro done` keeps: the top-level frames that hold what the agent changed, and the
     snapshots that had a layer it changed or removed. `snap`: the bridge's {fileKey, changed,
-    removed}; `request`: figaro._request. The lines to print, never an exception to the caller's
-    exit code (the caller catches)."""
-    start = time.monotonic()
+    removed, partial?}; `request`: figaro._request. The lines to print, never an exception to
+    the caller's exit code (the caller catches). All of it within DONE_WAIT."""
+    until = _clock() + DONE_WAIT
     key = snap.get("fileKey")
     changed = [i for i in snap.get("changed") or [] if isinstance(i, str)]
     removed = [i for i in snap.get("removed") or [] if isinstance(i, str)]
-    also = holding(file_id(key, None), changed + removed) if key else []
+    also, complete = [], True
+    if key and figma_links.FILE_KEY.match(key):
+        # the older snapshots get what the read can spare
+        also, complete = holding(file_id(key, None), changed + removed, until - DONE_RUN)
+    partial = bool(snap.get("partial")) or not complete
     if not changed and not also:
-        return []
+        return [f"  {NOT_ALL}: {SNAP_IT}"] if partial else []
+    failed = f"  ⚠ couldn't keep how the frames look now ({OLDER}): "
+    left = until - _clock()
+    if left < DONE_LEAST:
+        return [failed + f"the {num(DONE_WAIT)} s were gone before the read"]
     # the latest changes first: they win when there are more frames than it keeps
     code = read_code(changed[::-1], frames=True, also=also, max_layers=DONE_LAYERS, max_roots=DONE_FRAMES,
-                     budget=DONE_BUDGET)
-    payload = {"code": code, "timeout": DONE_RUN, "queue_timeout": DONE_QUEUE, "quick": True, "probe": True}
+                     budget=min(DONE_BUDGET, int((left - 0.3) * 1000)))
+    payload = {"code": code, "timeout": min(DONE_RUN, left), "queue_timeout": min(DONE_QUEUE, left),
+               "quick": True, "probe": True}
     if key or target:
         payload["target"] = key or target
     if agent:
         payload["agent"] = agent
-    left = max(0.5, DONE_WAIT - (time.monotonic() - start))
     status, resp = request("POST", "/exec", payload, timeout=left)
     if not resp.get("ok"):
-        return [f"  ⚠ couldn't keep how the frames look now: {resp.get('error') or 'no answer'}"]
+        return [failed + str(resp.get("error") or "no answer")]
     answer = resp.get("value") or {}
     saved = keep(answer, "done", agent)
     results = answer.get("results") or []
@@ -1746,11 +1798,17 @@ def after_done(snap, request, agent=None, target=None):
                 if r.get("error") and not r.get("gone")]
     if answer.get("more"):
         skipped.append(f"{_n(answer['more'], 'more frame')} (at most {DONE_FRAMES} a done)")
-    if not saved and not skipped:
-        return []
-    line = (f"kept how {_n(len(saved), 'frame')} look{'s' if len(saved) == 1 else ''} now: \"figaro diff\" "
-            f"shows what changes in {'it' if len(saved) == 1 else 'them'} later") if saved else \
-        "no frame's look was kept"
+    said = []
+    if saved:
+        said.append(f"kept how {_n(len(saved), 'frame')} look{'s' if len(saved) == 1 else ''} now: \"figaro "
+                    f"diff\" shows what changes in {'it' if len(saved) == 1 else 'them'} later")
+    elif skipped:
+        said.append("no frame's look was kept")
     if skipped:
-        line += "; not kept: " + ", ".join(skipped) + " (figaro snap <layer> keeps one)"
+        said.append(f"not kept: {', '.join(skipped)} ({OLDER})")
+    if partial:
+        said.append(NOT_ALL)
+    if not said:
+        return []
+    line = "; ".join(said) + (f": {SNAP_IT}" if skipped or partial else "")
     return ["  " + line]
