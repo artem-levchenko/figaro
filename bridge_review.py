@@ -201,7 +201,7 @@ def track(doc, agent, changes):
             layers = layers or (i["op"] == "+" and i.get("type") != "PAGE")
     if not layers:
         ids = {i: WHOLE if kind == MADE else kind for i, kind in ids.items()}
-    cut = bool(changes.get("more") or changes.get("topMore"))  # items or top-most layers left out
+    cut = bool(changes.get("more"))  # items left out; with `topMore` alone, `items` names them all
     if not ids and not cut:
         return
     mine = TRACK.setdefault(doc, {}).setdefault(agent, {})

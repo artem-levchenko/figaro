@@ -759,7 +759,7 @@ def text(i, missing=False, name="Total balance"):
 def report(*items, **left_out):
     """A change report as the plugin makes it, from (id, op, type): `top` has the made layers
     whose parent was not made, which for a new page with layers on it is the page alone. A cut
-    one says what it left out: `more` items, `topMore` top-most layers."""
+    one says how many `more` items it left out; `topMore`, of top-most layers, is no such thing."""
     out = {"items": [{"id": i, "op": op, "type": kind, "name": "x"} for i, op, kind in items]}
     made = [{"id": i, "type": kind, "name": "x"} for i, op, kind in items if op == "+"]
     if made:
@@ -842,11 +842,14 @@ def test_complete_reports_leave_others_frames_on_a_made_page_alone(tmp_path, ear
     assert review["state"] == "good" and notes == []
 
 
-@pytest.mark.parametrize("left_out", [{"more": 5}, {"topMore": 2}], ids=["more", "topMore"])
-def test_a_later_cut_report_counts_for_the_pages_already_made(tmp_path, left_out):
+@pytest.mark.parametrize("left_out, found", [
+    ({"more": 5}, {"missing-font": ["9:5"]}),
+    ({"topMore": 2}, {}),  # `items` still names all the script changed: 9:4 is not the agent's
+], ids=["more", "topMore"])
+def test_a_later_cut_report_counts_for_the_pages_already_made(tmp_path, left_out, found):
     pages = [page("9:1", frame("9:2", text("9:3")), frame("9:4", text("9:5", missing=True)))]
     _, notes, _ = checked(tmp_path, pages, NEW_PAGE, report(("9:2", "~", "FRAME"), **left_out))
-    assert found_on(notes) == {"missing-font": ["9:5"]}
+    assert found_on(notes) == found
 
 
 @pytest.mark.parametrize("named", [("1:2", "~", "FRAME"), ("9:7", "+", "TEXT")], ids=["itself", "inside"])
