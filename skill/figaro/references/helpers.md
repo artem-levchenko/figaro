@@ -21,7 +21,9 @@ A `figaro exec` script runs as the body of an async function with the parameters
   The async methods of layers, styles and variables (`getMainComponentAsync`, `exportAsync`,
   `setTextStyleIdAsync`…) end at the deadline too, named without `figma.`: "getDevResourcesAsync() did not answer
   before --timeout ran out". Unlike a `figma.…Async` call, such a call doesn't fail where a `try` can catch it:
-  the script stops where it stands, and no `catch` or `finally` of its runs. That goes for a method the script
+  what waits for it stops there, and no `catch` or `finally` round it runs. Another branch of the script (its
+  own timer in a `Promise.all`, a call it didn't await) can still write after the answer, so await such calls
+  and don't run writes beside them. That goes for a method the script
   names as it calls it (`node.exportAsync(…)`, `node?.exportAsync?.(…)`): one taken into a variable first
   (`f.call(node)`) or named in brackets (`node["exportAsync"]()`) isn't timed, and if it never answers, the file
   stays busy.

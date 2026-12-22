@@ -625,7 +625,7 @@ function makeGate(id, deadline, importMs, shortMs) {
   lost.catch(() => {});  // a script that awaited nothing never looks at it
   const started = Date.now();
   // A layer's methods (hold) are not raced: once the time is up or the bridge gave up, a call of one,
-  // in flight or new, never settles, so the script stands still at it and no catch or branch of its
+  // in flight or new, never settles, so what waits for it goes no further and no catch round it
   // runs; `stopped` ends the run instead, with the call's error. figma.*'s calls fail (race).
   const waiting = new Set();  // the method calls not answered yet, oldest first
   let endRun, over = false;
@@ -647,10 +647,12 @@ function makeGate(id, deadline, importMs, shortMs) {
     over = true;
     setTimeout(end, 0);  // after figma.*'s calls have failed and the script's catch round them has run
   };
-  const timer = deadline === Infinity ? null : setTimeout(() => abandon("timeout"), Math.max(0, deadline - started));
-  // the time is up from the deadline on, the timer fired or not (it can wait behind a busy script)
+  // 2 ms past the deadline: a timer can fire a millisecond early, and a script's h.ck() in a catch
+  // round the call that failed must find the time up
+  const timer = deadline === Infinity ? null : setTimeout(() => abandon("timeout"), Math.max(0, deadline - started) + 2);
+  // the time is up past the deadline, the timer fired or not (it can wait behind a busy script)
   const expired = () => {
-    if (!over && Date.now() >= deadline) abandon("timeout");
+    if (!over && Date.now() > deadline) abandon("timeout");
     return over;
   };
   const calls = new Map();  // name -> { n, ms, open: the calls not answered yet, each { t0 } }
@@ -1047,7 +1049,7 @@ figma.ui.onmessage = async (msg) => {
     h[SCRIPT_RUN] = { deadline, print, aborted: h.aborted, copies: new Map(), page: null };
     h[SCRIPT_IMAGES] = scriptImages(msg.images);
     const guard = (name) => loopGuard(id, deadline, name);
-    const call = methodCalls(h.aborted, gate);
+    const call = methodCalls(h.aborted, gate, msg.quick === true);
     h[SCRIPT_CALL] = call;
     const lib = loadLibs(msg.libs, fig, print, h, libErrors, guard, call);  // --lib files
     const script = compileScript(code);
@@ -2757,12 +2759,16 @@ function markName(name) {
 }
 
 // What a marked call of a Figma method goes through (gate.hold): past the deadline or the abort
-// it never settles, and its time is counted under the method's name.
-function methodCalls(isAborted, gate) {
+// it never settles, and its time is counted under the method's name. In a quick run — a built-in
+// reader, which only reads and keeps what it has read so far — it fails there, as figma.*'s calls
+// do (gate.race), and the reader's catch runs.
+function methodCalls(isAborted, gate, quick) {
   const call = (fn, self, args, name) => {
-    if (gate.expired() || isAborted()) return gate.stall("." + name);
+    if (quick && isAborted()) throw new Error(ABORTED_TEXT);
+    if (!quick && (gate.expired() || isAborted())) return gate.stall("." + name);
     const p = fn.apply(self, args);
-    return p && typeof p.then === "function" ? gate.hold(p, "." + name, isAborted) : p;
+    if (!p || typeof p.then !== "function") return p;
+    return quick ? gate.race(p, "." + name) : gate.hold(p, "." + name, isAborted);
   };
   call.unmark = unmarkError;
   return call;
@@ -3633,7 +3639,9 @@ async function inspectTree(root, opts, ctx) {
   };
   const component = async (n) => {
     let mc = null;
-    try { mc = await layerCall(ctx, n, "getMainComponentAsync"); } catch (e) { /* its library is gone */ }
+    try { mc = await layerCall(ctx, n, "getMainComponentAsync"); } catch (e) {
+      if (stopped(e)) throw e;  // a quick run's call fails at the deadline; else its library is gone
+    }
     if (!mc) return undefined;
     const set = mc.parent && mc.parent.type === "COMPONENT_SET" ? mc.parent : null;
     const label = set ? set.name + " / " + mc.name : mc.name;

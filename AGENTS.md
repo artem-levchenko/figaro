@@ -543,14 +543,20 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   is one of `METHODS`. `unmark` takes the joiners off a reply's value, logs and errors, and each `catch (e)` of
   a script with a marked call hands `e` to it, as the engine's TypeError quotes the name (a `.catch(…)`
   handler still sees them).
-  From the deadline or the abort on, a held call never settles, in flight or new, so the script stands still
-  at it and no `catch` or write after it runs (with a rejecting promise, a `try` round `getMainComponentAsync`
-  removed 16 instances of 20 that had one). The run is ended from outside with that call's error,
-  `figma.skipInvisibleInstanceChildren` is put back, as the script's `finally` won't, and what of it still
-  wakes is refused as after Stop. `figma.*` calls still fail where the script can catch them. Helpers call
-  layers' methods through `layerCall`. A call the rewriting can't see (`f.call(node)`, `node["x"]()`) isn't
-  timed and keeps the file: given up on, the script could wake and write under the next caller, and its text
-  doesn't say for sure that it won't.
+  Past the deadline, or from the abort on, a held call never settles, in flight or new: the part of the script
+  that stands at it goes no further, and no `catch`, `finally` or write after it there runs (with a rejecting
+  promise, a `try` round `getMainComponentAsync` removed 16 instances of 20 that had one). The run is ended
+  from outside with that call's error and the file is free; `figma.skipInvisibleInstanceChildren` is put back,
+  as the script's `finally` won't. That stops only what stands at such a call. Another branch of the script (a
+  loop with its own timer next to it in a `Promise.all`, or the rest of a script that didn't await the call)
+  can still write directly (`node.remove()`, `node.fills = …`) after the run was ended, in a file that is free
+  by then; `h.ck()`, `figma.*` calls and layers' methods refuse it, as after Stop. A quick run is different: a
+  built-in reader only reads and keeps what it has read so far, so there the call fails at the deadline as a
+  `figma.*` one does, and the reader's `catch` runs. So a `catch` round a layer's method in a reader, or in a
+  helper one calls, must end in `h.ck()` or rethrow what `stopped(e)` says. The script's own `figma.*` calls
+  still fail where it can catch them. Helpers call layers' methods through `layerCall`. A call the rewriting
+  can't see (`f.call(node)`, `node["x"]()`) isn't timed and keeps the file: given up on, the script could wake
+  and write under the next caller, and its text doesn't say for sure that it won't.
 - **The helpers that import by key fall back to the open page** (`importOrCopy`, `figaro icomp` too through
   `h.importComp`): only when the import hit its limit, a look through the page's layers (`COPY_LAYERS`,
   `COPY_MS`, ending before the script's deadline) for a component or a variable with that key, with a `⚠`

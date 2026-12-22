@@ -401,6 +401,54 @@ def test_page_and_sel_expand_and_a_count_is_taken():
     assert [(t["id"], t["parent"]) for t in top["top"]] == [("1:5", "0:1"), ("1:10", "1:5")]
 
 
+# The same script as the plugin runs it, quick, on a stub where a layer's method never answers: it
+# sits on the layer's prototype, non-writable, as in Figma, so the plugin's own gate meets it.
+PLUGIN_STUB = r"""
+const [plugin, code] = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const posted = [], byId = {};
+const proto = {};
+Object.defineProperty(proto, "getMainComponentAsync", { value: () => new Promise(() => {}) });
+const page = { id: "0:1", type: "PAGE", name: "P", children: [] };
+const node = (id, type, parent, children) => {
+  const n = Object.assign(Object.create(proto), { id, name: "L" + id, type, parent, children,
+    width: 10, height: 10, x: 0, y: 0, visible: true, overrides: [], componentProperties: {} });
+  n.findAllWithCriteria = () => n.children.filter((c) => c.type === "INSTANCE");
+  byId[id] = n;
+  return n;
+};
+const first = node("1:10", "FRAME", page, []), second = node("1:20", "FRAME", page, []);
+second.children.push(node("2:1", "INSTANCE", second, []));
+page.children.push(first, second);
+const figma = {
+  root: { name: "Draft", children: [page] }, fileKey: "KEY", mixed: Symbol("mixed"), currentPage: page,
+  skipInvisibleInstanceChildren: false, showUI() {}, on() {}, off() {}, commitUndo() {},
+  ui: { onmessage: null, postMessage(m) { posted.push(m); } },
+  getNodeById: (id) => byId[id] || null,
+  getNodeByIdAsync: async (id) => byId[id] || null,
+};
+new Function("figma", "__html__", require("fs").readFileSync(plugin, "utf8"))(figma, "");
+figma.ui.onmessage({ type: "exec", id: "1", code, quick: true, timeout: 0.3 }).then(() => {
+  const reply = posted.find((m) => m.type === "result" || m.type === "error");
+  console.log(JSON.stringify(reply.valueJson ? { value: JSON.parse(reply.valueJson) } : { error: reply.text }));
+  process.exit(0);
+});
+"""
+
+
+@needs_node
+def test_a_method_that_never_answers_leaves_the_frames_already_read():
+    plugin = os.path.join(os.path.dirname(__file__), "..", "plugin", "code.js")
+    out = subprocess.run(["node", "-e", PLUGIN_STUB],
+                         input=json.dumps([plugin, snapshots.read_code(["1:10", "1:20"])]),
+                         capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert out.returncode == 0, out.stderr
+    got = json.loads(out.stdout)
+    assert "value" in got, got
+    first, second = got["value"]["results"]
+    assert first["id"] == "1:10" and first["tree"]
+    assert second["id"] == "1:20" and second["late"] is True and "tree" not in second
+
+
 # ─── the comparison ──────────────────────────────────────────────────────
 
 def node(id, name=None, type="FRAME", **kw):

@@ -2,8 +2,9 @@
 // and makeGate's hold): a call of one of METHODS ends at the script's deadline
 // or on the bridge's abort, wherever the script makes it — directly, through ?.,
 // over a line break, in a loop, in Promise.all, in a --lib file, in a helper —
-// and the next script runs at once. From that moment the script stands still at
-// the call: no catch, finally or branch of its runs. A script's own …Async
+// and the next script runs at once. From that moment what waits for the call
+// stops there: no catch or finally round it runs. In a quick run, a built-in
+// reader, the call fails instead, as figma's do. A script's own …Async
 // functions work as they did. What the rewriting can't see keeps the file.
 //
 //     node tests/gate.test.js
@@ -84,7 +85,7 @@ function load() {
 let seq = 0;
 function start(env, code, opts) {
   const id = "g" + (++seq);
-  const done = env.figma.ui.onmessage(Object.assign({ type: "exec", id, code, timeout: 10, quick: true }, opts))
+  const done = env.figma.ui.onmessage(Object.assign({ type: "exec", id, code, timeout: 10, quick: false }, opts))
     .then(() => {
       const reply = env.posted.find((m) => m.id === id && (m.type === "result" || m.type === "error"));
       const value = typeof reply.valueJson === "string" ? JSON.parse(reply.valueJson) : reply.value;
@@ -254,6 +255,34 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     check("figma's own calls still fail where a script can catch them", [r.type, r.value], ["result", "went on"]);
   }
 
+  // ─── a quick run: the CLI's built-in readers ────────────────────────────
+  {
+    // Its call fails at the deadline as figma's do, and its catch runs: the shape of the script
+    // that reads for `snap`, `diff` and `done`, which keeps what it has read.
+    const reader = N + "const got = [];\nfor (const x of [1, 2, 3]) {\n  try {\n" +
+      "    got.push(x < 3 ? await n.getInstancesAsync().then(() => x + ' read') : await n.getMainComponentAsync());\n" +
+      "  } catch (e) { got.push(x + ' late'); }\n}\nreturn got;";
+    const r = await within(exec(env, reader, { timeout: 0.15, quick: true }), 1200);
+    check("in a quick run the call fails where the reader's catch gets it, and what it read stays",
+      [r.type, r.value], ["result", ["1 read", "2 read", "3 late"]]);
+    // h.ck() in that catch must find the time up, however early the gate's timer fires
+    let went = 0;
+    for (let k = 0; k < 20; k++) {
+      const each = await within(exec(env, N + "try {\n  await n.getDevResourcesAsync();\n} catch (e) { h.ck(); return 'went on'; }",
+        { timeout: 0.03, quick: true }), 1200);
+      if (each.type !== "error") went++;
+    }
+    check("…and h.ck() in the catch finds the time up, every time", went, 0);
+    const inspected = await within(exec(env, "return await h.inspect(await figma.getNodeByIdAsync('1:2'));",
+      { timeout: 0.15, quick: true }), 1200);
+    check("h.inspect doesn't pass off a component it couldn't read as none",
+      [inspected.type, inspected.text], ["error", hung("getMainComponentAsync")]);
+    const audited = await within(exec(env, "return await h.audit(await figma.getNodeByIdAsync('1:2'));",
+      { timeout: 0.15, quick: true }), 1200);
+    check("…nor does h.audit (the Reviewer's check) answer as if it had looked", [audited.type, /^aborted: /.test(audited.text)],
+      ["error", true]);
+  }
+
   // ─── the bridge gives up ────────────────────────────────────────────────
   {
     const run = start(env, N + "await n.getDevResourcesAsync();");
@@ -418,8 +447,9 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
 
   // ─── what it costs ──────────────────────────────────────────────────────
   {
+    // (both may write, so both wait alike for Figma's report)
     const marked = N + "let s = 0;\nfor (let i = 0; i < 5000; i++) s += (await n.getInstancesAsync()).args.length;\n" +
-      "return s + 5000;";
+      "if (s >= 0) return s + 5000;\nn.remove();";
     const unmarked = marked.replace("n.getInstancesAsync()", "n['getInstancesAsync']()");
     const time = async (code) => {
       let best = Infinity, value = null;
