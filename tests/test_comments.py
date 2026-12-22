@@ -890,10 +890,21 @@ def test_the_cli_sends_max_and_since_and_warns_when_an_older_bridge_ignores_them
     assert "older than --max and --since" in err + out
 
 
+def test_a_moment_reads_any_fraction_and_refuses_a_zone_without_a_time():
+    at = bridge_comments.moment("2026-12-20T10:00:00Z")
+    assert at and bridge_comments.moment("2026-12-20T10:00:00.82Z") == at == bridge_comments.moment("2026-12-20T12:00:00+02:00")
+    assert bridge_comments.moment("2026-12-01") and bridge_comments.moment("2026-12-01+02:00") is None
+
+
 def test_the_report_says_how_many_open_comments_were_left_out():
-    text = comments_text.render(dict(LISTED, comments=LISTED["comments"][:1], cut=7), None)
+    text = comments_text.render(dict(LISTED, comments=LISTED["comments"][:1], cut=7, limit=200), None)
     assert "7 older open threads left out: the newest are listed" in text[0]
     assert "figaro comments --max N" in "\n".join(text[:2]) and "--since YYYY-MM-DD" in "\n".join(text[:2])
+    most = "\n".join(comments_text.render(dict(LISTED, cut=7, limit=1000), None))
+    assert "older ones can't be shown" in most and "--max N" not in most
+    old = "\n".join(comments_text.render(dict(LISTED, cut=7), None))  # a bridge from before the limit
+    assert "7 NEWER open threads left out: the oldest are listed" in old and "restart it" in old and "--max" not in old
+    assert comments_text.MAX_THREADS == bridge_comments.MAX_CEIL
     assert "older open" not in "\n".join(comments_text.render(dict(LISTED, comments=LISTED["comments"][:1]), None))
 
 

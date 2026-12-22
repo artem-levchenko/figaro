@@ -165,6 +165,9 @@ def _under(chain, key, name):
             f"  path below the pinned layer: {path}"]
 
 
+MAX_THREADS = 1000   # the most `--max` takes (bridge_comments.MAX_CEIL)
+
+
 def _text(item):
     return f'  text: "{item["text"]}"' if item.get("text") else ""
 
@@ -185,13 +188,18 @@ def render(resp, answers):
     cut = resp.get("cut") or 0
     if resp.get("since"):
         head += f" (only with activity since {resp['since']})"
+    limit = resp.get("limit")  # an older bridge sends none, and leaves out the newest
     if cut:
-        head += f" ({cut} older open thread{'' if cut == 1 else 's'} left out: the newest are listed)"
+        age, kept = ("older", "the newest are listed") if limit else ("NEWER", "the oldest are listed")
+        head += f" ({cut} {age} open thread{'' if cut == 1 else 's'} left out: {kept})"
     out = [head]
-    if cut:
-        out.append(f"  To see older ones: figaro comments --max N (now {resp.get('limit') or len(threads)}, up "
-                   "to 1000, 200 without it). --since YYYY-MM-DD "
-                   "narrows the list to recent activity instead")
+    if cut and not limit:
+        out.append("  ⚠ the bridge runs older code, which lists only the oldest 200: restart it to see the newest")
+    elif cut and limit < MAX_THREADS:
+        out.append(f"  To see older ones: figaro comments --max N (now {limit}, up to {MAX_THREADS}, 200 without "
+                   "it). --since YYYY-MM-DD narrows the list to recent activity instead")
+    elif cut:
+        out.append(f"  {MAX_THREADS} is the most one call lists: the older ones can't be shown")
     for t in threads:
         out.append("")
         out.append(f'#{t["id"]}  {t["author"]}  {when(t.get("at"))}')

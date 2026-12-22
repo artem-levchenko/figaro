@@ -7,8 +7,10 @@ stays on this computer, in a file of its own next to the bridge's API token
 settings.json, not on the board (which has only whether there is one and its
 last four characters), not in a log, not in a reply.
 
-    POST /comments  {target?, agent?}
-        -> {ok, file, fileKey, connected, comments: [thread], skipped}
+    POST /comments  {target?, agent?, max?, since?}
+        -> {ok, file, fileKey, connected, comments: [thread], skipped, cut, limit, since}
+        `limit` threads at most (max, else 200), those with the latest news; `cut`
+        is how many older ones were left out.
         A thread is {id, author, at, message, replies: [{id, author, at, message}],
         pin: {node, x, y}}: an open (unresolved) comment, with where it is pinned.
         Without a token: 403 `needs_token`, and the file's island in the window
@@ -363,8 +365,11 @@ def moment(text):
     """A datetime (UTC when it names no zone) from Figma's timestamp or a date; None when it is neither."""
     if not isinstance(text, str) or not text.strip():
         return None
+    text = re.sub(r"\.\d+", "", text.strip()).replace("Z", "+00:00")  # 3.9 reads no bare Z, no .82
+    if re.fullmatch(r"\d{4}-\d\d-\d\d[+-]\d\d:?\d\d", text):  # a zone without a time: read as a time
+        return None
     try:
-        at = datetime.datetime.fromisoformat(text.strip().replace("Z", "+00:00"))  # 3.9 reads no bare Z
+        at = datetime.datetime.fromisoformat(text)
     except ValueError:
         return None
     return at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)
