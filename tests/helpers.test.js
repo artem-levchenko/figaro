@@ -142,6 +142,7 @@ check("sel maps selection", h.sel(), [
 ]);
 
 // annotations — only annotated layers, visible through the parents, the frame they sit in
+process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
 (async () => {
   const mk = (id, name, extra, kids) => {
     const n = Object.assign({ id, name, type: "FRAME", visible: true, children: kids || [] }, extra);

@@ -237,6 +237,7 @@ function check(label, actual, expected) {
   console.log(`${ok ? "  ok  " : " FAIL "} ${label}${ok ? "" : `\n         got ${a}\n         want ${e}`}`);
 }
 
+process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
 (async () => {
   // ─── the script ─────────────────────────────────────────────────────────
   {
@@ -1785,6 +1786,15 @@ function check(label, actual, expected) {
     layer("3:1", "Gone", [paint(0.12, "VariableID:9:1")], { removed: true });
     const gone = await exec(env, 'figma.edit("~3:1 Gone fills", "~2:2 Old fills", "-2:2"); return 1;');
     check("…and layers the script removed", [gone.type, gone.notice], ["result", undefined]);
+
+    // 500 layers at most: the new ones first, then those it repainted
+    const past = (fresh) => {
+      odd();
+      const specs = Array.from({ length: fresh }, (_, i) => `"+9${fresh}:${i} Sq"`).join(", ");
+      return exec(env, `figma.edit(${specs}, "~1:1 Tile fills"); return 1;`);
+    };
+    check("the 500th layer is looked at, the 501st is not",
+      [/\(1:1\) is at 12%/.test((await past(499)).notice || ""), (await past(500)).notice], [true, undefined]);
 
     // one notice, with the others: here, variables Figma did not list in time
     odd();

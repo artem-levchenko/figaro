@@ -71,6 +71,7 @@ async function audit(root, opts) { return await h.audit(root, Object.assign({ li
 const only = async (rule, root, opts) => (await audit(root, Object.assign({ only: [rule] }, opts))).notes;
 const ids = (notes) => notes.map((n) => n.id);
 
+process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
 (async () => {
   // ── missing-font
   {

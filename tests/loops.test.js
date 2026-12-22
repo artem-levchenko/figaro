@@ -55,6 +55,7 @@ const frames = (stack) => String(stack || "").split("\n").filter((l) => /^\s*at\
 
 const DEADLINE = /^aborted: the loop on line (\d+)( of [^ ]+)? was still running when --timeout ran out — the script was stopped$/;
 
+process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
 (async () => {
   const env = load();
   const { guardLoops, codeMask, unshift } = env.api;

@@ -481,8 +481,8 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   never past the deadline. It comes after the run is closed (`RUNS`, `HISTORY`): it waits for Figma, and a
   designer's edit in that wait must not count as the script's. A composed colour variable (`{ color, opacity }`,
   the opacity in percent) reads that opacity on the paint and in `resolveForConsumer(node).value.a`, and keeps
-  it through `clone()`, instances and changes of its base colour; another opacity written over it is read back,
-  and warned of (checked live). A value that comes back as no colour is passed over (`colourAlpha`). Paint
+  it through `clone()`, instances and changes of its base colour; another opacity written over it is read back
+  (checked live) and warned of. A value that comes back as no colour is passed over (`colourAlpha`). Paint
   styles need no look: writing `fills` over a style's paint detaches the style, and where it bound a variable
   the paint reads 100% with the binding kept (checked live).
 - **`documentchange` does report annotations**, as a `PROPERTY_CHANGE` with `annotations` in `properties`,

@@ -81,6 +81,7 @@ function check(label, actual, expected) {
   console.log(`${ok ? "  ok  " : " FAIL "} ${label}${ok ? "" : `\n         got ${a}\n         want ${e}`}`);
 }
 
+process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
 (async () => {
   // ─── room under it ──────────────────────────────────────────────────────
   {

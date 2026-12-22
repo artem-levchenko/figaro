@@ -169,6 +169,7 @@ const kit = () => ({
                           modes: [{ modeId: "m1", name: "Light" }, { modeId: "m2", name: "Dark" }] } },
 });
 
+process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
 (async () => {
   // ─── links ──────────────────────────────────────────────────────────────
   {

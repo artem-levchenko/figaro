@@ -92,6 +92,7 @@ function check(label, actual, expected) {
 
 const variant = (props) => `await h.variant(await h.node("5:1"), ${JSON.stringify(props)}); return 1;`;
 
+process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
 (async () => {
   {
     const env = makeFigma();

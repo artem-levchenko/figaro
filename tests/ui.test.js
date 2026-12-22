@@ -313,6 +313,7 @@ const MIN = 60 * 1000;
 const L = 28;  // the last line under the islands, always there
 const RELEASE = "https://github.com/artem-levchenko/figaro/releases/tag/v1.2.0";
 
+process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
 (async () => {
   // ─── scripts keep it up ─────────────────────────────────────────────────
   {
