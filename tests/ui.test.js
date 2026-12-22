@@ -1181,11 +1181,11 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     env.click("gear");
     check("the token block sits between the switches and the version, Optional by its title, and is open",
           [/<b>Save versions as agents work<\/b>.*<b>Figma token<span class="opt">Optional<\/span><\/b>.*class="fld".*Figaro 1\.1\.0/.test(env.app()),
-           /Lets agents read and answer comments in Figma and see who changed a layer and when/.test(env.app()),
+           /Lets agents use comments and libraries, and see who changed a layer and when/.test(env.app()),
            /Figaro keeps it on this computer only\./.test(env.app())],
           [true, true, true]);
     check("…its help says where to make the token, with a link to Figma's",
-          [/In Figma: account menu → <b>Settings<\/b> → <b>Security<\/b> → <b>Generate new token<\/b>\. Let it read and write comments, and read file versions\./.test(env.app()),
+          [/In Figma: <b>Settings<\/b> → <b>Security<\/b> → <b>Generate new token<\/b>\. Allow comments \(read and write\), versions, published components and styles\./.test(env.app()),
            /data-act="release" data-url="https:\/\/help\.figma\.com[^"]*"><span>Figma help<\/span>/.test(env.app())], [true, true]);
     check("empty: a figd_… field, Save disabled and no Add or Cancel",
           [field()[1], field()[2], /placeholder="figd_…"/.test(env.app()), save()[1], /Add|Cancel/.test(env.app().split("Figma token")[1].split("Figaro 1")[0])],
@@ -1217,9 +1217,9 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     env.board(files, { settings, figma: figma({ check: "error", why: "rejected" }) });
     await env.clock.advance(400);
     check("rejected: a red field that keeps what was typed, Save active, and Figma's words",
-          [/ err/.test(field()[1]), field()[2], save()[1], /<p class="help err">Figma didn't accept this token\. Check that you copied all of it and that it can read comments and file versions\.<\/p>/.test(env.app())],
+          [/ err/.test(field()[1]), field()[2], save()[1], /<p class="help err">Figma didn't accept this token\. Check that you copied all of it and gave it the access listed below\.<\/p>/.test(env.app())],
           [true, " figd_abc ", undefined, true]);
-    check("…with the help and the promise still under it", [/In Figma: account menu/.test(env.app()), /Figaro keeps it on this computer only/.test(env.app())], [true, true]);
+    check("…with the help and the promise still under it", [/In Figma: <b>Settings<\/b>/.test(env.app()), /Figaro keeps it on this computer only/.test(env.app())], [true, true]);
     for (const [why, text] of [["network", "Figma didn't answer"], ["nofile", "doesn't show this file"], ["open", "Open a Figma file where Figaro runs"], ["busy", "busy right now"]]) {
       env.board(files, { settings, figma: figma({ check: "error", why }) });
       await env.clock.advance(400);
@@ -1228,7 +1228,7 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     env.board(files, { settings, figma: figma({ token: "figd_…a1c4" }) });
     await env.clock.advance(400);
     check("connected: the masked token, what agents can do, and Remove; no field, no help",
-          [/<span class="okc">Connected<\/span> · figd_…a1c4\. Agents can read and answer comments, and read the version history of the files they work in/.test(env.app()),
+          [/<span class="okc">Connected<\/span> · figd_…a1c4\. Agents can use it for comments, version history and libraries/.test(env.app()),
            /<button type="button" class="go2" data-act="token-remove">Remove<\/button>/.test(env.app()), /class="inp/.test(env.app()), /In Figma: account menu/.test(env.app())],
           [true, true, false, false]);
     env.click("token-remove");

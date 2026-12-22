@@ -1635,13 +1635,13 @@ function settingsView() {
     + versionCard();
 }
 
-// The Figma token, always open: lets agents read and answer comments in Figma (and,
-// later, see who changed a layer). The bridge keeps it on this computer; the window
+// The Figma token, always open: lets agents read and answer comments in Figma and list
+// a library's components and styles (and, later, see who changed a layer). The bridge keeps it on this computer; the window
 // only ever knows its last four characters. A bridge before the token has no
 // `figma` on its board, and the block isn't there.
 const TOKEN_HELP = "https://help.figma.com/hc/en-us/articles/8085703771159-Manage-personal-access-tokens";
 const TOKEN_WHY = {
-  rejected: "Figma didn't accept this token. Check that you copied all of it and that it can read comments and file versions.",
+  rejected: "Figma didn't accept this token. Check that you copied all of it and gave it the access listed below.",
   nofile: "Figma doesn't show this file to that token. Make the token in an account that can open the file.",
   open: "Open a Figma file where Figaro runs, then save the token: Figaro checks it on that file.",
   network: "Figma didn't answer. Check the connection and try again.",
@@ -1656,13 +1656,13 @@ function tokenCard() {
   if (fg.token && !refused) {
     tokenDraft = "";
     return '<div class="slot"><div class="island"><div class="set"><span class="t">' + title
-      + `<span><span class="okc">Connected</span> · ${esc(fg.token)}. Agents can read and answer comments, and read the version history of the files they work in</span></span>`
+      + `<span><span class="okc">Connected</span> · ${esc(fg.token)}. Agents can use it for comments, version history and libraries</span></span>`
       + `<button type="button" class="go2" data-act="token-remove"${conn === "ok" ? "" : " disabled"}>Remove</button></div></div></div>`;
   }
   const checking = fg.check === "checking", failed = fg.check === "error";
   const can = conn === "ok" && !checking;
-  const how = '<p class="help">In Figma: account menu → <b>Settings</b> → <b>Security</b> → <b>Generate new token</b>. '
-    + `Let it read and write comments, and read file versions. <button type="button" class="lnk" data-act="release" data-url="${TOKEN_HELP}"><span>Figma help</span>${ICON.out}</button></p>`;
+  const how = '<p class="help">In Figma: <b>Settings</b> → <b>Security</b> → <b>Generate new token</b>. '
+    + `Allow comments (read and write), versions, published components and styles. <button type="button" class="lnk" data-act="release" data-url="${TOKEN_HELP}"><span>Figma help</span>${ICON.out}</button></p>`;
   const why = failed ? `<p class="help err">${TOKEN_WHY[fg.why] || TOKEN_WHY.rejected}</p>`
     : refused ? `<p class="help err">Figma no longer accepts the saved token, ${esc(fg.token)}. Paste a new one, or remove it.</p>` : "";
   const drop = refused ? `<button type="button" class="go2" data-act="token-remove"${conn === "ok" ? "" : " disabled"}>Remove</button>` : "";
@@ -1670,7 +1670,7 @@ function tokenCard() {
     ? '<button type="button" class="go" data-act="token-save" disabled><span class="spin"></span>Checking</button>'
     : `<button type="button" class="go" data-act="token-save"${can && tokenDraft.trim() ? "" : " disabled"}>Save</button>`;
   return '<div class="slot"><div class="island"><div class="set tok"><span class="t">' + title
-    + "<span>Lets agents read and answer comments in Figma and see who changed a layer and when</span></span>" + drop + "</div>"
+    + "<span>Lets agents use comments and libraries, and see who changed a layer and when</span></span>" + drop + "</div>"
     + `<div class="fld"><input class="inp${failed || refused ? " err" : ""}${checking ? " dim" : ""}" type="password" data-field="figma-token" placeholder="figd_…" `
     + `autocomplete="off" spellcheck="false" aria-label="Figma token" value="${esc(tokenDraft)}"${can ? "" : " disabled"}>${save}</div>`
     + why + how + '<p class="help last">Figaro keeps it on this computer only.</p></div></div>';
