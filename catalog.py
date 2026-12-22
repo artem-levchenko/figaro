@@ -151,13 +151,15 @@ def _kept_about_keys(part, sound):
 
 
 def key_answers():
-    """{"components:<key>" or "styles:<key>": {file, at} or {gone: True, at}}: which file a key
-    is from, or that at `at` Figma's REST API had no such published thing."""
+    """{"components:<key>" or "styles:<key>": {file, at}, {gone: True, at} or {closed: True, at}}:
+    which file a key is from, or that at `at` Figma's REST API had no such published thing, or
+    wouldn't show it to the token's account."""
     try:
         os.utime(keys_path())  # it was used: `_sweep` leaves it
     except OSError:
         pass
-    return _kept_about_keys("keys", lambda a: a.get("gone") is True or isinstance(a.get("file"), str))
+    return _kept_about_keys("keys", lambda a: a.get("gone") is True or a.get("closed") is True
+                            or isinstance(a.get("file"), str))
 
 
 def file_names():
@@ -165,11 +167,9 @@ def file_names():
     return _kept_about_keys("names", lambda a: isinstance(a.get("name"), str))
 
 
-def keep_keys(new, names=None, forget=()):
-    keys = dict(key_answers(), **new)
-    for key in forget:
-        keys.pop(key, None)
-    _write(keys_path(), {"version": VERSION, "keys": keys, "names": dict(file_names(), **(names or {}))})
+def keep_keys(new, names=None):
+    _write(keys_path(), {"version": VERSION, "keys": dict(key_answers(), **new),
+                         "names": dict(file_names(), **(names or {}))})
 
 
 # ─── reading ─────────────────────────────────────────────────────────────

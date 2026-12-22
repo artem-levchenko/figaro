@@ -259,8 +259,9 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   `figma.teamLibrary`'s (a file may hold one collection under several ids, and under its old name);
   components and styles by the catalogues (one the report leans on counts as used) and
   `POST /library/keys`, whose answers `catalog.py` keeps, with the files' names, in `libraries/_keys.json`
-  ("gone" is asked again after a day, a file key only with what is left of the 40; "closed" isn't kept: the
-  next token may open the file). Two versions of one thing, under ids of their own, are one by key.
+  ("gone" is asked again after a day, a file key only with what is left of the 40; "closed" is asked every
+  run, after all the others, as the next token may open the file, and is shown as closed when it isn't
+  asked). Two versions of one thing, under ids of their own, are one by key.
   What is from a library that isn't among `figma.teamLibrary`'s names is listed to check, not as a problem
   (`elsewhere`): that list has only libraries with variables. It is told apart by the name Figma gave the
   library's file within a day, never by an older one or one read off a link. A layer counts once in a line,

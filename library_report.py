@@ -115,14 +115,16 @@ const STYLES = ["fillStyleId", "strokeStyleId", "effectStyleId", "gridStyleId", 
 const reads = (n, only) => {
   const wants = (f) => !only || only.has(f);
   const bound = safe(() => n.boundVariables) || {};
+  // A text's mixed field is read from its segments; another layer has none to read it from.
+  const bySegments = (style) => style === figma.mixed && n.type === "TEXT";
   for (const k of Object.keys(bound)) {
     if (!(wants(k) || (BOUND_BY[k] || []).some(wants))) continue;
     const style = styleOf(n, k);
-    if (style !== figma.mixed) aliases(bound[k], n, style);
+    if (!bySegments(style)) aliases(bound[k], n, style);
   }
   for (const f of ["fills", "strokes"]) {
     const style = wants(f) && styleOf(n, f);
-    if (wants(f) && style !== figma.mixed) paints(safe(() => n[f]), n, style);
+    if (wants(f) && !bySegments(style)) paints(safe(() => n[f]), n, style);
   }
   if (n.type === "PAGE") paints(safe(() => n.backgrounds), n);
   for (const f of ["effects", "layoutGrids"]) {
@@ -385,8 +387,10 @@ for (const v of await figma.variables.getLocalVariablesAsync()) {
   add("variable", v, c.hide || !!v.hiddenFromPublishing || hidden(v.name), { collection: c.name });
 }
 // Asked a batch at a time: one after another, a kit's components take half a minute. A page that
-// took longer than its share still leaves a quarter of the budget to ask in.
-const askBy = Math.max(job.budget, Date.now() - started + job.budget / 4);
+// took longer than its share still leaves a quarter of the budget to ask in, but no batch starts
+// that could run into the script's deadline, where the whole report would be lost.
+const askBy = Math.min(Math.max(job.budget, Date.now() - started + job.budget / 4),
+  job.limit - job.statusWait - job.limit / 20);
 let silent = false;
 const ask = async ({ o }) => {
   try {
@@ -421,8 +425,11 @@ def uses_code(scope, budget, max_layers=MAX_LAYERS, library_wait=LIBRARY_WAIT * 
     return _USES.replace("__JOB__", json.dumps(job))
 
 
-def publish_code(budget, status_wait=STATUS_WAIT * 1000, at_once=STATUS_AT_ONCE):
-    job = {"budget": budget, "statusWait": status_wait, "atOnce": at_once}
+def publish_code(budget, status_wait=STATUS_WAIT * 1000, at_once=STATUS_AT_ONCE, limit=None):
+    """The script of `--publish`. `limit`: the script's deadline in ms; a batch of statuses waits
+    a fifth of it at most."""
+    limit = limit or int(budget / BUDGET)
+    job = {"budget": budget, "statusWait": min(status_wait, limit // 5), "atOnce": at_once, "limit": limit}
     return _PUBLISH.replace("__JOB__", json.dumps(job))
 
 
@@ -461,7 +468,8 @@ def _listed():
 
 def _know(what, key, answers, listed, now):
     """What is kept about a key: {file, fresh}, {gone: True, fresh} or {closed: True, fresh};
-    None for nothing. `fresh`: said within a day, so there is nothing to ask."""
+    None for nothing. `fresh`: said within a day, so there is nothing to ask (a closed key is
+    asked all the same: see `plan`)."""
     answer = answers.get(f"{what}:{key}")
     catalogue = listed.get((what, key))
     young = catalogue is not None and now - catalogue[1] < catalog.FRESH
@@ -489,8 +497,9 @@ def _groups(components):
 
 def plan(groups, styles, answers, listed, now):
     """The keys to ask, most needed first: one of each thing nothing places, then the other keys
-    nothing is known of, then those known from more than a day ago."""
-    first, rest, old, asked = [], [], [], set()
+    nothing is known of, then those known from more than a day ago, then those in files the
+    account couldn't open: the next token may, so they are asked with what is left."""
+    first, rest, old, shut, asked = [], [], [], [], set()
     wanted = [[("components", c) for c in g["items"]] for g in groups] + [[("styles", s)] for s in styles]
     for keys in wanted:
         keys = sorted(keys, key=lambda k: -k[1]["layers"])
@@ -498,17 +507,20 @@ def plan(groups, styles, answers, listed, now):
         placed = any(k and "file" in k for k, _, _ in known)
         for k, what, item in known:
             pair = (what, item["key"])
-            if pair in asked or (k and k["fresh"]):
+            closed = bool(k and k.get("closed"))
+            if pair in asked or (k and k["fresh"] and not closed):
                 continue
             asked.add(pair)
-            if k and "file" in k:
+            if closed:
+                shut.append((item["layers"], pair))
+            elif k and "file" in k:
                 old.append((item["layers"], pair))
             elif not placed:
                 first.append((item["layers"], pair))
                 placed = True
             else:
                 rest.append((item["layers"], pair))
-    return [pair for batch in (first, rest, old) for _, pair in sorted(batch, key=lambda x: -x[0])]
+    return [pair for batch in (first, rest, old, shut) for _, pair in sorted(batch, key=lambda x: -x[0])]
 
 
 def nameless(groups, styles, answers, listed, cached, now):
@@ -550,11 +562,11 @@ def look_up(cli, wanted, unnamed=()):
            for what in ("components", "styles") for key, answer in (resp.get(what) or {}).items()}
     names = resp.get("names") or {}
     if new or names:
-        # a file the account can't open today may open for the next token: asked every run
-        closed = [k for k, a in new.items() if a.get("closed")]
+        for answer in new.values():  # a catalogue this run leans on: the save below sweeps
+            if answer.get("file"):
+                catalog._used(answer["file"])
         try:
-            catalog.keep_keys({k: a for k, a in new.items() if k not in closed},
-                              {k: {"name": name, "at": now} for k, name in names.items()}, forget=closed)
+            catalog.keep_keys(new, {k: {"name": name, "at": now} for k, name in names.items()})
         except OSError as e:
             say(f"  ⚠ can't keep the answers in {catalog.folder()}: {e.strerror or e}")
     stop = resp.get("stopped")
@@ -608,7 +620,7 @@ def build(answer, answers, listed, names, now, told=None):
     def place(what, what_name, name, items):
         nonlocal unjudged
         known = [(_know(what, i["key"], answers, listed, now), i) for i in items]
-        unjudged += sum(1 for k, _ in known if not (k and k["fresh"]))
+        unjudged += sum(1 for k, _ in known if not (k and (k["fresh"] or k.get("closed"))))
         dead = [i for k, i in known if k and k.get("gone") and k["fresh"]]
         where = next((k["file"] for k, _ in known if k and "file" in k), None)
         if where:
@@ -617,7 +629,7 @@ def build(answer, answers, listed, names, now, told=None):
                 elsewhere.setdefault(where, []).append((what_name, name, items))
         else:
             unknown[what] += 1
-            shut = [i for k, i in known if k and k.get("closed") and k["fresh"]]
+            shut = [i for k, i in known if k and k.get("closed")]
             if shut:
                 closed.append((what_name, name, shut))
         if not dead:
@@ -739,6 +751,11 @@ def report(args, cli, answer):
     cached, groups, now = catalog.file_names(), _groups(answer["components"]), time.time()
     wanted = plan(groups, answer["styles"], answers, listed, now)
     unnamed = nameless(groups, answer["styles"], answers, listed, cached, now)
+    used = [("components", c["key"]) for g in groups for c in g["items"]]
+    for what, key in used + [("styles", s["key"]) for s in answer["styles"]]:
+        leans = (_know(what, key, answers, listed, now) or {}).get("file")
+        if leans:
+            catalog._used(leans)  # before `look_up` saves: a save sweeps what nothing uses
     new, said_names, notes = look_up(cli, wanted, unnamed)
     answers.update(new)
     told = {k: a["name"] for k, a in cached.items() if now - a["at"] < catalog.FRESH}
@@ -747,17 +764,15 @@ def report(args, cli, answer):
     libraries, found, unjudged = build(answer, answers, listed, shown, time.time(), told)
     others = [p for p in found if p["kind"] == "elsewhere"]
     problems = [p for p in found if p["kind"] != "elsewhere"]
-    catalogues = {file_key for file_key, _ in listed.values()}
-    for lib in libraries:  # a catalogue this report leans on is one in use: it isn't swept away
-        if lib.get("fileKey") in catalogues:
-            catalog._used(lib["fileKey"])
     partial = _partial(answer)
     if not unjudged:
         notes = []
-    elif not notes and len(wanted) > ASK_MAX:
+    elif not notes and any(not (answers.get(f"{what}:{key}") or {}).get("closed")
+                           for what, key in wanted[ASK_MAX:]):
         notes = [f"{_count(unjudged, 'key')} not checked, {ASK_MAX} are asked a run: run it again for the rest"]
     elif not notes:
-        notes = [f"Figma didn't say whether {_count(unjudged, 'key')} are published: run it again"]
+        notes = [f"Figma didn't say whether {_count(unjudged, 'key')} {'is' if unjudged == 1 else 'are'} "
+                 "published: run it again"]
     if args.json:
         said = lambda lines: [{k: v for k, v in p.items() if k != "text"} | {"says": p["text"]} for p in lines]
         data = {"ok": True, "file": answer["file"], "fileKey": answer["fileKey"], "scope": answer["scope"],
@@ -904,7 +919,8 @@ def run(args, cli):
     if args.publish and scope != "page" and scope != "file":
         sys.exit("figaro: libs --publish reads the whole file: give no layer (-T names the file)")
     budget = max(500, int(args.timeout * 1000 * BUDGET))
-    code = publish_code(budget) if args.publish else uses_code(scope, budget)
+    code = (publish_code(budget, limit=int(args.timeout * 1000)) if args.publish
+            else uses_code(scope, budget))
     status, resp = cli._exec(code, args.timeout, quick=True, import_timeout=LIBRARY_WAIT)
     if args.raw or not resp.get("ok"):
         return cli._emit(resp, raw=args.raw)

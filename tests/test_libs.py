@@ -42,7 +42,8 @@ let flying = 0, most = 0;  // publish statuses asked and not answered yet
 const answer = (status) => {
   if (status === "HANG") return new Promise(() => {});
   most = Math.max(most, ++flying);
-  return new Promise((yes, no) => setImmediate(() => {
+  const later = spec.statusDelay ? (f) => setTimeout(f, spec.statusDelay) : setImmediate;
+  return new Promise((yes, no) => later(() => {
     flying--;
     if (status === "FAIL") no(new Error("nope"));
     else yes(status || "UNPUBLISHED");
@@ -55,14 +56,14 @@ const build = (s, parent) => {
   for (let p = parent; p; p = p.parent) if (p.type === "INSTANCE" && s.visible === false) n.unseen = true;
   for (const k of Object.keys(n)) if (n[k] === "MIXED") n[k] = MIXED;
   if (s.children) n.children = s.children.map((c) => build(c, n));
-  if (n.type === "PAGE" && s.unloaded) {
+  if (n.type === "PAGE" && (s.unloaded || s.slow)) {
     const kids = n.children;
     let loaded = false;
     Object.defineProperty(n, "children", { get: () => {
       if (!loaded) throw new Error("the page is not loaded");
       return kids;
     } });
-    n.loadAsync = async () => { loaded = true; };
+    n.loadAsync = () => new Promise((r) => setTimeout(() => { loaded = true; r(); }, s.slow || 0));
   }
   if (n.type === "TEXT") n.getStyledTextSegments = () => n.segments || [];
   if (n.type === "INSTANCE") n.getMainComponentAsync = async () => all[n.main] || null;
@@ -110,8 +111,12 @@ const figma = {
 };
 if (spec.selection) root.children[0].selection = spec.selection.map((i) => all[i]);
 else if (root.children[0]) root.children[0].selection = [];
+const began = Date.now();
 const h = {
-  ck: () => true,
+  ck: () => {  // the plugin's throws once the script's deadline has passed
+    if (spec.deadline && Date.now() - began > spec.deadline) throw new Error("the script ran out of time");
+    return true;
+  },
   resolve: async (id) => {
     if (!all[id]) throw new Error("no node " + id);
     return all[id];
@@ -872,7 +877,7 @@ def test_a_library_the_account_may_not_open_is_said(monkeypatch, capsys):
         assert bridge_comments.STATE["rejected"] is False
         asked = len(figma.seen)
         await libs()
-        assert len(figma.seen) == asked + 3  # the closed ones alone: they aren't kept
+        assert len(figma.seen) == asked + 3  # the closed ones alone: asked every run
 
     scenario(monkeypatch, capsys, body)
 
@@ -1031,7 +1036,7 @@ def test_a_library_opened_to_a_new_token_is_asked_about_again(monkeypatch, capsy
     async def body(figma, b, libs, sent):
         figma.closed = {"vmed", "stfill", "sth1"}
         assert "can't open" in (await libs())[1]
-        assert not any(k in catalog.key_answers() for k in ("components:vmed", "styles:stfill"))
+        assert catalog.key_answers()["styles:stfill"]["closed"] is True
         figma.closed = set()
         _, out, _ = await libs()
         assert "can't open" not in out and catalog.key_answers()["styles:stfill"]["file"] == LIB
@@ -1039,10 +1044,39 @@ def test_a_library_opened_to_a_new_token_is_asked_about_again(monkeypatch, capsy
     scenario(monkeypatch, capsys, body)
 
 
-def test_an_old_answer_is_forgotten_when_the_file_is_closed():
-    catalog.keep_keys({"styles:a": {"file": LIB, "at": 1.0}, "styles:b": {"gone": True, "at": 1.0}})
-    catalog.keep_keys({}, forget=["styles:a"])
-    assert set(catalog.key_answers()) == {"styles:b"}
+def test_keys_of_closed_files_are_asked_after_all_the_others():
+    now = time.time()
+    groups = library_report._groups([a_comp("shut", 9), a_comp("unknown", 1), a_comp("old", 2), a_comp("opened", 1)])
+    answers = {"components:shut": {"closed": True, "at": now}, "components:old": {"file": LIB, "at": now - 3 * 86400},
+               "components:opened": {"closed": True, "at": now - 3 * 86400}}
+    assert library_report.plan(groups, [], answers, {}, now) == [
+        ("components", "unknown"), ("components", "old"), ("components", "shut"), ("components", "opened")]
+
+
+@needs_node
+def test_more_closed_keys_than_a_run_asks_do_not_keep_the_others_waiting(monkeypatch, capsys):
+    rows = [node(f"5:{i}:{n}", f"i{i}", "INSTANCE", main=f"R:{i}", children=[]) for i in range(45) for n in (0, 1)]
+    spec = design()
+    spec["pages"][0]["children"] = rows + [node("6:1", "dead", "INSTANCE", main="R:dead", children=[])]
+    spec["library"] = [remote_comp(f"R:{i}", f"c{i}", f"k{i:02}") for i in range(45)]
+    spec["library"].append(remote_comp("R:dead", "Gone one", "dead"))
+
+    async def body(figma, b, libs, sent):
+        figma.closed = {f"k{i:02}" for i in range(45)}
+        _, out, _ = await libs()
+        assert len(figma.seen) == 40 and "6 keys not checked, 40 are asked a run" in out
+        figma.fail = (400, "Bad request", {})  # no answer for a key that isn't closed
+        _, out, _ = await libs()
+        assert len(figma.seen) == 80 and "didn't say whether 1 key is published" in out, out
+        assert "are asked a run" not in out  # what is left over the 40 is closed
+        figma.fail = None
+        _, out, _ = await libs()
+        assert len(figma.seen) == 120 and ("components", "dead") in figma.seen
+        assert '"Gone one" is published no more' in out
+        assert "45 components from a library your account can't open" in out, out  # asked or not
+        assert "not checked" not in out and "didn't say" not in out
+
+    scenario(monkeypatch, capsys, body, spec=spec)
 
 
 @needs_node
@@ -1070,10 +1104,49 @@ def test_what_a_library_style_binds_is_the_library_s():
                        "S:mine": {"key": "m", "name": "Mine", "remote": False, "type": "PAINT"}},
             "variables": {v: {"name": v, "remote": True, "variableCollectionId": "C:p"} for v in ("V:p", "V:size")},
             "collections": {"C:p": {"key": "prim", "name": "Primitives", "remote": True}}, "enabled": []}
+    spec["pages"][0]["children"].append(
+        node("1:5", "effects", "FRAME", effectStyleId="S:shadow", gridStyleId="S:grid",
+             effects=[{"type": "DROP_SHADOW", "boundVariables": {"color": var("V:p")}}],
+             layoutGrids=[{"boundVariables": {"gutterSize": var("V:size")}}]))
+    for style in ("shadow", "grid"):
+        spec["styles"][f"S:{style}"] = {"key": style, "name": style, "remote": True, "type": style.upper()}
     assert script(spec)["collections"] == []
     spec["pages"][0]["children"].append(rect("1:4", "S:mine"))  # the file's own style: its variables are too
     [group] = script(spec)["collections"]
     assert layers(group) == ["S:mine"]
+
+
+@needs_node
+def test_a_layer_with_mixed_fills_and_no_segments_keeps_its_variables():
+    spec = {"pages": [{"id": "0:1", "name": "P", "type": "PAGE", "children": [
+                node("1:1", "regions", "VECTOR", fills="MIXED", fillStyleId="MIXED",
+                     boundVariables={"fills": [var("V:p")]})]}],
+            "variables": {"V:p": {"name": "p", "remote": True, "variableCollectionId": "C:p"}},
+            "collections": {"C:p": {"key": "prim", "name": "Primitives", "remote": True}}, "enabled": []}
+    [group] = script(spec)["collections"]
+    assert layers(group) == ["regions"]
+
+
+@needs_node
+def test_a_save_does_not_sweep_a_catalogue_the_report_leans_on(monkeypatch, capsys):
+    third = "L3cccccccccccccccccccc"
+    long_ago = time.time() - 95 * 86400
+    for file_key, key, read in ((LIB, "icon1", time.time()), (OTHER, "another", long_ago),
+                                (third, "unused", long_ago)):
+        catalog.save({"version": 1, "fileKey": file_key, "name": "Kit", "read": read, "styles": [],
+                      "sets": [], "components": [{"key": key, "name": "i"}]})
+    for file_key in (LIB, OTHER, third):
+        os.utime(catalog.path_of(file_key), (long_ago, long_ago))
+    spec = two_libraries()
+    spec["pages"][0]["children"].append(node("1:2", "toast", "INSTANCE", main="R:t", children=[]))
+    spec["library"].append(remote_comp("R:t", "Toast", "toast1"))
+
+    async def body(figma, b, libs, sent):
+        await libs()  # LIB's catalogue places the icon; only Figma says the toast is from OTHER
+        assert catalog.path_of(LIB).exists() and catalog.path_of(OTHER).exists()
+        assert not catalog.path_of(third).exists()  # the save did sweep
+
+    scenario(monkeypatch, capsys, body, spec=spec, files={"icon1": LIB, "toast1": OTHER})
 
 
 @needs_node
@@ -1105,20 +1178,37 @@ def test_without_an_answer_the_verdict_is_only_about_what_was_checked(monkeypatc
 
 @needs_node
 def test_pages_that_take_too_long_still_leave_time_to_ask():
-    slow = "n.loadAsync = () => new Promise((r) => setTimeout(() => { loaded = true; r(); }, 600));"
-    stub = STUB.replace("n.loadAsync = async () => { loaded = true; };", slow)
-    assert stub != STUB
     spec = library_file()
+    spec["pages"][1]["slow"] = 600
     spec["pages"].append({"id": "0:3", "name": "Far", "type": "PAGE", "children": []})
     # half of 1,000 ms is gone after the first page; 500 ms are gone before it ends
     for budget in (1000, 500):
-        job = [library_report.publish_code(budget, at_once=2), spec]
-        out = subprocess.run(["node", "-e", stub], input=json.dumps(job), capture_output=True, text=True,
-                             encoding="utf-8", timeout=30)
-        answer = json.loads(out.stdout)["r"]
+        answer = publish(spec, budget, at_once=2, limit=4000)["r"]
         assert answer["pagesLeft"] == ["Far"] and answer["unread"] == 0 and answer["items"], (budget, answer)
     assert library_report._publish_partial(answer) == [
         'stopped at the time limit (pages not read: "Far"): run it again with a longer --timeout']
+
+
+def many_components(n, **kw):
+    return dict({"pages": [{"id": "0:1", "name": "P", "type": "PAGE", "children": [
+        node(f"1:{i}", f"c{i}", "COMPONENT", remote=False) for i in range(n)]}]}, **kw)
+
+
+@needs_node
+def test_a_page_that_takes_most_of_the_time_does_not_lose_the_report():
+    spec = many_components(200, deadline=3000, statusDelay=100)
+    spec["pages"][0]["slow"] = 2600
+    answer = publish(spec, 2100, limit=3000)["r"]
+    assert answer["stopped"] and answer["unread"] == 200, answer
+
+
+@needs_node
+def test_a_status_that_hangs_does_not_outlast_the_script():
+    spec = many_components(3, deadline=2000)
+    for n in spec["pages"][0]["children"]:
+        n["status"] = "HANG"
+    answer = publish(spec, 1400, limit=2000)["r"]
+    assert answer["failed"] == 3, answer
 
 
 def test_what_was_found_and_not_asked_about_is_said():
