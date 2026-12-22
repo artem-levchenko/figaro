@@ -793,25 +793,108 @@ def test_a_403_on_the_comments_is_not_a_refused_token(monkeypatch):
     run(go())
 
 
-def test_threads_left_out_by_the_limit_are_counted(monkeypatch):
-    monkeypatch.setattr(bridge_comments, "THREADS_MAX", 2)
+def numbered(n, **extra):
+    """n open threads, the id telling how old: 100 is the oldest."""
+    return [frame_pin(id=str(100 + i), created_at=f"2026-10-26T15:{i // 60:02d}:{i % 60:02d}Z", **extra) for i in range(n)]
 
+
+def test_the_newest_threads_stay_when_there_are_more_than_the_limit(monkeypatch):
     async def go():
-        many = [frame_pin(id=str(100 + i), created_at=f"2026-10-26T15:12:{i:02d}Z") for i in range(5)]
-        async with FakeFigma(monkeypatch, comments=many):
+        async with FakeFigma(monkeypatch, comments=numbered(214)):
             c = await make_client()
             async with FakePlugin(c, name="Draft", key=KEY, caps=CAPS) as p:
                 await save(p)
                 body = await (await comments_of(c, target="Draft")).json()
-                assert len(body["comments"]) == 2 and body["cut"] == 3
+                ids = [t["id"] for t in body["comments"]]
+                assert ids == [str(i) for i in range(114, 314)]  # the 200 newest, oldest first
+                assert body["cut"] == 14 and body["limit"] == 200
             await c.close()
     run(go())
 
 
+def test_a_new_reply_keeps_an_old_thread_over_a_newer_silent_one(monkeypatch):
+    listed = [frame_pin(id="1", created_at="2026-10-01T10:00:00Z"),
+              reply(id="11", parent_id="1", created_at="2026-12-01T10:00:00Z"),
+              frame_pin(id="2", created_at="2026-10-05T10:00:00Z"),
+              frame_pin(id="3", created_at="2026-10-06T10:00:00Z")]
+    found, _ = bridge_comments.threads(listed)
+    assert [t["id"] for t in bridge_comments.newest(found, 2)] == ["1", "3"]
+    assert bridge_comments.newest(found, 5) is found
+
+
+def test_max_changes_the_limit_for_one_call(monkeypatch):
+    async def go():
+        async with FakeFigma(monkeypatch, comments=numbered(25)):
+            c = await make_client()
+            async with FakePlugin(c, name="Draft", key=KEY, caps=CAPS) as p:
+                await save(p)
+                body = await (await comments_of(c, target="Draft", max=3)).json()
+                assert [t["id"] for t in body["comments"]] == ["122", "123", "124"]
+                assert body["cut"] == 22 and body["limit"] == 3
+                body = await (await comments_of(c, target="Draft")).json()  # without --max, 200 again
+                assert len(body["comments"]) == 25 and body["cut"] == 0 and body["limit"] == 200
+                for bad in (0, 1001, "7", True, 2.5):
+                    r = await comments_of(c, target="Draft", max=bad)
+                    assert r.status == 400 and "--max" in (await r.json())["error"]
+            await c.close()
+    run(go())
+
+
+def test_since_keeps_a_thread_by_its_root_or_by_any_reply(monkeypatch):
+    old = dict(created_at="2026-10-01T10:00:00Z")
+    listed = [frame_pin(id="1", **old),                                              # old, no news
+              frame_pin(id="2", created_at="2026-10-20T10:00:00Z"),                  # root on the day
+              frame_pin(id="3", **old),                                              # old root, new reply
+              reply(id="31", parent_id="3", created_at="2026-10-22T09:00:00.000Z"),
+              frame_pin(id="4", **old),                                              # old root, old reply
+              reply(id="41", parent_id="4", created_at="2026-10-02T09:00:00Z"),
+              frame_pin(id="5", created_at="2026-10-19T23:59:59Z")]                  # a second before
+
+    async def go():
+        async with FakeFigma(monkeypatch, comments=listed):
+            c = await make_client()
+            async with FakePlugin(c, name="Draft", key=KEY, caps=CAPS) as p:
+                await save(p)
+                for since in ("2026-10-20", "2026-10-20T10:00:00Z", "2026-10-20T12:00:00+02:00"):
+                    body = await (await comments_of(c, target="Draft", since=since)).json()
+                    assert [t["id"] for t in body["comments"]] == ["3", "2"], since  # in the order they began
+                    assert body["since"] == since and body["cut"] == 0
+                body = await (await comments_of(c, target="Draft", since="2026-10-20", max=1)).json()
+                assert [t["id"] for t in body["comments"]] == ["3"] and body["cut"] == 1  # the limit comes after; 3 has the latest news
+            await c.close()
+    run(go())
+
+
+@pytest.mark.parametrize("since", ["yesterday", "2026-13-40", "20-10-2026x", 5])
+def test_a_since_that_is_no_date_is_refused_with_the_format(monkeypatch, since):
+    async def go():
+        async with FakeFigma(monkeypatch, comments=numbered(2)) as fig:
+            c = await make_client()
+            async with FakePlugin(c, name="Draft", key=KEY, caps=CAPS) as p:
+                await save(p)
+                r = await comments_of(c, target="Draft", since=since)
+                err = (await r.json())["error"]
+                assert r.status == 400 and "--since" in err and "YYYY-MM-DD" in err
+                assert not any(path.endswith("/comments") for path, _ in fig.seen)  # refused before Figma is asked
+            await c.close()
+    run(go())
+
+
+def test_the_cli_sends_max_and_since_and_warns_when_an_older_bridge_ignores_them(monkeypatch, capsys):
+    code, out, err, calls = run_cli(monkeypatch, capsys, dict(LISTED, limit=5, cut=0, since="2026-12-01"),
+                                    {"ok": True, "value": ANSWERS}, argv=("comments", "--max", "5", "--since", "2026-12-01"))
+    assert code == 0, err
+    assert calls[0]["max"] == 5 and calls[0]["since"] == "2026-12-01"
+    assert "only with activity since 2026-12-01" in out.splitlines()[0] and "older than --max" not in err + out
+    code, out, err, _ = run_cli(monkeypatch, capsys, LISTED, {"ok": True, "value": ANSWERS}, argv=("comments", "--max", "5"))
+    assert "older than --max and --since" in err + out
+
+
 def test_the_report_says_how_many_open_comments_were_left_out():
     text = comments_text.render(dict(LISTED, comments=LISTED["comments"][:1], cut=7), None)
-    assert "7 more open, left out" in "\n".join(text)
-    assert "more open" not in "\n".join(comments_text.render(dict(LISTED, comments=LISTED["comments"][:1]), None))
+    assert "7 older open threads left out: the newest are listed" in text[0]
+    assert "figaro comments --max N" in "\n".join(text[:2]) and "--since YYYY-MM-DD" in "\n".join(text[:2])
+    assert "older open" not in "\n".join(comments_text.render(dict(LISTED, comments=LISTED["comments"][:1]), None))
 
 
 # ─── POST /comment ────────────────────────────────────────────────────────

@@ -315,7 +315,9 @@ Look
   figaro snap <layer>…            remember how layers look now, on your computer (done does it for what it changed)
   figaro diff <layer>             what changed in a layer since then; page for every snapped frame; --json
   figaro comments [<link>]        the file's open Figma comments, each with the layer it is pinned to (needs a Figma token, see Settings);
-                                  with a link to a comment, that one thread, resolved or not
+                                  with a link to a comment, that one thread, resolved or not;
+                                  --max N: the N newest threads; --since 2026-12-01: only threads with
+                                  activity from that day
   figaro ds <library> [words]     a library's published components and styles, with their keys; the library is a
                                   link to its file (needs a Figma token); --refresh, --json, --limit
   figaro libs [page|file|<layer>] the libraries the layers use and what is dead or foreign (a Figma token

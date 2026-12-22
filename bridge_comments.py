@@ -44,6 +44,7 @@ the agent is told what the token needs.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import os
 import re
@@ -63,7 +64,8 @@ TIMEOUT = 15          # seconds for one answer of the REST API
 TOKEN_MAX = 512
 ASK_FOR = 600         # an island's ask goes after ten minutes: its agent probably gave up
 ERROR_KEEP = 120      # the window shows a rejected token this long
-THREADS_MAX = 200     # open comments one call lists
+THREADS_MAX = 200     # open comment threads one call lists, unless `--max` asks for another number
+MAX_FLOOR, MAX_CEIL = 1, 1000   # what `--max` may ask for
 TEXT_MAX = 4000       # characters of one comment
 SIGN = "[AI agent]"   # what a signed comment starts with: no model's name, any agent may post it
 POSTED_MAX = 500      # ids of the comments Figaro posted, kept per file: the ones it may delete
@@ -357,6 +359,40 @@ def one_thread(comments, cid):
     return dict(found[0], resolved=bool(root.get("resolved_at")))
 
 
+def moment(text):
+    """A datetime (UTC when it names no zone) from Figma's timestamp or a date; None when it is neither."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        at = datetime.datetime.fromisoformat(text.strip().replace("Z", "+00:00"))  # 3.9 reads no bare Z
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)
+
+
+def latest(thread):
+    """When a thread last had news: its root or its newest reply."""
+    stamps = [moment(item.get("at")) for item in [thread, *thread["replies"]]]
+    return max((a for a in stamps if a), default=datetime.datetime.min.replace(tzinfo=datetime.timezone.utc))
+
+
+def newest(found, limit):
+    """The `limit` threads with the latest news, still in the order they began. A new reply in an old
+    thread is a fresh answer too, so it keeps the thread; the oldest silent ones go first."""
+    if len(found) <= limit:
+        return found
+    keep = sorted(range(len(found)), key=lambda i: (latest(found[i]), i))[len(found) - limit:]
+    return [found[i] for i in sorted(keep)]
+
+
+def active_since(found, since):
+    """The threads whose root or any reply is at or after `since`: a new reply in an old thread counts."""
+    def fresh(item):
+        at = moment(item.get("at"))
+        return at is not None and at >= since
+    return [t for t in found if fresh(t) or any(fresh(r) for r in t["replies"])]
+
+
 def _no_token(asked, declined, cmd="figaro comments"):
     if declined:
         return ("the designer chose not to add a Figma token (Not now in the Figaro window): work "
@@ -455,6 +491,21 @@ def _accepted():
         bridge_board.changed()
 
 
+def _window_of(body):
+    """(how many threads, the moment to list from or None, a refusal or None) from a request."""
+    limit, since, asked = THREADS_MAX, None, body.get("max")
+    if asked is not None:
+        if isinstance(asked, bool) or not isinstance(asked, int) or not MAX_FLOOR <= asked <= MAX_CEIL:
+            return limit, None, f"--max wants a whole number from {MAX_FLOOR} to {MAX_CEIL}"
+        limit = asked
+    if body.get("since") not in (None, ""):
+        since = moment(body["since"])
+        if since is None:
+            return limit, None, (f"--since {str(body['since'])[:40]!r} is not a date: write YYYY-MM-DD "
+                                 "or a full ISO time such as 2026-12-17T09:30:00Z")
+    return limit, since, None
+
+
 async def comments_handler(request: web.Request) -> web.Response:
     body, error = await bridge_exec._body(request)
     if error:
@@ -469,6 +520,9 @@ async def comments_handler(request: web.Request) -> web.Response:
     key, name, doc, conn_id = where
     if doc:
         bridge_board.started(doc, agent, read=True)
+    limit, since, bad = _window_of(body)
+    if bad:
+        return _fail(bad, 400)
     token = STATE["token"]
     if not token:
         return _needs_token(doc, agent, "read", "figaro comments")
@@ -491,11 +545,15 @@ async def comments_handler(request: web.Request) -> web.Response:
                                   "comment": cid, "comments": [thread],
                                   "elapsed_ms": int((time.time() - t0) * 1000)})
     found, skipped = threads(listed if isinstance(listed, list) else [])
-    cut = max(0, len(found) - THREADS_MAX)
-    found = found[:THREADS_MAX]
+    if since is not None:
+        found = active_since(found, since)
+    # The newest threads stay: the oldest are the ones the designer has answered long ago.
+    cut = max(0, len(found) - limit)
+    found = newest(found, limit)
     _accepted()
     return web.json_response({"ok": True, "file": name, "fileKey": key, "connected": conn_id is not None,
-                              "comments": found, "skipped": skipped, "cut": cut,
+                              "comments": found, "skipped": skipped, "cut": cut, "limit": limit,
+                              "since": body.get("since") or None,
                               "elapsed_ms": int((time.time() - t0) * 1000)})
 
 
