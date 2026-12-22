@@ -608,7 +608,11 @@ async def done_handler(request: web.Request) -> web.Response:
     reply = {"ok": True, "file": info.get("name"), "text": note}
     # What the agent changed since its last done: the CLI then keeps how those frames look now, for
     # `figaro diff` (snapshots.py). Read before the Reviewer's check takes the ids.
-    ids = list(bridge_review.TRACK.get(doc, {}).get(_who(agent)) or {})
+    tracked = dict(bridge_review.TRACK.get(doc, {}).get(_who(agent)) or {})
+    ids = list(tracked)
+    # Pages the agent made, whose top-level frames its reports may not name (bridge_review.track);
+    # True: to be read though the reports name a layer on them.
+    pages = {i: kind == bridge_review.WHOLE for i, kind in tracked.items() if kind}
     removed = list(a.pop("removed", {}))
     partial = a.pop("partial", False)
     review = await bridge_review.on_done(request, conn_id, info, doc, _who(agent))
@@ -616,6 +620,8 @@ async def done_handler(request: web.Request) -> web.Response:
         reply["review"] = review
     if ids or removed or partial:
         reply["snap"] = {"fileKey": info.get("fileKey"), "changed": ids, "removed": removed}
+        if pages:
+            reply["snap"]["pages"] = pages
         if partial:  # not all it changed is named here: `done` says so
             reply["snap"]["partial"] = True
     return web.json_response(reply)

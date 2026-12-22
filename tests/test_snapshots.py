@@ -26,8 +26,8 @@ needs_node = pytest.mark.skipif(not shutil.which("node"), reason="node is not in
 # ─── the script, on a stub of Figma ──────────────────────────────────────
 
 STUB = r"""
-const [code, specText] = [process.argv[1], process.argv[2]];
-const spec = JSON.parse(specText);
+// through stdin: Windows cuts a command line at 32767 characters
+const [code, spec] = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const MIXED = Symbol("mixed");
 const byId = {};
 let checks = 0;
@@ -85,11 +85,16 @@ new AsyncFunction("figma", "h", '"use strict";\n' + code)(figma, h)
 """
 
 
-def run_script(code, spec):
-    out = subprocess.run(["node", "-e", STUB, code, json.dumps(spec)], capture_output=True,
+def stub_run(code, spec):
+    """The script on the stub: {r: its value, checks, skip}."""
+    out = subprocess.run(["node", "-e", STUB], input=json.dumps([code, spec]), capture_output=True,
                          text=True, encoding="utf-8", timeout=30)
     assert out.returncode == 0, out.stderr
-    got = json.loads(out.stdout)
+    return json.loads(out.stdout)
+
+
+def run_script(code, spec):
+    got = stub_run(code, spec)
     return got["r"], got["checks"]
 
 
@@ -788,10 +793,7 @@ def test_the_script_records_every_nested_instance():
     assert nested["I1:40;8:2"]["set"] == {"id": "7:0", "name": "Button"} and "up" not in nested["I1:40;8:2"]
     assert nested["I1:40;8:3"]["ref"] == "Icon#9:1"
     # the plugin's switch is left as it was
-    code = snapshots.read_code(["1:10"])
-    out = subprocess.run(["node", "-e", STUB, code, json.dumps(spec)], capture_output=True, text=True,
-                         encoding="utf-8", timeout=30)
-    assert json.loads(out.stdout)["skip"] is True
+    assert stub_run(snapshots.read_code(["1:10"]), spec)["skip"] is True
 
 
 @needs_node
@@ -1169,6 +1171,89 @@ def test_done_says_that_not_everything_was_kept(monkeypatch, capsys):
     assert code == 0 and len(calls) == 1
     assert [x.strip() for x in err.splitlines() if "kept" in x] == [
         'not everything you changed was kept for "figaro diff": figaro snap <frame> keeps one']
+
+
+def made_page():
+    """A page with what one script made on it: "Small" (8 layers), "Mid" (1900), "Large" (2500,
+    in a section)."""
+    def frame(id, name, layers):
+        return {"id": id, "name": name, "type": "FRAME",
+                "children": [{"id": f"{id}.{n}", "name": "r", "type": "RECTANGLE"} for n in range(1, layers)]}
+
+    large = {"id": "5:9", "name": "Flows", "type": "SECTION", "children": [frame("5:3", "Large", 2500)]}
+    page = {"id": "5:0", "name": "Made", "type": "PAGE",
+            "children": [frame("5:1", "Small", 8), frame("5:2", "Mid", 1900), large]}
+    return {"pages": [{"id": "0:1", "name": "Page 1", "type": "PAGE", "children": []}, page], "fileKey": KEY}
+
+
+def done_on_the_made_page(changed, pages):
+    """after_done with the script it sends run on the stub: (the line, the frames it kept)."""
+    def request(method, path, payload, timeout):
+        return 200, {"ok": True, "value": stub_run(payload["code"], made_page())["r"]}
+
+    snap = {"fileKey": KEY, "changed": changed, "removed": []}
+    if pages is not None:
+        snap["pages"] = pages
+    lines = snapshots.after_done(snap, request)
+    return "".join(lines), sorted(r["tree"]["name"] for r in snapshots.load_all(KEY)[0])
+
+
+# the report of the build named the page, Small and its layers, Mid and some of Mid's
+NAMED = ["5:0", "5:1"] + [f"5:1.{n}" for n in range(1, 8)] + ["5:2"] + [f"5:2.{n}" for n in range(1, 20)]
+
+
+@needs_node
+def test_done_reads_the_frames_of_a_made_page_that_the_report_did_not_name():
+    line, kept = done_on_the_made_page(NAMED, {"5:0": True})
+    assert kept == ["Mid", "Small"] and "kept how 2 frames look now" in line
+    assert 'not kept: "Large" 5:3 (over 2000 layers)' in line and "figaro snap <frame> keeps one" in line
+
+
+@needs_node
+def test_done_reads_the_frames_of_a_copied_page():
+    line, kept = done_on_the_made_page(["5:0"], {"5:0": True})  # the report names the page alone
+    assert kept == ["Mid", "Small"] and '"Large" 5:3 (over 2000 layers)' in line
+
+
+@needs_node
+@pytest.mark.parametrize("changed, pages, frames", [
+    # made, its report not cut, a named layer on it: that one's frame says enough
+    (["5:0", "5:1"], {"5:0": False}, ["Small"]),
+    # a page only renamed
+    (["5:0"], None, []),
+])
+def test_done_leaves_the_rest_of_a_page_alone(changed, pages, frames):
+    assert done_on_the_made_page(changed, pages)[1] == frames
+
+
+def test_done_is_told_of_the_pages_an_agent_made():
+    def item(id, op, type="FRAME"):
+        return {"id": id, "op": op, "type": type}
+
+    replies = {
+        # a page with three frames: the report is cut short, the page is the only top one
+        "build": {"created": 4411, "deleted": 0, "changed": 0, "more": 4381,
+                  "top": [{"id": "5:0", "type": "PAGE"}],
+                  "items": [item("5:0", "+", "PAGE")] + [item(f"5:1.{n}", "+") for n in range(29)]},
+        "copy": {"created": 1, "deleted": 0, "changed": 0, "top": [{"id": "5:0", "type": "PAGE"}],
+                 "items": [item("5:0", "+", "PAGE")]},
+        "made": {"created": 2, "deleted": 0, "changed": 0, "top": [{"id": "5:0", "type": "PAGE"}],
+                 "items": [item("5:0", "+", "PAGE"), item("5:1", "+")]},
+        "renamed": {"created": 0, "deleted": 0, "changed": 1, "items": [item("0:1", "~", "PAGE")]},
+    }
+
+    async def go():
+        c = await make_client()
+        async with FakePlugin(c, name="Draft", key="KEY1", caps=OLD_CAPS + ("board",),
+                              reply=lambda m: {"value": 1, "changes": replies[m["code"]]}, delay=0):
+            got = {}
+            for code in replies:
+                await c.post("/exec", json={"code": code, "agent": "a"})
+                got[code] = (await (await c.post("/done", json={"agent": "a"})).json())["snap"].get("pages")
+            assert got == {"build": {"5:0": True}, "copy": {"5:0": True}, "made": {"5:0": False},
+                           "renamed": None}
+        await c.close()
+    run(go())
 
 
 def test_done_reads_again_the_snapshots_that_had_a_changed_or_removed_layer(monkeypatch, capsys):

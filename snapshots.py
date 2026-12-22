@@ -414,6 +414,7 @@ const find = async (id) => {
   if (id === "sel") return figma.currentPage.selection.slice();
   return [await h.resolve(id)];
 };
+const marked = new Set();  // the pages a named layer lies on
 for (const id of job.ids) {
   h.ck();
   let found = [], why = "nothing is selected in Figma";
@@ -423,10 +424,24 @@ for (const id of job.ids) {
     continue;
   }
   for (const n of found) {
+    if (n.type !== "PAGE") marked.add(pageOf(n).id);
     if (job.frames) add(frameOf(n));
     else if (n.type === "PAGE" && job.expand) for (const c of topLevel(n, [])) add(c.type === "SECTION" ? null : c);
     else add(n);
   }
+}
+// The pages whose top-level layers the reports may not have named: those count as changed
+// too, after the named ones. `job.pages`: {id: true to read it though a named layer is on it}.
+for (const id of Object.keys(job.pages)) {
+  h.ck();
+  if (!job.pages[id] && marked.has(id)) continue;
+  let page = null;
+  try { page = await h.resolve(id); } catch (e) { h.ck(); }  // deleted since
+  if (!page || page.type !== "PAGE") continue;
+  try {
+    if (typeof page.loadAsync === "function") await page.loadAsync();
+    for (const c of topLevel(page, [])) add(c.type === "SECTION" ? null : c);
+  } catch (e) { h.ck(); errors.push({ id, name: page.name, error: String((e && e.message) || e) }); }
 }
 for (const id of job.also) {
   h.ck();
@@ -494,13 +509,15 @@ return { fileKey: figma.fileKey || null, file: figma.root.name, page: { id: page
 
 
 def read_code(ids, frames=False, also=(), expand=False, max_layers=MAX_LAYERS, max_roots=None,
-              budget=None, count=(), own=False):
+              budget=None, count=(), own=False, pages=None):
     """The script that reads the layers. `ids`: layer ids or `sel` / `page`. `frames`: they are
     changed layers, and their top-level frames are read; `also`: read as they are too. `expand`:
     a page becomes its top-level layers. `count`: layers to count the insides of. `own`: read
-    each instance's main component too, for what a swap brings by itself (`diff`)."""
+    each instance's main component too, for what a swap brings by itself (`diff`). `pages`:
+    {page id: whether to read it though one of `ids` is on it}, with `frames`."""
     job = {"ids": list(ids), "frames": frames, "also": list(also), "expand": expand,
-           "max": max_layers, "maxRoots": max_roots, "budget": budget, "count": list(count), "own": own}
+           "max": max_layers, "maxRoots": max_roots, "budget": budget, "count": list(count), "own": own,
+           "pages": dict(pages or {})}
     return _SCRIPT.replace("__JOB__", json.dumps(job))
 
 
@@ -1906,12 +1923,14 @@ SNAP_IT = "figaro snap <frame> keeps one"
 def after_done(snap, request, agent=None, target=None):
     """What `figaro done` keeps: the top-level frames that hold what the agent changed, and the
     snapshots that had a layer it changed or removed. `snap`: the bridge's {fileKey, changed,
-    removed, partial?}; `request`: figaro._request. The lines to print, never an exception to
+    removed, partial?, pages?}, the last one {id: whole} of the pages the agent made, whose
+    top-level frames its reports may not name; `request`: figaro._request. The lines to print, never an exception to
     the caller's exit code (the caller catches). All of it within DONE_WAIT."""
     until = _clock() + DONE_WAIT
     key = snap.get("fileKey")
     changed = [i for i in snap.get("changed") or [] if isinstance(i, str)]
     removed = [i for i in snap.get("removed") or [] if isinstance(i, str)]
+    pages = {i: bool(whole) for i, whole in (snap.get("pages") or {}).items()}
     also, complete = [], True
     if key and figma_links.FILE_KEY.match(key):
         # the older snapshots get what the read can spare
@@ -1925,7 +1944,7 @@ def after_done(snap, request, agent=None, target=None):
         return [failed + f"the {num(DONE_WAIT)} s were gone before the read"]
     # the latest changes first: they win when there are more frames than it keeps
     code = read_code(changed[::-1], frames=True, also=also, max_layers=DONE_LAYERS, max_roots=DONE_FRAMES,
-                     budget=min(DONE_BUDGET, int((left - 0.3) * 1000)))
+                     budget=min(DONE_BUDGET, int((left - 0.3) * 1000)), pages=pages)
     payload = {"code": code, "timeout": min(DONE_RUN, left), "queue_timeout": min(DONE_QUEUE, left),
                "quick": True, "probe": True}
     if key or target:

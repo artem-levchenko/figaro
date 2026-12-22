@@ -142,7 +142,11 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   others. Every instance inside an instance is recorded (`nestedOf`: main component, properties; they count
   to the layer limits), since Figma's overrides leave their swaps out, and behind a swap, where ids are new,
   layers pair by names (`_nested_pairs`). `diff` also reads each instance's main component and the instances
-  in it (`own`, `ownNested`), so what a swap or a variant switch brings by itself is not told. All of `done`'s share is within `DONE_WAIT`: one pass over each older snapshot's text
+  in it (`own`, `ownNested`), so what a swap or a variant switch brings by itself is not told. A report of a
+  made or copied page may name the page alone, or be cut short of its frames, so `snap` also has `pages`
+  `{id: whole}` (the Reviewer's `WHOLE` and `MADE` kinds), and the script takes their top-level layers as
+  changed ones, after those named (a `MADE` page with a named layer on it is left alone, as in the Reviewer).
+  All of `done`'s share is within `DONE_WAIT`: one pass over each older snapshot's text
   (`holding`), then the read with what is left. A failure is one ⚠ line and `done` succeeds. A report lists 30
   changed layers per script (`plugin/code.js` `ITEMS_MAX`), so `snap` has `partial: true` after a report cut
   short of changed or removed layers, or a script that failed or ran out of time with changes, and `done` says
