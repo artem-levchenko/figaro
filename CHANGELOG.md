@@ -9,6 +9,47 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+## [1.17.0] — 2026-12-22
+
+### Added
+
+- **`figaro ds "<library link>" [words…]` lists a library's published components and styles, with their keys**, so an
+  agent that has to place a real button no longer guesses. It reads Figma's REST API with your Figma token
+  (`library_content:read`): no plugin and no open file. A list is kept on your computer for a day; `--refresh` reads
+  it now.
+- **`figaro libs` says which libraries a file uses and what in it is dead or foreign**: variables of no enabled
+  library, components and styles published no more, local components deleted but still used, ones from a library your
+  account can't open. Listed apart, to check: what comes from a library not seen as enabled, and unpublished
+  components and collections named `.` or `_`. Which library a component or a style is from takes a token with
+  `library_assets:read`; with `file_metadata:read` a library that isn't open is named.
+- **`figaro libs --publish` lists what a library file has new or changed to publish**, new components under their
+  pages. It publishes nothing.
+
+### Changed
+
+- **A library import that hits its limit names the cause.** Figma loads from a library only while the file's tab is on
+  the screen, so the error now asks to bring Figma to the front with that tab open; the import then goes on by itself.
+  `/status` says whether the tab is shown (`visible`).
+- **`figaro doctor` says when the file's tab is hidden**, and no longer promises that imports will hang or advises
+  reloading the file when the list of libraries doesn't answer.
+- **After one library import hits its limit, the next ones are short.** In the same script, later ones of its kind get
+  4 seconds instead of 20 until one answers, and none is cut short once a given-up one answers after all; a
+  `--import-timeout` you give holds for every call.
+- **The window names the scopes to tick for the Figma token.** A token made for comments alone can't do `figaro ds` or
+  `figaro libs`: make a new one with the scopes it names.
+
+### Fixed
+
+- **What the file already has stands in for an import that doesn't answer.** When the library limit ends the import,
+  `h.importComp`, `h.importVar`, `h.var_`, `h.bF`, `h.bS`, `h.bN` and `figaro icomp` use the component or variable with
+  that key that the open page uses, with a warning that it may be older than the library's.
+- **A layer's method that never answers no longer holds the file.** `await node.getDevResourcesAsync()` could hang
+  while the file's tab was hidden: `--timeout` didn't end it, and the file turned red until a reload. The async methods
+  of layers, styles and variables now end at the deadline or on Stop, naming the method and the line, and the file is
+  free. No `catch` or `finally` round such a call runs, so what they would write doesn't happen; another branch of the
+  script that didn't wait for the call can still write. A method taken into a variable or named in brackets isn't
+  covered.
+
 ## [1.16.0] — 2026-12-22
 
 ### Added
