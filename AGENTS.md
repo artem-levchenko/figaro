@@ -201,9 +201,13 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
 - `bridge_review.py` — the Reviewer, a built-in agent in each file's Agents (`board.files[].reviewer`, only
   with the settings' Reviewer on). Its switch is per file, kept by file key in `reviewer.json` next to the token,
   off by default. `bridge_board.finished` hands it the layers a script changed (`track`: the ids of `changes.top`
-  and the `+` and `~` items, per agent); `figaro done` (`POST /done`) then runs `h.audit` on the top-most ones
-  that still exist in a read-only built-in script through the file's queue (`board: False`, `quick`; the code is
-  ours and only the layer ids are put in it), and answers with `review`. Its notes wait for the designer; the
+  and the `+` and `~` items, per agent, and which of them are pages the agent made); `figaro done` (`POST /done`)
+  then runs `h.audit` on the top-most ones that still exist in a read-only built-in script through the file's
+  queue (`board: False`, `quick`; the code is ours and only the layer ids are put in it), and answers with
+  `review`. A page hides none of the layers on it, and one the agent made brings its top-level layers too, as the
+  report lists 30 items and may name the page alone; a page only renamed or recoloured (`~`) brings none. A check
+  that audited none of the layers is a failed one, never all good, and the answer says how many of the top-most
+  ones were checked when not all were (`ROOTS_MAX`). Its notes wait for the designer; the
   window's `reviewer`, `review-answer` (with the notes' `at`, so an answer to replaced notes is ignored) and the row's Stop (`stop` with agent `reviewer`) come through
   `bridge_board.handle`. `POST /notes` hands the designer's answer to the agent once (long-poll, `HOLD` per
   call); after `EXPIRE` the notes show `expired`, and a later answer still reaches `figaro notes`.

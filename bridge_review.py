@@ -2,10 +2,10 @@
 
 It is the last row of every file's Agents in the window. When an agent runs
 `figaro done`, the bridge checks the layers that agent changed since its last
-check with `h.audit` (a read-only script in the file's queue, no agent's work)
-and shows the notes to the designer, not to the agent. The designer ticks the
-notes the agent should fix and sends them; the agent waits for that answer
-with `figaro notes --wait`, up to EXPIRE seconds.
+check, and what is on the pages it made, with `h.audit` (a read-only script in
+the file's queue, no agent's work) and shows the notes to the designer, not to
+the agent. The designer ticks the notes the agent should fix and sends them; the
+agent waits for that answer with `figaro notes --wait`, up to EXPIRE seconds.
 
     POST /notes   {target?, agent?, wait?}  -> the designer's answer, once
 
@@ -79,7 +79,7 @@ RULES = list(TITLES)
 
 ON: dict = {}        # file key (else doc key) -> the file's switch
 STATE: dict = {}     # doc key -> the Reviewer's row: see _row
-TRACK: dict = {}     # doc key -> {agent: {layer id: None}}: changed since its last check
+TRACK: dict = {}     # doc key -> {agent: {layer id: is a page it made}}: changed since its last check
 ASKING: dict = {}    # doc key -> notes waiting for the designer: {agent, notes, at, expired, layers}
 ANSWERS: dict = {}   # doc key -> {agent: the designer's answer, until the agent reads it}
 LOCKS: dict = {}     # doc key -> a check at a time per file
@@ -176,23 +176,23 @@ def switch(doc, on):
 # ─── what agents changed ──────────────────────────────────────────────────
 
 def track(doc, agent, changes):
-    """A script of `agent` changed layers: remember them for the next check."""
+    """A script of `agent` changed layers: remember them for the next check, and which of
+    them are pages it made. A page only renamed or recoloured is a `~` item and no more."""
     if not isinstance(changes, dict):
         return
-    ids = []
-    for t in changes.get("top") or []:
+    ids = {}  # id -> a page this script made
+    for t in changes.get("top") or []:  # only made layers are listed there
         if isinstance(t, dict) and isinstance(t.get("id"), str):
-            ids.append(t["id"])
+            ids[t["id"]] = t.get("type") == "PAGE"
     for i in changes.get("items") or []:
         if (isinstance(i, dict) and i.get("op") in ("+", "~") and isinstance(i.get("id"), str)
                 and i.get("type") not in ("STYLE", "DOCUMENT")):
-            ids.append(i["id"])
+            ids[i["id"]] = ids.pop(i["id"], False) or (i["op"] == "+" and i.get("type") == "PAGE")
     if not ids:
         return
     mine = TRACK.setdefault(doc, {}).setdefault(agent, {})
-    for i in ids:
-        mine.pop(i, None)  # the newest at the end
-        mine[i] = None
+    for i, made in ids.items():
+        mine[i] = mine.pop(i, False) or made  # the newest at the end
     while len(mine) > TRACK_MAX:
         mine.pop(next(iter(mine)))
 
@@ -239,30 +239,39 @@ def _recent(doc, event):
 
 # ─── the check ────────────────────────────────────────────────────────────
 
-def _script(ids):
-    return _SCRIPT.replace("__IDS__", json.dumps(ids)).replace("__MS__", str(CHECK_MS)) \
-                  .replace("__ROOTS__", str(ROOTS_MAX))
+def _script(ids, pages=()):
+    """The check of the layers `ids`; `pages` are those among them that the agent made."""
+    return _SCRIPT.replace("__IDS__", json.dumps(list(ids))) \
+                  .replace("__PAGES__", json.dumps(list(pages))) \
+                  .replace("__MS__", str(CHECK_MS)).replace("__ROOTS__", str(ROOTS_MAX))
 
 
 # The top-most changed layers that still exist, audited; each note carries the
-# first layers it names, with their names and types.
+# first layers it names, with their names and types. A page is no layer and hides
+# none; one the agent made brings its top-level layers, as the change report may
+# name the page alone, or only some of what was built on it (it lists 30 items).
 _SCRIPT = """
 const ids = __IDS__;
-const want = new Set(ids);
-const nodes = [];
+const pages = new Set(__PAGES__);
+const nodes = new Map();
 for (const id of ids) {
   h.ck();
   let n = null;
   try { n = await h.node(id); } catch (e) { n = null; }
-  let gone = !n;
-  try { if (n && (n.removed || n.type === "DOCUMENT" || n.type === "PAGE")) gone = true; } catch (e) { gone = true; }
-  if (!gone) nodes.push(n);
+  try {
+    if (!n || n.removed || n.type === "DOCUMENT") continue;
+    if (n.type !== "PAGE") nodes.set(n.id, n);
+    else if (pages.has(id)) {
+      if (typeof n.loadAsync === "function") await n.loadAsync();
+      for (const k of n.children) nodes.set(k.id, k);
+    }
+  } catch (e) { /* gone */ }
 }
-const top = nodes.filter((n) => {
+const top = Array.from(nodes.values()).filter((n) => {
   let p = null;
   try { p = n.parent; } catch (e) { p = null; }
   while (p) {
-    if (want.has(p.id)) return false;
+    if (nodes.has(p.id)) return false;
     try { p = p.parent; } catch (e) { p = null; }
   }
   return true;
@@ -270,11 +279,12 @@ const top = nodes.filter((n) => {
 const roots = top.slice(0, __ROOTS__);
 const per = Math.max(1500, Math.floor(__MS__ / Math.max(1, roots.length)));
 const notes = [], info = {};
-let partial = null, errors = 0;
+let partial = null, errors = 0, audited = 0;
 for (const r of roots) {
   h.ck();
   let res = null;
   try { res = await h.audit(r, { maxMs: per, links: false }); } catch (e) { errors++; continue; }
+  audited++;
   if (res.partial) partial = res.partial;
   errors += res.errors || 0;
   for (const n of res.notes) {
@@ -286,7 +296,7 @@ for (const r of roots) {
     }
   }
 }
-return { layers: nodes.length, roots: roots.length, skipped: top.length - roots.length,
+return { layers: nodes.size, roots: audited, skipped: top.length - audited,
          notes, info, partial, errors };
 """
 
@@ -449,8 +459,8 @@ def _public(notes):
 
 
 async def _check(request, conn_id, doc, ids):
-    """Run the check in the file's queue. (found, why): the script's value, or None and the
-    reason it gave no answer."""
+    """Run the check of `ids` ({layer id: is a page the agent made}) in the file's queue.
+    (found, why): the script's value, or None and the reason it gave no answer."""
     row = STATE.get(doc)
 
     async def dispatch(meta):
@@ -459,8 +469,9 @@ async def _check(request, conn_id, doc, ids):
         ws = (bridge.PLUGINS.get(conn_id) or {}).get("ws")
         if ws is None:
             return web.json_response({"ok": False, "error": "the file's window closed"})
+        pages = [i for i, made in ids.items() if made]
         return await bridge._dispatch(
-            ws, conn_id, _script(ids), CHECK_TIMEOUT, False, meta=meta,
+            ws, conn_id, _script(ids, pages), CHECK_TIMEOUT, False, meta=meta,
             board=False, fields={"readOnly": True, "quick": True, "agent": AGENT})
 
     resp = await bridge._queued(request, conn_id, AGENT, CHECK_QUEUE, dispatch, script=False,
@@ -484,20 +495,24 @@ async def on_done(request, conn_id, info, doc, agent):
     mine = TRACK.get(doc, {}).pop(agent, None)
     if not enabled(doc, info) or not mine:
         return None
-    ids = list(mine)
     try:
-        return await _on_done(request, conn_id, doc, agent, ids)
+        return await _on_done(request, conn_id, doc, agent, mine)
     except asyncio.CancelledError:
         # The caller left (a disconnect, its own timeout): nothing was reviewed, so the layers
         # wait for the next done and a row that says "checking" doesn't stay so.
-        _restore(doc, agent, ids)
+        _restore(doc, agent, mine)
         raise
 
 
-def _restore(doc, agent, ids):
+def _give_back(doc, agent, ids):
+    """Layers that were not reviewed wait for the agent's next done."""
     mine = TRACK.setdefault(doc, {}).setdefault(agent, {})
-    for i in ids:
-        mine.setdefault(i, None)
+    for i, made in ids.items():
+        mine[i] = mine.get(i) or made
+
+
+def _restore(doc, agent, ids):
+    _give_back(doc, agent, ids)
     row = STATE.get(doc)
     if row and row["state"] == "checking" and row["agent"] == agent:
         _set(doc, "waiting", agent=agent, layers=len(ids))
@@ -518,10 +533,11 @@ async def _on_done(request, conn_id, doc, agent, ids):
         if row is None or row.get("cancel") or row.get("state") != "checking":
             return {"state": "none", "layers": len(ids), "notes": 0,
                     "text": "The designer stopped the reviewer's check, so nothing was reviewed."}
+        if found is not None and found.get("layers") and not found.get("roots"):
+            found, why = None, "none of them could be audited"  # never "all good"
         if found is None:
             _set(doc, "waiting", agent=agent, layers=len(ids))
-            for i in ids:
-                TRACK.setdefault(doc, {}).setdefault(agent, {}).setdefault(i, None)
+            _give_back(doc, agent, ids)
             bridge_board.changed()
             return {"state": "none", "layers": len(ids), "notes": 0,
                     "text": f"The reviewer couldn't check your layers this time ({why}). "
@@ -532,14 +548,17 @@ async def _on_done(request, conn_id, doc, agent, ids):
             _set(doc, "waiting", agent=agent, layers=0)
             bridge_board.changed()
             return None
+        checked = f"the {_n(layers, 'layer')} you changed"
+        if found.get("skipped"):
+            checked = (f"{found['roots']} of the {found['roots'] + found['skipped']} top-most layers "
+                       f"you changed")
         if not notes:
             _set(doc, "good", agent=agent, layers=layers)
             _recent(doc, {"agent": AGENT, "summary": f"Checked {_n(layers, 'layer')}",
                           "note": "all good"})
             bridge_board.changed()
             return {"state": "good", "layers": layers, "notes": 0,
-                    "text": f"Done. The reviewer checked the {_n(layers, 'layer')} you changed: "
-                            f"all good."}
+                    "text": f"Done. The reviewer checked {checked}: all good."}
         at = time.time()
         ASKING[doc] = {"agent": agent, "notes": _public(notes), "at": at, "expired": False,
                        "ids": {n["id"]: n["_ids"] for n in notes}, "marked": [], "found": found}
@@ -550,10 +569,10 @@ async def _on_done(request, conn_id, doc, agent, ids):
         _expire_later(doc, at)
         bridge_board.changed()
         return {"state": "notes", "layers": layers, "notes": len(notes),
-                "text": (f"Done. The reviewer is on in this file: it checked the "
-                         f"{_n(layers, 'layer')} you changed and shows its notes to the "
-                         f"designer, not to you.\nWait for their answer: figaro notes -A {shlex.quote(agent)} "
-                         f"--wait   (up to {EXPIRE // 60} min)")}
+                "text": (f"Done. The reviewer is on in this file: it checked {checked} and shows "
+                         f"its notes to the designer, not to you.\n"
+                         f"Wait for their answer: figaro notes -A {shlex.quote(agent)} --wait   "
+                         f"(up to {EXPIRE // 60} min)")}
 
 
 def _withdraw(doc, rechecking=None):

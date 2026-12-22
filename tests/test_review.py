@@ -10,6 +10,8 @@ tests/ui.test.js, and h.audit itself is tests/audit.test.js.
 import asyncio
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -47,14 +49,15 @@ def checks(p):
     return [m for m in p.of("exec") if m.get("agent") == "reviewer"]
 
 
-def plugin(c, found=FOUND, cls=FakePlugin, **kw):
-    """A fake plugin whose writes report CHANGED and whose check answers `found`."""
+def plugin(c, found=FOUND, cls=FakePlugin, reports=None, **kw):
+    """A fake plugin whose writes report CHANGED, or the next of `reports`, and whose check
+    answers `found`."""
     def reply(m):
         if m.get("agent") == "reviewer":
             if callable(found):
                 return found(m)
             return {"value": found}
-        return {"value": 1, "changes": CHANGED}
+        return {"value": 1, "changes": CHANGED if reports is None else reports.pop(0)}
     return cls(c, name="Draft", key="KEY1", caps=CAPS, reply=reply, **kw)
 
 
@@ -670,6 +673,199 @@ def test_the_check_script_is_valid_javascript_with_the_ids_in_it(tmp_path):
         script.write_text("(async function (h, figma) {" + code + "});", encoding="utf-8")
         r = subprocess.run([node, "--check", str(script)], text=True, capture_output=True)
         assert r.returncode == 0, r.stderr
+
+
+# ─── the check script itself, on a stub of Figma ──────────────────────────
+
+# argv: plugin/code.js, the check script, {"pages": [...], "broken": bool}. Prints the script's value.
+STUB = r"""
+const fs = require("fs");
+const [code, script, data] = process.argv.slice(2).map((f) => fs.readFileSync(f, "utf8"));
+const { pages, broken } = JSON.parse(data);
+const byId = new Map();
+const figma = {
+  showUI() {}, ui: { onmessage: null, postMessage() {} }, currentPage: { selection: [] },
+  root: { name: "Draft", children: [] }, mixed: Symbol("mixed"),
+  variables: { getLocalVariablesAsync: async () => [] },
+  getLocalTextStylesAsync: async () => [], getLocalPaintStylesAsync: async () => [],
+  getStyleByIdAsync: async () => null,
+  getNodeById: (id) => byId.get(id) || null,
+  getNodeByIdAsync: async (id) => byId.get(id) || null,
+  on() {}, off() {},
+};
+// broken: every h.audit throws
+Object.defineProperty(figma, "skipInvisibleInstanceChildren",
+  { get: () => false, set: () => { if (broken) throw new Error("boom"); } });
+const paint = (v) => [{ type: "SOLID", color: { r: v, g: v, b: v }, opacity: 1, visible: true }];
+function build(spec, parent) {
+  const n = Object.assign({ visible: true, x: 0, y: 0, width: 200, height: 100, opacity: 1,
+    blendMode: "PASS_THROUGH", fills: [], strokes: [], strokeWeight: 0, effects: [] }, spec, { parent });
+  if (n.type === "FRAME") Object.assign(n, { layoutMode: "VERTICAL", clipsContent: false, fills: paint(1) });
+  if (n.type === "TEXT") {
+    Object.assign(n, { characters: n.name, fontSize: 14, fontWeight: 400, fills: paint(0), textStyleId: "",
+      fillStyleId: "", textAutoResize: "WIDTH_AND_HEIGHT", textTruncation: "DISABLED", height: 16 });
+    n.getStyledTextSegments = () => [{ characters: n.characters, fills: n.fills, fontSize: 14,
+      fontWeight: 400, textStyleId: "", fillStyleId: "" }];
+  }
+  n.absoluteBoundingBox = n.absoluteRenderBounds = { x: n.x, y: n.y, width: n.width, height: n.height };
+  if (spec.children) n.children = spec.children.map((k) => build(k, n));
+  byId.set(n.id, n);
+  return n;
+}
+const document = { id: "0:0", type: "DOCUMENT", parent: null };
+for (const page of pages) build(page, document);
+const h = Object.create(new Function("figma", "__html__", code + "\nreturn HELPERS;")(figma, ""));
+h.ck = () => true;  // the plugin gives a script its own
+const AsyncFunction = (async () => {}).constructor;
+new AsyncFunction("h", "figma", script)(h, figma)
+  .then((value) => console.log(JSON.stringify(value)))
+  .catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def on_stub(tmp_path, *pages, broken=False):
+    """A check that runs the script the bridge sent, with plugin/code.js's helpers, on these pages."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+
+    def found(m):
+        files = {"stub.js": STUB, "check.js": m["code"],
+                 "data.json": json.dumps({"pages": pages, "broken": broken})}
+        for name, text in files.items():
+            (tmp_path / name).write_text(text, encoding="utf-8")
+        r = subprocess.run([node, str(tmp_path / "stub.js"), str(ROOT / "plugin" / "code.js"),
+                            str(tmp_path / "check.js"), str(tmp_path / "data.json")],
+                           capture_output=True, encoding="utf-8", timeout=30)
+        if r.returncode:
+            return {"type": "error", "text": r.stderr[-500:]}
+        return {"value": json.loads(r.stdout)}
+    return found
+
+
+def page(i, *kids):
+    return {"id": i, "type": "PAGE", "name": "Mockups", "children": list(kids)}
+
+
+def frame(i, *kids):
+    return {"id": i, "type": "FRAME", "name": "Card", "children": list(kids)}
+
+
+def text(i, missing=False, name="Total balance"):
+    return {"id": i, "type": "TEXT", "name": name, "hasMissingFont": missing}
+
+
+def report(*items):
+    """A change report as the plugin makes it, from (id, op, type): `top` has the made layers
+    whose parent was not made, which for a new page with layers on it is the page alone."""
+    out = {"items": [{"id": i, "op": op, "type": kind, "name": "x"} for i, op, kind in items]}
+    made = [{"id": i, "type": kind, "name": "x"} for i, op, kind in items if op == "+"]
+    if made:
+        out["top"] = made[:1]
+    return out
+
+
+NEW_PAGE = report(("9:1", "+", "PAGE"), ("9:2", "+", "FRAME"), ("9:3", "+", "TEXT"))
+PAGE_ALONE = report(("9:1", "+", "PAGE"))
+RENAMED = report(("9:1", "~", "PAGE"))
+
+
+def checked(tmp_path, pages, *reports, broken=False):
+    """The agent's scripts report `reports`, then `done`: (the answer's `review` or None, the notes)."""
+    async def go():
+        c = await make_client()
+        async with plugin(c, on_stub(tmp_path, *pages, broken=broken), reports=list(reports)) as p:
+            await turn_on(p)
+            for _ in reports:
+                await write(c)
+            review = (await done(c)).get("review")
+            doc = island(p, "Draft")["doc"]
+            asking = bridge_review.ASKING.get(doc)
+            kept_ids = list(bridge_review.TRACK.get(doc, {}).get("designer", {}))
+        await c.close()
+        return review, asking["notes"] if asking else [], kept_ids
+    return run(go())
+
+
+def found_on(notes):
+    return {n["rule"]: [l["id"] for l in n["layers"]] for n in notes}
+
+
+def test_the_layers_on_a_page_the_agent_made_are_checked(tmp_path):
+    pages = [page("9:1", frame("9:2", text("9:3", missing=True)))]
+    review, notes, _ = checked(tmp_path, pages, NEW_PAGE)
+    assert (review["state"], review["layers"], review["notes"]) == ("notes", 2, 1)
+    assert found_on(notes) == {"missing-font": ["9:3"]}
+
+
+def test_a_made_page_named_alone_has_its_top_level_layers_checked(tmp_path):
+    pages = [page("9:1", frame("9:2", text("9:3")), frame("9:4", text("9:5", missing=True)))]
+    review, notes, _ = checked(tmp_path, pages, PAGE_ALONE)
+    assert (review["state"], review["layers"]) == ("notes", 2)
+    assert found_on(notes) == {"missing-font": ["9:5"]}
+
+
+def test_a_made_page_stays_made_when_a_later_script_renames_it(tmp_path):
+    pages = [page("9:1", frame("9:2", text("9:3", missing=True)))]
+    review, notes, _ = checked(tmp_path, pages, PAGE_ALONE, RENAMED)
+    assert found_on(notes) == {"missing-font": ["9:3"]}
+
+
+def test_a_page_only_renamed_or_recoloured_is_not_checked_whole(tmp_path):
+    pages = [page("9:1", frame("9:2", text("9:3", missing=True)), frame("9:4", text("9:5")))]
+    review, notes, _ = checked(tmp_path, pages, RENAMED)
+    assert review is None and notes == []
+    # and it hides nothing: the one layer changed on it is checked, not the rest of the page
+    both = report(("9:1", "~", "PAGE"), ("9:4", "~", "FRAME"))
+    review, notes, _ = checked(tmp_path, pages, both)
+    assert review["text"] == "Done. The reviewer checked the 1 layer you changed: all good."
+
+
+def test_layers_on_an_old_page_and_a_new_one_are_checked_together(tmp_path):
+    pages = [page("1:0", frame("1:2", text("1:3", missing=True))),
+             page("9:1", frame("9:2", text("9:3", name="TBC")))]
+    review, notes, _ = checked(tmp_path, pages, report(("1:2", "~", "FRAME")), NEW_PAGE)
+    assert review["layers"] == 3  # the old frame, the new one and its text
+    assert found_on(notes) == {"missing-font": ["1:3"], "placeholder-text": ["9:3"]}
+
+
+def test_a_made_page_that_is_gone_leaves_nothing_to_check(tmp_path):
+    review, notes, kept_ids = checked(tmp_path, [], NEW_PAGE)
+    assert review is None and notes == [] and kept_ids == []
+
+
+def test_a_check_that_audits_nothing_does_not_say_all_good(tmp_path):
+    pages = [page("9:1", frame("9:2", text("9:3", missing=True)))]
+    review, notes, kept_ids = checked(tmp_path, pages, NEW_PAGE, broken=True)
+    assert review["state"] == "none" and "all good" not in review["text"]
+    assert "couldn't check your layers this time (none of them could be audited)" in review["text"]
+    assert kept_ids == ["9:1", "9:2", "9:3"]  # for the next done
+
+
+def test_a_check_that_fails_keeps_the_made_page_for_the_next_done(tmp_path):
+    stub = on_stub(tmp_path, page("9:1", frame("9:2", text("9:3", missing=True))))
+    fail = {"on": True}
+
+    async def go():
+        c = await make_client()
+        async with plugin(c, lambda m: {"type": "error", "text": "boom"} if fail["on"] else stub(m),
+                          reports=[PAGE_ALONE]) as p:
+            await turn_on(p)
+            await write(c)
+            assert (await done(c))["review"]["state"] == "none"
+            fail["on"] = False
+            assert (await done(c))["review"]["state"] == "notes"
+        await c.close()
+    run(go())
+
+
+@pytest.mark.parametrize("missing, state", [(False, "good"), (True, "notes")])
+def test_layers_past_the_cap_are_told_to_the_agent(tmp_path, monkeypatch, missing, state):
+    monkeypatch.setattr(bridge_review, "ROOTS_MAX", 2)
+    pages = [page("9:1", frame("9:2", text("9:3", missing=missing)), frame("9:4"), frame("9:5"))]
+    review, _, _ = checked(tmp_path, pages, PAGE_ALONE)
+    assert review["state"] == state
+    assert "checked 2 of the 3 top-most layers you changed" in review["text"]
 
 
 # ─── the CLI ──────────────────────────────────────────────────────────────
