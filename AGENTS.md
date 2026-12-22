@@ -134,7 +134,8 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   script that reads a layer and everything in it (not into an instance: its component, properties and
   overrides), the snapshot files in `<STATE_DIR>/snapshots/<file key>/` (folders 0700, files 0600, at most 60 a
   file, gone after 90 days; `FIGARO_STATE_DIR` moves them), the comparison of two trees (`compare`: noise
-  rules, tokens) and the text. `figaro done` keeps the frames the agent changed: the bridge's answer to
+  rules, tokens) and the text. A page's id or link is compared as `diff page` is: the first read only names the
+  page. `figaro done` keeps the frames the agent changed: the bridge's answer to
   `POST /done` has `snap` `{fileKey, changed, removed}` (the Reviewer's `TRACK` ids before its check takes
   them, and the layers the agent's scripts removed), and `after_done` reads their top-level frames: at most
   `DONE_FRAMES`, none over `DONE_LAYERS` (2000; `snap` takes 20000), within `DONE_BUDGET`. The script sizes

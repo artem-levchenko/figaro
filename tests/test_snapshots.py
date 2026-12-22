@@ -40,6 +40,15 @@ const build = (s, parent) => {
   if ((spec.broken || []).includes(n.id)) {
     Object.defineProperty(n, "opacity", { get: () => { throw new Error("boom"); } });
   }
+  if ((spec.unloaded || []).includes(n.id)) {  // a page Figma has not loaded yet
+    const kids = n.children;
+    let loaded = false;
+    Object.defineProperty(n, "children", { get: () => {
+      if (!loaded) throw new Error("the page is not loaded");
+      return kids;
+    } });
+    n.loadAsync = async () => { loaded = true; };
+  }
   if (n.type === "TEXT") n.getStyledTextSegments = () => n.segments || [];
   if (n.type === "INSTANCE") n.getMainComponentAsync = async () => (n.main ? all[n.main] : null);
   n.findAllWithCriteria = (q) => {
@@ -1250,6 +1259,47 @@ def test_diff_page_without_snapshots(monkeypatch, capsys):
                                   "top": []}}
     code, _, err, _ = cli(monkeypatch, capsys, "diff", "page", bridge_reply=page)
     assert code == 1 and "figaro snap" in err
+
+
+def two_pages(**kw):
+    """"Page 1" is open; "Flows" holds one frame, grown since its snapshot, and a new one."""
+    other = {"id": "5:0", "name": "Flows", "type": "PAGE",
+             "children": [layer("5:1", "Card", w=120), layer("5:2", "Fresh")]}
+    return dict({"pages": [{"id": "0:1", "name": "Page 1", "type": "PAGE", "children": []}, other],
+                 "fileKey": KEY}, **kw)
+
+
+def on_two_pages():
+    return FakeBridge(lambda payload: {"ok": True, "value": stub_run(payload["code"], two_pages())["r"]})
+
+
+@needs_node
+def test_diff_of_a_page_s_id_compares_that_page_while_another_is_open(monkeypatch, capsys):
+    snapshots.save(KEY, [a_record("5:1", tree=node("5:1", "Card"), page={"id": "5:0", "name": "Flows"},
+                                  pageTop=["5:1"])])
+    code, out, _, calls = cli(monkeypatch, capsys, "diff", "5:0", "--json", bridge_reply=on_two_pages())
+    assert code == 0 and len(calls) == 3  # one read more than `diff page`: the one that finds a page
+    data = json.loads(out)
+    assert data["page"] == {"id": "5:0", "name": "Flows"}
+    [group] = data["snapped"]
+    assert group["node"]["id"] == "5:1" and "size 100×40 → 120×40" in [c["text"] for c in group["layers"][0]["changes"]]
+    assert [a["id"] for a in data["added"]] == ["5:2"]
+
+
+@needs_node
+def test_diff_of_a_page_s_id_without_snapshots_says_it_of_the_page(monkeypatch, capsys):
+    code, out, err, calls = cli(monkeypatch, capsys, "diff", "5:0", bridge_reply=on_two_pages())
+    assert code == 1 and not out and len(calls) == 2
+    assert 'no snapshot of a top-level layer of page "Flows"' in err
+
+
+@needs_node
+def test_a_page_s_tree_is_not_read_and_its_list_loads_it():
+    spec = two_pages(unloaded=["5:0"])  # its layers can't be reached before it is loaded
+    value, _ = read(spec, "5:0", own=True)
+    assert value["results"] == [{"id": "5:0", "name": "Flows", "type": "PAGE"}] and value["pageTops"] == {}
+    listed, _ = run_script(snapshots.page_code("5:0"), spec)
+    assert listed["page"] == {"id": "5:0", "name": "Flows"} and [t["id"] for t in listed["top"]] == ["5:1", "5:2"]
 
 
 @pytest.mark.parametrize("layers, said", [

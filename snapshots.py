@@ -510,6 +510,8 @@ const failed = (n, e) => {
     e === LATE || why.startsWith("aborted:") ? { late: true } : { error: why });
 };
 for (const [i, n] of kept.entries()) {
+  // A page is only named, its tree is not read: `diff` compares its top-level layers.
+  if (n.type === "PAGE") { results[i] = { id: n.id, name: n.name, type: n.type }; continue; }
   try {
     const layers = size(n, job.max, true);
     if (layers > job.max) results[i] = { id: n.id, name: n.name, type: n.type, over: true };
@@ -543,9 +545,10 @@ return { fileKey: figma.fileKey || null, file: figma.root.name, results: results
 } finally { figma.skipInvisibleInstanceChildren = skipping; }
 """
 
-# The open page's top-level layers (children of the page and of its sections), read only.
+# A page's top-level layers (children of the page and of its sections), read only.
 _PAGE = r"""
-const page = figma.currentPage;
+const page = __PAGE__;
+if (typeof page.loadAsync === "function") await page.loadAsync();
 const top = [];
 const list = (parent) => {
   for (const c of parent.children) {
@@ -563,17 +566,20 @@ def read_code(ids, frames=False, also=(), expand=False, max_layers=MAX_LAYERS, m
               budget=None, count=(), own=False, pages=None):
     """The script that reads the layers. `ids`: layer ids or `sel` / `page`. `frames`: they are
     changed layers, and their top-level frames are read; `also`: read as they are too. `expand`:
-    a page becomes its top-level layers. `count`: layers to count the insides of. `own`: read
-    each instance's main component too, for what a swap brings by itself (`diff`). `pages`:
-    {page id: whether to read it though one of `ids` is on it}, with `frames`."""
+    a page becomes its top-level layers; else a page is only named, without a tree. `count`:
+    layers to count the insides of. `own`: read each instance's main component too, for what a
+    swap brings by itself (`diff`). `pages`: {page id: whether to read it though one of `ids` is
+    on it}, with `frames`."""
     job = {"ids": list(ids), "frames": frames, "also": list(also), "expand": expand,
            "max": max_layers, "maxRoots": max_roots, "budget": budget, "count": list(count), "own": own,
            "pages": dict(pages or {})}
     return _SCRIPT.replace("__JOB__", json.dumps(job))
 
 
-def page_code():
-    return _PAGE
+def page_code(page_id=None):
+    """The script that lists the top-level layers of a page: the open one, or `page_id`'s."""
+    page = "figma.currentPage" if page_id is None else f"await h.resolve({json.dumps(page_id)})"
+    return _PAGE.replace("__PAGE__", page)
 
 
 # ─── the files ────────────────────────────────────────────────────────────
@@ -1822,7 +1828,7 @@ def _emit_data(args, data, lines):
 
 
 def run_diff(args, cli):
-    """`figaro diff <layer>` or `figaro diff page`."""
+    """`figaro diff <layer>` or `figaro diff page`; a page's id is compared as `page` is."""
     cli.refuse_file([args.node_id])
     if args.node_id == "page":
         return _diff_page(args, cli)
@@ -1833,6 +1839,8 @@ def run_diff(args, cli):
     result = (answer.get("results") or [{}])[0]
     if result.get("gone"):
         return _diff_gone(args, fid, answer, result)
+    if result.get("type") == "PAGE":
+        return _diff_page(args, cli, result["id"])
     if result.get("over"):
         print(f"figaro: {_too_big(result, MAX_LAYERS)}", file=sys.stderr)
         return 1
@@ -1911,8 +1919,8 @@ def _diff_gone(args, fid, answer, result):
     return _emit_data(args, data, render(data))
 
 
-def _diff_page(args, cli):
-    info, rc = _read(args, cli, page_code())
+def _diff_page(args, cli, page_id=None):
+    info, rc = _read(args, cli, page_code(page_id))
     if info is None:
         return rc
     key, name, page = info.get("fileKey"), info.get("file"), info.get("page") or {}
