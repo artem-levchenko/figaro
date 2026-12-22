@@ -36,6 +36,9 @@ const build = (s, parent) => {
   byId[n.id] = n;
   for (const k of Object.keys(n)) if (n[k] === "MIXED") n[k] = MIXED;
   if (s.children) n.children = s.children.map((c) => build(c, n));
+  if ((spec.broken || []).includes(n.id)) {
+    Object.defineProperty(n, "opacity", { get: () => { throw new Error("boom"); } });
+  }
   if (n.type === "TEXT") n.getStyledTextSegments = () => n.segments || [];
   if (n.type === "INSTANCE") n.getMainComponentAsync = async () => (n.main ? byId[n.main] : null);
   return n;
@@ -55,7 +58,7 @@ pages[0].selection = (spec.selection || []).map((i) => byId[i]);
 // reading only: the script must never switch the designer's page
 Object.defineProperty(figma, "currentPage", { get: () => pages[0] });
 const h = {
-  ck: () => { checks++; },
+  ck: () => { if (++checks > (spec.deadline || Infinity)) throw new Error("aborted: past the deadline"); },
   resolve: async (id) => {
     if (id === "page") return figma.currentPage;
     if (!byId[id]) throw new Error("no node " + id);
@@ -226,6 +229,93 @@ def test_overrides_as_figma_lists_them_and_a_colour_with_its_opacity_in_one_vari
     ]
     assert lines(tinted(True), tinted(True, opacity=0.2)) == [
         "Card > Chip > Dot (I1:30;5:4): fill Ink/12: value #000000 12% → #000000 20%"]
+
+
+def swapped(size, **own_changes):
+    """A page with one instance of a button that has two sizes, each with its own padding,
+    height, fill and label size. `own_changes`: what this instance has on top."""
+    def look(v):
+        big = v == "L"
+        return dict(layoutMode="HORIZONTAL", layoutWrap="NO_WRAP", paddingTop=0, paddingBottom=0,
+                    paddingLeft=16 if big else 8, paddingRight=16 if big else 8, itemSpacing=4,
+                    primaryAxisAlignItems="MIN", counterAxisAlignItems="CENTER", w=120 if big else 80,
+                    h=48 if big else 32, fills=[paint("#0000ff" if big else "#ff0000")])
+
+    def label(v, id, chars="Buy"):
+        return layer(id, "Label", "TEXT", characters=chars, textAlignHorizontal="LEFT", textAlignVertical="TOP",
+                     textAutoResize="NONE", segments=[seg(chars, 16 if v == "L" else 14)])
+
+    main = {"M": "5:1", "L": "5:2"}[size]
+    mine = dict(look(size), **own_changes)
+    text = mine.pop("text", None)
+    w, h_ = mine.pop("w"), mine.pop("h")
+    sub = f"I1:30;{main}0"
+    button = layer("1:30", "Button", "INSTANCE", w=w, h=h_, main=main,
+                   componentProperties={"Size": {"type": "VARIANT", "value": size}},
+                   overrides=[{"id": sub, "overriddenFields": ["characters", "fontSize"]}] if text else [],
+                   children=[label(size, sub, text or "Buy")], **mine)
+    variants = []
+    for v, vid in (("M", "5:1"), ("L", "5:2")):
+        own = look(v)
+        variants.append(layer(vid, f"Size={v}", "COMPONENT", w=own.pop("w"), h=own.pop("h"),
+                              children=[label(v, vid + "0")], **own))
+    return {"pages": [{"id": "0:1", "name": "P", "type": "PAGE", "children": [button]}],
+            "library": [{"id": "5:0", "name": "Button", "type": "COMPONENT_SET", "children": variants}]}
+
+
+def swap_lines(before, after):
+    trees = [read(before, "1:30")[0]["results"][0]["tree"],
+             read(after, "1:30", own=True)[0]["results"][0]["tree"]]
+    return [snapshots.entry_line(e) for e in snapshots.compare(*trees)]
+
+
+@needs_node
+def test_what_a_variant_switch_brings_by_itself_is_no_change():
+    assert swap_lines(swapped("M"), swapped("L")) == ['Button (1:30): Size "M" → "L"']
+    # a real override on top of the new variant still shows
+    assert swap_lines(swapped("M"), swapped("L", paddingLeft=24, fills=[paint("#00ff00")])) == [
+        'Button (1:30): fill #ff0000 → #00ff00, padding 0 8 → 0 16 0 24, Size "M" → "L"']
+    assert swap_lines(swapped("M"), swapped("L", h=60)) == ['Button (1:30): size 80×32 → 120×60, Size "M" → "L"']
+    # the same variant: every difference is this instance's
+    assert swap_lines(swapped("M"), swapped("M", paddingLeft=24)) == ["Button (1:30): padding 0 8 → 0 8 0 24"]
+
+
+@needs_node
+def test_a_switch_leaves_out_what_the_new_component_brings_inside_it_too():
+    # the label was overridden before and after: only what differs from the new variant is told
+    assert swap_lines(swapped("M", text="Pay"), swapped("L", text="Pay")) == ['Button (1:30): Size "M" → "L"']
+    assert swap_lines(swapped("M", text="Pay"), swapped("L", text="Send"))[1:] == \
+        ['Button > Label (I1:30;5:20): text "Pay" → "Send"']
+    # an override that didn't come along: the new component's text wasn't read, so it isn't guessed
+    assert swap_lines(swapped("M", text="Pay"), swapped("L"))[1:] == [
+        'Button > Label (I1:30;5:10): text was "Pay" (override gone with the swap)']
+
+
+@needs_node
+def test_a_layer_over_the_limit_is_noticed_without_walking_all_of_it():
+    groups = [layer(f"2:{i}", "g", children=[layer(f"3:{i}:{j}", "r", "RECTANGLE") for j in range(50)])
+              for i in range(20)]
+    spec = {"pages": [{"id": "0:1", "name": "P", "type": "PAGE",
+                       "children": [layer("1:1", "Huge", children=groups)]}]}
+    value, checks = read(spec, "1:1", max_layers=100)
+    assert value["results"] == [{"id": "1:1", "name": "Huge", "type": "FRAME", "over": True}]
+    assert checks <= 110  # not the 1 021 layers there are
+
+
+@needs_node
+def test_a_frame_that_runs_out_of_time_does_not_lose_the_others():
+    big = layer("1:1", "Big", children=[layer(f"2:{i}", "r", "RECTANGLE") for i in range(300)])
+    small = [layer(f"1:{i}", f"S{i}", children=[layer(f"3:{i}", "r", "RECTANGLE")]) for i in (2, 3)]
+    spec = {"pages": [{"id": "0:1", "name": "P", "type": "PAGE", "children": [big, *small]}]}
+    spec["deadline"] = 500  # enough to size all three and to walk the small ones, not the big one
+    value, _ = read(spec, "1:1", "1:2", "1:3")
+    got = value["results"]
+    assert [r["id"] for r in got] == ["1:1", "1:2", "1:3"]  # in the order asked, though read small ones first
+    assert got[0]["late"] is True and "tree" not in got[0]
+    assert got[1]["tree"] and got[2]["tree"]
+    # nor does one that Figma fails to read
+    value, _ = read(dict(spec, deadline=None, broken=["2:7"]), "1:1", "1:2")
+    assert value["results"][0]["error"] == "boom" and value["results"][1]["tree"]
 
 
 @needs_node
@@ -715,10 +805,12 @@ def test_done_keeps_the_frames_the_agent_changed(monkeypatch, capsys):
 
 def test_done_names_what_it_did_not_keep(monkeypatch, capsys):
     reply = answer(result(), {"id": "1:30", "name": "Big", "type": "FRAME", "over": True},
-                   {"id": "1:31", "name": "Slow", "type": "FRAME", "late": True}, more=2)
+                   {"id": "1:31", "name": "Slow", "type": "FRAME", "late": True},
+                   {"id": "1:32", "name": "Odd", "type": "FRAME", "error": "boom"}, more=2)
     code, _, err, _ = cli(monkeypatch, capsys, "done", bridge_reply=FakeBridge(done_reply(), reply))
     assert code == 0
-    assert '"Big" 1:30 (over 5000 layers)' in err and '"Slow" 1:31 (out of time)' in err
+    assert '"Big" 1:30 (over 2000 layers)' in err and '"Slow" 1:31 (out of time)' in err
+    assert '"Odd" 1:32 (couldn\'t be read: boom)' in err
     assert "2 more frames (at most 10 a done)" in err
 
 

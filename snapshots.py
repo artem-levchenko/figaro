@@ -34,7 +34,7 @@ MAX_LAYERS = 20000     # a layer with more is refused: snap the frames inside it
 KEEP_PER_FILE = 60
 KEEP_DAYS = 90
 DONE_FRAMES = 10       # `done` keeps at most this many frames
-DONE_LAYERS = 5000     # and none with more layers than this
+DONE_LAYERS = 2000     # and none with more layers than this: more take longer than its budget
 DONE_QUEUE = 1.0       # seconds it waits for the file
 DONE_RUN = 2.0         # seconds the script may take on the bridge
 DONE_BUDGET = 1500     # ms after which the script starts no more layers
@@ -168,12 +168,19 @@ const textOf = async (n) => {
   return o;
 };
 
+const owns = new Map();  // a main component's id -> the component's own values, its insides aside
 const instanceOf = async (n) => {
   const o = {};
   let main = null;
   try { main = await n.getMainComponentAsync(); } catch (e) { h.ck(); }
   if (main) {
     o.main = { id: main.id, name: main.name };
+    if (job.own) {
+      try {
+        if (!owns.has(main.id)) owns.set(main.id, await state(main));
+        o.own = owns.get(main.id);
+      } catch (e) { h.ck(); }
+    }
     const set = main.parent && main.parent.type === "COMPONENT_SET" ? main.parent : null;
     if (set) o.set = { id: set.id, name: set.name };
   }
@@ -349,11 +356,24 @@ for (const id of job.also) {
   } catch (e) { h.ck(); errors.push({ id, gone: true }); }
 }
 const kept = job.maxRoots === null ? targets : targets.slice(0, job.maxRoots);
-const results = [], pageTops = {};
-for (const n of kept) {
-  const head = { id: n.id, name: n.name, type: n.type };
+// Each layer is read for itself: one that fails or runs out of time doesn't lose the others.
+const results = new Array(kept.length), pageTops = {}, sized = [];
+const failed = (n, e) => {
+  const why = String((e && e.message) || e);  // the plugin's own deadline says "aborted: …"
+  return Object.assign({ id: n.id, name: n.name, type: n.type },
+    e === LATE || why.startsWith("aborted:") ? { late: true } : { error: why });
+};
+for (const [i, n] of kept.entries()) {
   try {
-    if (size(n, job.max) > job.max) { results.push(Object.assign(head, { over: true })); continue; }
+    const layers = size(n, job.max);
+    if (layers > job.max) results[i] = { id: n.id, name: n.name, type: n.type, over: true };
+    else sized.push([layers, i, n]);
+  } catch (e) { results[i] = failed(n, e); }
+}
+sized.sort((a, b) => a[0] - b[0]);  // the small ones first: a big one can't take their time
+for (const [, i, n] of sized) {
+  try {
+    check();
     const page = pageOf(n);
     const chain = [];
     for (let p = n.parent; p && p.type !== "PAGE" && p.type !== "DOCUMENT"; p = p.parent) {
@@ -361,15 +381,12 @@ for (const n of kept) {
     }
     const parent = n.parent ? { id: n.parent.id, name: n.parent.name, type: n.parent.type } : null;
     if (!pageTops[page.id]) pageTops[page.id] = topLevel(page, []).map((c) => c.id);
-    results.push(Object.assign(head, {
-      page: { id: page.id, name: page.name }, parent, chain,
+    results[i] = {
+      id: n.id, name: n.name, type: n.type, page: { id: page.id, name: page.name }, parent, chain,
       top: !!parent && (parent.type === "PAGE" || parent.type === "SECTION"),
       tree: await walk(n),
-    }));
-  } catch (e) {
-    if (e !== LATE) throw e;
-    results.push(Object.assign(head, { late: true }));
-  }
+    };
+  } catch (e) { results[i] = failed(n, e); }
 }
 const counts = {};
 for (const id of job.count) {
@@ -396,12 +413,13 @@ return { fileKey: figma.fileKey || null, file: figma.root.name, page: { id: page
 
 
 def read_code(ids, frames=False, also=(), expand=False, max_layers=MAX_LAYERS, max_roots=None,
-              budget=None, count=()):
+              budget=None, count=(), own=False):
     """The script that reads the layers. `ids`: layer ids or `sel` / `page`. `frames`: they are
     changed layers, and their top-level frames are read; `also`: read as they are too. `expand`:
-    a page becomes its top-level layers. `count`: layers to count the insides of."""
+    a page becomes its top-level layers. `count`: layers to count the insides of. `own`: read
+    each instance's main component too, for what a swap brings by itself (`diff`)."""
     job = {"ids": list(ids), "frames": frames, "also": list(also), "expand": expand,
-           "max": max_layers, "maxRoots": max_roots, "budget": budget, "count": list(count)}
+           "max": max_layers, "maxRoots": max_roots, "budget": budget, "count": list(count), "own": own}
     return _SCRIPT.replace("__JOB__", json.dumps(job))
 
 
@@ -906,6 +924,8 @@ def text_changes(a, b):
         c = _attr_change(_ATTR_WORDS.get(attr, attr), sa, sb, chars, chars_same,
                          lambda s, attr=attr: _attr_side(s, attr))
         if c:
+            if attr == "size":
+                c = dict(c, prop="font size")  # "size" is the layer's
             if name and attr in ("font", "size", "lineHeight", "letterSpacing"):
                 c = dict(c, text=f"text style {name}: {c['text']}")
             out.append(c)
@@ -1054,8 +1074,29 @@ def node_changes(a, b, pos=True, size=True, only=None):
             add(change("text variable", x, y, f"text variable {x} → {y}"))
         out.extend(text_changes(a["text"], b["text"]))
     if want("inst") and a.get("inst") is not None and b.get("inst") is not None:
+        if _swapped(a, b) and b["inst"].get("own"):
+            out = _beyond(out, b["inst"]["own"], b, size=size, only=only)
         out.extend(instance_changes(a["inst"], b["inst"]))
     return out
+
+
+def _swapped(a, b):
+    """Whether an instance has another main component now: a swap, or another variant."""
+    x, y = ((v.get("inst") or {}).get("main") or {} for v in (a, b))
+    return x.get("id") != y.get("id")
+
+
+# A change of one of these counts as the layer's own when one of those differs from the component.
+_GOES_WITH = {"stroke weight": ("stroke",), "stroke align": ("stroke",), "size": ("width", "height"),
+              "width": ("size",), "height": ("size",)}
+
+
+def _beyond(changes, own, layer, **kw):
+    """Of `changes`, those where `layer` differs from `own`, its layer in the component it has
+    now. The rest came with the component: nobody changed them."""
+    differ = {c["prop"] for c in node_changes(own, layer, pos=False, **kw)}
+    return [c for c in changes if c["prop"] in ("position", "name", "type") or c["prop"] in differ
+            or differ.intersection(_GOES_WITH.get(c["prop"], ()))]
 
 
 def _layout_changes(a, b, va, vb):
@@ -1147,12 +1188,15 @@ def _override_entries(a, b, path):
         if match:
             pairs.append((i, old.pop(match.pop(0)), new.pop(i)))
     pairs += [(i, None, n) for i, n in new.items()] + [(i, o, None) for i, o in old.items()]
+    swapped = _swapped(a, b)
     out = []
     for nid, x, y in pairs:
         layer = (y or x)["state"]
         groups = _groups(layer, list((x or {}).get("fields") or []) + list((y or {}).get("fields") or []))
         if x and y:
             changes = node_changes(x["state"], y["state"], pos=False, only=groups)
+            if swapped and y.get("base"):
+                changes = _beyond(changes, y["base"], y["state"], only=groups)
         elif y:  # overridden since: what it replaced is the component's own layer
             changes = node_changes(y["base"], y["state"], pos=False, only=groups) if y.get("base") else []
             if not y.get("base"):
@@ -1160,8 +1204,13 @@ def _override_entries(a, b, path):
                 changes = [change("override", None, fields, f"now overrides {fields}")]
         else:
             changes = node_changes(x["state"], x["base"], pos=False, only=groups) if x.get("base") else []
-            changes = ([dict(c, text=c["text"] + " (override reset)") for c in changes] if x.get("base")
-                       else [change("override", ", ".join(x.get("fields") or []), None,
+            if swapped:  # what it shows now is the new component's, which wasn't read
+                changes = [dict(c, to=None, text=f"{c['prop']} was "
+                                f"{quote(c['from']) if c['prop'] == 'text' else c['from']} "
+                                "(override gone with the swap)") for c in changes]
+            else:
+                changes = [dict(c, text=c["text"] + " (override reset)") for c in changes]
+            changes = (changes if x.get("base") else [change("override", ", ".join(x.get("fields") or []), None,
                                     "override reset (" + ", ".join(x.get("fields") or []) + ")")])
         if changes:
             out.append({"id": nid, "name": layer.get("name"), "type": layer.get("type"),
@@ -1467,6 +1516,9 @@ def run_snap(args, cli):
         elif r.get("gone"):
             print(f"figaro: {r.get('error') or 'no layer ' + str(r.get('id'))}", file=sys.stderr)
             failed += 1
+        elif not r.get("tree"):
+            print(f"figaro: couldn't read {_layer(r)}: {r.get('error') or 'out of time'}", file=sys.stderr)
+            failed += 1
     extra = len([r for r in results if r.get("tree")]) - len(saved)
     if extra > 0:
         print(f"figaro: {extra} more layers not kept: a file keeps {KEEP_PER_FILE} snapshots; "
@@ -1514,7 +1566,7 @@ def run_diff(args, cli):
     cli.refuse_file([args.node_id])
     if args.node_id == "page":
         return _diff_page(args, cli)
-    answer, rc = _read(args, cli, read_code([args.node_id]))
+    answer, rc = _read(args, cli, read_code([args.node_id], own=True))
     if answer is None:
         return rc
     fid = file_id(answer.get("fileKey"), answer.get("file"))
@@ -1525,7 +1577,8 @@ def run_diff(args, cli):
         print(f"figaro: {_too_big(result, MAX_LAYERS)}", file=sys.stderr)
         return 1
     if not result.get("tree"):
-        print(f"figaro: couldn't read {args.node_id}", file=sys.stderr)
+        why = f": {result['error']}" if result.get("error") else ""
+        print(f"figaro: couldn't read {args.node_id}{why}", file=sys.stderr)
         return 1
     nid, tree = result["id"], result["tree"]
     key, name = answer.get("fileKey"), answer.get("file")
@@ -1616,7 +1669,8 @@ def _diff_page(args, cli):
     new = [t for t in info.get("top") or [] if t["id"] not in seen_then and t["id"] not in snapped]
     ids = {t["id"] for t in new}
     new = [t for t in new if t.get("parent") not in ids]  # a new section says its layers
-    answer, rc = _read(args, cli, read_code([r["node"] for r in mine], count=[t["id"] for t in new]))
+    code = read_code([r["node"] for r in mine], count=[t["id"] for t in new], own=True)
+    answer, rc = _read(args, cli, code)
     if answer is None:
         return rc
     read = {r.get("id"): r for r in answer.get("results") or []}
@@ -1640,7 +1694,7 @@ def _diff_page(args, cli):
             group["layers"] = compare(old, result["tree"], r.get("parent"), result.get("parent"))
         else:
             group["note"] = ("has over " + str(MAX_LAYERS) + " layers: not compared" if result.get("over")
-                             else "couldn't be read")
+                             else f"couldn't be read: {result.get('error') or 'out of time'}")
         groups.append(group)
     added = [{"id": t["id"], "name": t["name"], "type": t["type"], "path": [t["name"]], "status": "added",
               "changes": [], "inside": (answer.get("counts") or {}).get(t["id"], 0)} for t in new]
@@ -1688,6 +1742,8 @@ def after_done(snap, request, agent=None, target=None):
                 pass
     skipped = [f'"{r.get("name")}" {r.get("id")} (over {DONE_LAYERS} layers)' for r in results if r.get("over")]
     skipped += [f'"{r.get("name")}" {r.get("id")} (out of time)' for r in results if r.get("late")]
+    skipped += [f'"{r.get("name")}" {r.get("id")} (couldn\'t be read: {r["error"]})' for r in results
+                if r.get("error") and not r.get("gone")]
     if answer.get("more"):
         skipped.append(f"{_n(answer['more'], 'more frame')} (at most {DONE_FRAMES} a done)")
     if not saved and not skipped:

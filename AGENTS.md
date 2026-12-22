@@ -136,8 +136,11 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   file, gone after 90 days; `FIGARO_STATE_DIR` moves them), the comparison of two trees (`compare`: noise
   rules, tokens) and the text. `figaro done` keeps the frames the agent changed: the bridge's answer to
   `POST /done` has `snap` `{fileKey, changed, removed}` (the Reviewer's `TRACK` ids before its check takes
-  them, and the layers the agent's scripts removed), and `after_done` reads their top-level frames within
-  `DONE_BUDGET`; a failure is one ⚠ line and `done` succeeds. A report lists 30 changed layers per script
+  them, and the layers the agent's scripts removed), and `after_done` reads their top-level frames: at most
+  `DONE_FRAMES`, none over `DONE_LAYERS` (2000; `snap` takes 20000), within `DONE_BUDGET`. The script sizes
+  each frame first and reads the small ones first, and one that fails or runs out of time doesn't lose the
+  others. `diff` also reads each instance's main component (`own`), so what a swap or a variant switch brings
+  by itself is not told. A failure is one ⚠ line and `done` succeeds. A report lists 30 changed layers per script
   (`plugin/code.js` `ITEMS_MAX`), so a frame changed only past them is not named. An older bridge sends no
   `snap`.
 - `bridge_board.py` — what every plugin window shows (the `board`: each file's agents — at work from their
