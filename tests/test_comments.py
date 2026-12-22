@@ -1294,6 +1294,14 @@ def test_a_link_to_a_reply_marks_it_and_a_resolved_thread_says_so(monkeypatch, c
     assert "reply, Sam, 2026-10-26 15:30 UTC, #12, the link points at this reply:" in out
 
 
+def test_max_and_since_are_not_used_with_a_link_to_a_comment(monkeypatch, capsys):
+    code, out, err, calls = run_cli(monkeypatch, capsys, one("10"), {"ok": True, "value": ANSWERS[:1]},
+                                    argv=("comments", link("10"), "--max", "5", "--since", "2026-12-01"))
+    assert code == 0, err
+    assert calls[0] == {"target": link("10"), "comment": "10"}
+    assert "that one thread: --max and --since were not used" in err + out and "older than --max" not in err + out
+
+
 def test_a_link_without_a_comment_still_lists_them_all(monkeypatch, capsys):
     url = f"https://www.figma.com/design/{LINK_KEY}/Sandbox?node-id=4-12"
     code, out, err, calls = run_cli(monkeypatch, capsys, LISTED, {"ok": True, "value": ANSWERS},

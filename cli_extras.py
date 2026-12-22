@@ -871,9 +871,13 @@ def cmd_comments(args):
     cid = _asked_comment(args.file)
     if args.file and not CLI.TARGET:
         CLI.TARGET = args.file
-    payload = {k: v for k, v in (("target", CLI.TARGET), ("agent", CLI.AGENT), ("comment", cid), ("since", args.since)) if v}
-    if args.max is not None:
-        payload["max"] = args.max
+    payload = {k: v for k, v in (("target", CLI.TARGET), ("agent", CLI.AGENT), ("comment", cid)) if v}
+    narrowed = args.since or args.max is not None
+    if cid and narrowed:
+        say("  ⚠ a link to a comment shows that one thread: --max and --since were not used")
+        narrowed = False
+    if narrowed:
+        payload.update({k: v for k, v in (("since", args.since), ("max", args.max)) if v not in (None, "")})
     status, resp = CLI._request("POST", "/comments", payload, timeout=45)
     if status == 404 and not resp.get("missing"):  # an older bridge has no such route (a missing file is a 409)
         resp = {"ok": False, "error": "the bridge runs code older than `figaro comments`",
@@ -894,7 +898,7 @@ def cmd_comments(args):
         return 1
     threads = resp.get("comments") or []
     answers, note = None, None
-    if (args.since or args.max is not None) and "limit" not in resp:
+    if narrowed and "limit" not in resp:
         say("  ⚠ the bridge runs code older than --max and --since: they were ignored")
     code = comments_text.pin_code(threads) if resp.get("connected") else None
     if code:
