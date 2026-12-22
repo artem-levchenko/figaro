@@ -16,6 +16,11 @@ last four characters), not in a log, not in a reply.
         or press Not now (`declined`: this file isn't asked again, and the next
         call answers at once, until the bridge restarts).
 
+        With `comment: "<id>"` the answer has one thread instead, the one that comment
+        starts or replies in, resolved or not, with `resolved` in it:
+        {ok, file, fileKey, connected, comment: id, comments: [thread]}. A 404 with
+        `missing` when the file has no such comment. An older bridge ignores the field.
+
     POST /comment  {target?, agent?, message, node, at?: {x, y}}   a new comment on a layer
                    {target?, agent?, message, reply: id}            a reply in a comment's thread
                    {target?, agent?, react: id, emoji?}             a reaction, ✅ by default
@@ -63,7 +68,7 @@ TEXT_MAX = 4000       # characters of one comment
 SIGN = "[AI agent]"   # what a signed comment starts with: no model's name, any agent may post it
 POSTED_MAX = 500      # ids of the comments Figaro posted, kept per file: the ones it may delete
 CHECK_MARK = ":white_check_mark:"  # the reaction for a comment an agent did
-COMMENT_ID = re.compile(r"^[0-9]{1,24}\Z")   # what Figma's comment ids are: they go in a REST path
+COMMENT_ID = figma_links.COMMENT_ID   # digits only: they go in a REST path
 EMOJI = re.compile(r"^:[a-z0-9_+-]{1,40}:\Z")   # a shortcode, which is all Figma takes (checked live)
 
 STATE: dict = {"token": None, "check": None, "why": None, "at": 0.0, "gen": 0, "rejected": False}
@@ -333,6 +338,22 @@ def threads(comments):
     return out, skipped
 
 
+def one_thread(comments, cid):
+    """The thread of comment `cid`, the one that starts it or a reply in it, resolved or not,
+    with `resolved` in it; None when the comments have no such thread."""
+    comments = [c for c in comments if isinstance(c, dict) and c.get("id")]
+    hit = next((c for c in comments if str(c["id"]) == cid), None)
+    if hit is None:
+        return None
+    root_id = str(hit.get("parent_id") or cid)
+    mine = [c for c in comments if root_id in (str(c["id"]), str(c.get("parent_id") or ""))]
+    root = next((c for c in mine if str(c["id"]) == root_id), None)
+    if root is None or root.get("parent_id"):
+        return None
+    found, _ = threads([dict(c, resolved_at=None) for c in mine])  # threads() leaves resolved ones out
+    return dict(found[0], resolved=bool(root.get("resolved_at")))
+
+
 def _no_token(asked, declined, cmd="figaro comments"):
     if declined:
         return ("the designer chose not to add a Figma token (Not now in the Figaro window): work "
@@ -434,6 +455,9 @@ async def comments_handler(request: web.Request) -> web.Response:
     if error:
         return error
     agent = _agent(body)
+    cid = body.get("comment")
+    if cid is not None and not (isinstance(cid, str) and COMMENT_ID.match(cid)):
+        return _fail("'comment' is a comment's id: the digits after # in a link to it", 400)
     where = _file_of(body)
     if isinstance(where, web.Response):
         return where
@@ -452,6 +476,15 @@ async def comments_handler(request: web.Request) -> web.Response:
         _refused(e, doc, agent, "read")
         return _fail(text, status, token_rejected=e.why == "rejected")
     listed = data.get("comments") if isinstance(data, dict) else None
+    if cid is not None:
+        _accepted()
+        thread = one_thread(listed if isinstance(listed, list) else [], cid)
+        if thread is None:
+            return _fail(f"Figma has no comment #{cid} in this file: it may have been deleted, or it is "
+                         "another file's", 404, missing=True)
+        return web.json_response({"ok": True, "file": name, "fileKey": key, "connected": conn_id is not None,
+                                  "comment": cid, "comments": [thread],
+                                  "elapsed_ms": int((time.time() - t0) * 1000)})
     found, skipped = threads(listed if isinstance(listed, list) else [])
     cut = max(0, len(found) - THREADS_MAX)
     found = found[:THREADS_MAX]

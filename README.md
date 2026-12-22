@@ -309,7 +309,8 @@ Look
                                    open, file is every page (figaro find file name~Card)
   figaro sel                      what you have selected, with links
   figaro link <layer>…            links to layers
-  figaro comments [<link>]        the file's open Figma comments, each with the layer it is pinned to (needs a Figma token, see Settings)
+  figaro comments [<link>]        the file's open Figma comments, each with the layer it is pinned to (needs a Figma token, see Settings);
+                                  with a link to a comment, that one thread, resolved or not
 
 Change
   figaro exec …                   run a script (see Scripts below)
@@ -321,7 +322,8 @@ Change
   figaro icomp <key>              an instance of a published library component
   figaro rm <layer>…              delete layers; one wrong id and nothing is deleted
   figaro undo                     take back the file's last script, when that is safe
-  figaro comment <layer> "Text"   a Figma comment on a layer; --reply, --react (✅), --delete one it posted (needs a Figma token)
+  figaro comment <layer> "Text"   a Figma comment on a layer; --reply, --react (✅), --delete one it posted, by id or a link
+                                  to the comment (needs a Figma token)
 
 Keep it running
   figaro doctor                   check the bridge, the plugin and the file

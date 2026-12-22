@@ -822,13 +822,21 @@ def cmd_comments(args):
     """Open comments of the file: the bridge reads them with the designer's token, and one quick
     read in the file says what each pin is on."""
     import comments_text
+    cid = _asked_comment(args.file)
     if args.file and not CLI.TARGET:
         CLI.TARGET = args.file
-    payload = {k: v for k, v in (("target", CLI.TARGET), ("agent", CLI.AGENT)) if v}
+    payload = {k: v for k, v in (("target", CLI.TARGET), ("agent", CLI.AGENT), ("comment", cid)) if v}
     status, resp = CLI._request("POST", "/comments", payload, timeout=45)
-    if status == 404:  # an older bridge has no such route (this one answers a missing file with 409)
+    if status == 404 and not resp.get("missing"):  # an older bridge has no such route (a missing file is a 409)
         resp = {"ok": False, "error": "the bridge runs code older than `figaro comments`",
                 "hint": "restart it when no other agent is using it:  " + start_hint(restart=True)}
+    if cid and resp.get("ok") and not resp.get("comment"):  # an older bridge ignored it: all the open ones
+        resp = comments_text.pick(resp, cid) or {
+            "ok": False,
+            "error": f"comment #{cid} isn't among the open comments the bridge listed: it may be resolved"
+                     + (" or past the ones it lists" if resp.get("cut") else "")
+                     + ". The bridge runs older code: restart it to show resolved ones",
+            "hint": "restart it when no other agent is using it:  " + start_hint(restart=True)}
     if not resp.get("ok"):
         if args.raw:
             return CLI._emit(resp, raw=True)
@@ -866,18 +874,50 @@ def _pin_point(text):
     return [int(v) if v.is_integer() else v for v in (x, y)]
 
 
+def _link_file(link, what):
+    """The file of a link becomes the target; a -T that names another one is a mistake."""
+    t_link = figma_links.parse(CLI.TARGET) if CLI.TARGET else None
+    t_key = t_link.key if t_link else CLI.TARGET if CLI.TARGET and figma_links.FILE_KEY.match(CLI.TARGET) else None
+    if CLI.TARGET is None:
+        CLI.TARGET = link.url
+    elif t_key and t_key != link.key:
+        sys.exit(f"figaro: the {what} is from file {link.key}, but -T is {t_key}")
+
+
+def _asked_comment(file):
+    """The comment `figaro comments` is asked about, named by the link given (the argument, else
+    -T); None when that is no link to a comment."""
+    link = figma_links.parse(file or CLI.TARGET)
+    if not link or not link.comment:
+        return None
+    if file:
+        _link_file(link, "comment")
+    return link.comment
+
+
+def _thread_root(cid):
+    """(where a reply to comment `cid` goes, None): Figma takes replies only to the comment that
+    starts a thread. (None, the bridge's answer) when the file has no such comment. `cid` itself
+    when the bridge can't say: the write then says what is wrong."""
+    import comments_text
+    payload = {k: v for k, v in (("target", CLI.TARGET), ("agent", CLI.AGENT), ("comment", cid)) if v}
+    _, resp = CLI._request("POST", "/comments", payload, timeout=45)
+    if resp.get("missing"):
+        return None, resp
+    if resp.get("ok"):
+        one = resp if resp.get("comment") else comments_text.pick(resp, cid)
+        if one:
+            return one["comments"][0]["id"], None
+    return cid, None
+
+
 def _layer_of(value):
     """The layer a new comment goes on: an id, a link (its file becomes the target) or `sel`."""
     link = figma_links.parse(value)
     if link:
         if not link.node:
             sys.exit(f"figaro: the link has no node-id — use a link to a layer (Copy link to selection): {value}")
-        t_link = figma_links.parse(CLI.TARGET) if CLI.TARGET else None
-        t_key = t_link.key if t_link else CLI.TARGET if CLI.TARGET and figma_links.FILE_KEY.match(CLI.TARGET) else None
-        if CLI.TARGET is None:
-            CLI.TARGET = link.url
-        elif t_key and t_key != link.key:
-            sys.exit(f"figaro: the layer is from file {link.key}, but -T is {t_key}")
+        _link_file(link, "layer")
         return link.node
     if value == "page":
         sys.exit("figaro: a comment goes on a layer, not on the page: give the id or link of a layer, or sel")
@@ -891,11 +931,18 @@ def cmd_comment(args):
     words = list(args.words or [])
     cid = next((v for v in (args.reply, args.react, args.delete) if v is not None), None)
     payload = {"agent": CLI.AGENT} if CLI.AGENT else {}
-    layer = None
+    layer, linked = None, None
     if cid is not None:
         cid = cid.lstrip("#")
         if args.at:
             sys.exit("figaro: --at is for a new comment on a layer")
+        link = figma_links.parse(cid)
+        if link:
+            if not link.comment:
+                sys.exit("figaro: the link names no comment: give the comment's own link, which ends in "
+                         "#<id>, or the id")
+            _link_file(link, "comment")
+            linked = cid = link.comment
         if args.reply is not None:
             if not words:
                 sys.exit('figaro: comment --reply <id> "<text>": the text is missing')
@@ -910,6 +957,14 @@ def cmd_comment(args):
             if words:
                 sys.exit("figaro: comment --delete <id> takes nothing else")
             payload["delete"] = cid
+        if linked and args.reply is not None:
+            root, gone = _thread_root(linked)
+            if gone:
+                if args.raw:
+                    return CLI._emit(gone, raw=True)
+                say(f"figaro: {gone.get('error')}")
+                return 1
+            payload["reply"] = root
     else:
         if len(words) < 2:
             sys.exit('figaro: comment <layer> "<text>": the layer (an id, a link or sel), then the text')
@@ -945,6 +1000,8 @@ def cmd_comment(args):
         return 1
     for line in comments_text.posted(resp, layer):
         print(line)
+    if linked and args.reply is not None and payload["reply"] != linked:
+        print(f"  the link is to the reply #{linked}: answered in its thread")
     return 0
 
 
@@ -1138,7 +1195,8 @@ def add_parsers(sub, common):
                         "crop, tile repeats it")
 
     p = sub.add_parser("comments", help="the file's open Figma comments: who, what, the replies, and the "
-                                        "layer each is pinned to (needs the designer's Figma token)")
+                                        "layer each is pinned to; with a link to a comment, that one thread, "
+                                        "resolved or not (needs the designer's Figma token)")
     common(p)
     p.add_argument("file", nargs="?", default=None,
                    help="a Figma link or file key; default: the connected file, or -T")
@@ -1151,11 +1209,11 @@ def add_parsers(sub, common):
                    help="the layer (an id, a layer link or sel) and the text; with --reply only the "
                         "text; with --react an emoji shortcode, :white_check_mark: if none")
     act = p.add_mutually_exclusive_group()
-    act.add_argument("--reply", metavar="ID", help="reply in the thread of this comment, by the id "
-                                                   "`figaro comments` prints after #")
-    act.add_argument("--react", metavar="ID", help="react to this comment: an emoji shortcode, "
-                                                   ":white_check_mark: if none")
-    act.add_argument("--delete", metavar="ID", help="delete a comment Figaro posted")
+    act.add_argument("--reply", metavar="ID|LINK", help="reply in the thread of this comment, by the id "
+                                                        "`figaro comments` prints after # or a link to it")
+    act.add_argument("--react", metavar="ID|LINK", help="react to this comment: an emoji shortcode, "
+                                                        ":white_check_mark: if none")
+    act.add_argument("--delete", metavar="ID|LINK", help="delete a comment Figaro posted")
     p.add_argument("--at", metavar="X,Y", help="where the pin goes in the layer, px from its top left "
                                                "corner (default: a little in from it)")
 

@@ -1111,3 +1111,204 @@ def test_comment_fails_with_the_bridges_words_and_an_older_bridge_says_so(monkey
 def test_every_command_names_comment_in_the_help():
     assert "comment" in figaro.DISPATCH
     assert "figaro comment " in figaro.__doc__
+
+
+# ─── a link to a comment ──────────────────────────────────────────────────
+
+LINK_KEY = "AbCdEfGhIjKlMnOpQrStUv"
+
+
+def link(cid, key=LINK_KEY):
+    return f"https://www.figma.com/design/{key}/Sandbox?node-id=4-12#{cid}"
+
+
+def closed_thread():
+    return [frame_pin(id="20", resolved_at="2026-10-26T17:00:00Z", message="old news"),
+            reply(id="21", parent_id="20", message="closed it")]
+
+
+@pytest.mark.parametrize("asked, root, resolved, replies", [
+    ("10", "10", False, ["12"]),     # an open thread
+    ("12", "10", False, ["12"]),     # a reply in it
+    ("20", "20", True, ["21"]),      # a resolved one, which the list leaves out
+    ("21", "20", True, ["21"]),
+])
+def test_one_thread_is_answered_by_its_comment_or_a_reply(monkeypatch, asked, root, resolved, replies):
+    async def go():
+        async with FakeFigma(monkeypatch, comments=[frame_pin(), page_pin(), reply(), *closed_thread()]):
+            c = await make_client()
+            async with FakePlugin(c, name="Draft", key=KEY, caps=CAPS) as p:
+                await save(p)
+                r = await comments_of(c, target="Draft", comment=asked)
+                body = await r.json()
+                assert r.status == 200, body
+                assert set(body) == {"ok", "file", "fileKey", "connected", "comment", "comments", "elapsed_ms"}
+                assert body["comment"] == asked and body["file"] == "Draft"
+                [thread] = body["comments"]
+                assert thread["id"] == root and thread["resolved"] is resolved
+                assert [x["id"] for x in thread["replies"]] == replies
+                assert thread["pin"] == {"node": "4:12", "x": 120, "y": 48}
+            await c.close()
+    run(go())
+
+
+def test_a_comment_the_file_doesnt_have_is_404_and_a_bad_id_400(monkeypatch):
+    async def go():
+        orphan = reply(id="40", parent_id="39")  # its thread's first comment is gone
+        async with FakeFigma(monkeypatch, comments=[frame_pin(), orphan]) as fig:
+            c = await make_client()
+            async with FakePlugin(c, name="Draft", key=KEY, caps=CAPS) as p:
+                await save(p)
+                for cid in ("999", "40"):
+                    r = await comments_of(c, target="Draft", comment=cid)
+                    body = await r.json()
+                    assert r.status == 404 and body["missing"] is True and f"#{cid}" in body["error"]
+                asked = len(fig.seen)
+                for bad in ("12a", 12, "", "../x"):
+                    r = await comments_of(c, target="Draft", comment=bad)
+                    assert r.status == 400 and "'comment'" in (await r.json())["error"], bad
+                assert len(fig.seen) == asked  # Figma isn't asked
+            await c.close()
+    run(go())
+
+
+def one(cid, resolved=False, **extra):
+    return dict({"ok": True, "file": "Sandbox 5$", "fileKey": LINK_KEY, "connected": True, "comment": cid,
+                 "comments": [dict(THREADS[0], resolved=resolved)]}, **extra)
+
+
+GONE = {"ok": False, "missing": True, "error": "Figma has no comment #999 in this file"}
+
+
+@pytest.mark.parametrize("argv", [("comments", link("10")), ("comments", "-T", link("10"))])
+def test_a_link_to_a_comment_prints_its_thread(monkeypatch, capsys, argv):
+    monkeypatch.setattr(figaro, "TARGET", None)
+    code, out, err, calls = run_cli(monkeypatch, capsys, one("10"), {"ok": True, "value": ANSWERS[:1]}, argv=argv)
+    assert code == 0, err
+    assert calls[0] == {"target": link("10"), "comment": "10"}
+    assert out.splitlines()[0] == 'comment #10 in "Sandbox 5$"'
+    assert "#10  Dana" in out and "  | make this bigger" in out and "    | agreed" in out
+    assert 'pinned to FRAME "Pricing" 4:12' in out and "deepest layer under the pin" in out
+    assert "RESOLVED" not in out and "points at" not in out and "#11" not in out
+
+
+def test_a_link_to_a_reply_marks_it_and_a_resolved_thread_says_so(monkeypatch, capsys):
+    code, out, err, _ = run_cli(monkeypatch, capsys, one("12", resolved=True), {"ok": True, "value": ANSWERS[:1]},
+                                argv=("comments", link("12")))
+    assert out.splitlines()[0] == ('the thread of comment #10 in "Sandbox 5$": the link points at its reply #12: '
+                                   "RESOLVED (the thread is marked as resolved in Figma)")
+    assert "reply, Sam, 2026-10-26 15:30 UTC, #12, the link points at this reply:" in out
+
+
+def test_a_link_without_a_comment_still_lists_them_all(monkeypatch, capsys):
+    url = f"https://www.figma.com/design/{LINK_KEY}/Sandbox?node-id=4-12"
+    code, out, err, calls = run_cli(monkeypatch, capsys, LISTED, {"ok": True, "value": ANSWERS},
+                                    argv=("comments", url))
+    assert calls[0] == {"target": url} and out.startswith("2 open comments")
+
+
+def test_a_comment_that_isnt_in_the_file_is_said_not_taken_for_an_older_bridge(monkeypatch, capsys):
+    monkeypatch.setattr(figaro, "_request", lambda *a, **k: (404, GONE))
+    monkeypatch.setattr(sys, "argv", ["figaro", "comments", link("999")])
+    with pytest.raises(SystemExit) as done:
+        figaro.main()
+    err = capsys.readouterr().err
+    assert done.value.code == 1 and "no comment #999" in err and "older" not in err
+
+
+@pytest.mark.parametrize("cid, head", [("10", 'comment #10 in "Sandbox 5$"'), ("12", "the thread of comment #10")])
+def test_an_older_bridge_lists_all_and_the_thread_is_picked_out(monkeypatch, capsys, cid, head):
+    code, out, err, calls = run_cli(monkeypatch, capsys, LISTED, {"ok": True, "value": ANSWERS[:1]},
+                                    argv=("comments", link(cid)))
+    assert code == 0, err
+    assert out.startswith(head) and "#11" not in out and "test comment for Figaro" not in out
+    assert '"node": "1:2"' not in calls[1]["code"]  # only this pin is looked up
+
+
+@pytest.mark.parametrize("cut", [0, 5])
+def test_an_older_bridge_that_doesnt_list_it_says_it_may_be_resolved(monkeypatch, capsys, cut):
+    code, out, err, calls = run_cli(monkeypatch, capsys, dict(LISTED, cut=cut), argv=("comments", link("999")))
+    assert code == 1 and out == "" and len(calls) == 1
+    assert "#999 isn't among the open comments" in err and "may be resolved" in err and "start-bridge" in err
+    assert ("or past the ones it lists" in err) is bool(cut)
+    code, out, err, _ = run_cli(monkeypatch, capsys, LISTED, argv=("comments", link("999"), "--raw"))
+    assert code == 1 and json.loads(out)["ok"] is False
+
+
+def test_raw_of_one_thread_has_it_and_its_pins(monkeypatch, capsys):
+    for first in (one("10"), LISTED):  # a new bridge and an older one: the same shape
+        code, out, err, _ = run_cli(monkeypatch, capsys, first, {"ok": True, "value": ANSWERS[:1]},
+                                    argv=("comments", link("10"), "--raw"))
+        body = json.loads(out)
+        assert code == 0 and body["comment"] == "10" and [t["id"] for t in body["comments"]] == ["10"]
+        assert body["comments"][0]["resolved"] is False and set(body["pins"]) == {"10"}
+
+
+REPLIED = dict(POSTED, action="reply", parent="10", message="[AI agent] Done")
+
+
+@pytest.mark.parametrize("cid, note", [("10", False), ("12", True)])
+@pytest.mark.parametrize("older", [False, True])
+def test_reply_takes_a_link_and_answers_in_its_thread(monkeypatch, capsys, cid, note, older):
+    monkeypatch.setattr(figaro, "AGENT", None)
+    monkeypatch.setattr(figaro, "TARGET", None)
+    looked = LISTED if older else one(cid)
+    code, out, err, calls = run_cli(monkeypatch, capsys, looked, REPLIED, argv=("comment", "--reply", link(cid), "Done"))
+    assert code == 0, err
+    assert calls == [{"target": link(cid), "comment": cid},
+                     {"reply": "10", "message": "Done", "target": link(cid)}]
+    assert "replied in the thread of #10: #2001" in out
+    assert (f"the link is to the reply #{cid}" in out) is note
+
+
+def test_reply_by_a_link_the_lookup_cant_answer_goes_on_with_its_id(monkeypatch, capsys):
+    # no token yet, or an older bridge without the thread: the write says what is wrong
+    refused = {"ok": False, "needs_token": True, "error": "no Figma token yet"}
+    for looked in (refused, LISTED):
+        code, out, err, calls = run_cli(monkeypatch, capsys, looked, refused,
+                                        argv=("comment", "--reply", link("999"), "Done"))
+        assert code == 1 and "no Figma token" in err and calls[1]["reply"] == "999"
+
+
+def test_reply_by_a_link_to_a_comment_that_is_gone_posts_nothing(monkeypatch, capsys):
+    code, out, err, calls = run_cli(monkeypatch, capsys, GONE, REPLIED, argv=("comment", "--reply", link("999"), "Done"))
+    assert code == 1 and "no comment #999" in err
+    assert [c.get("comment") for c in calls] == ["999"]  # the lookup only, no write
+    code, out, err, calls = run_cli(monkeypatch, capsys, GONE, REPLIED,
+                                    argv=("comment", "--reply", link("999"), "Done", "--raw"))
+    assert code == 1 and json.loads(out)["missing"] is True and len(calls) == 1
+
+
+@pytest.mark.parametrize("flag, field", [("--react", "react"), ("--delete", "delete")])
+def test_react_and_delete_take_a_link_to_exactly_that_comment(monkeypatch, capsys, flag, field):
+    monkeypatch.setattr(figaro, "TARGET", None)
+    done = dict(POSTED, action=field, id="12", emoji=":white_check_mark:")
+    code, out, err, calls = run_cli(monkeypatch, capsys, done, argv=("comment", flag, link("12")))
+    assert code == 0, err
+    assert calls == [{field: "12", "target": link("12")}]  # no lookup: the reply itself, not its thread
+    code, out, err, calls = run_cli(monkeypatch, capsys, done, argv=("comment", flag, link("12"), "-T", "Draft"))
+    assert calls == [{field: "12", "target": "Draft"}]  # a name can't be compared with the link: -T stays
+
+
+@pytest.mark.parametrize("argv", [
+    ("comment", "--reply", f"https://www.figma.com/design/{LINK_KEY}/Sandbox?node-id=4-12", "Done"),
+    ("comment", "--react", f"https://www.figma.com/design/{LINK_KEY}/Sandbox"),
+    ("comment", "--delete", f"https://www.figma.com/design/{LINK_KEY}/Sandbox#x"),
+])
+def test_a_link_without_a_comment_id_is_refused_before_anything_is_asked(monkeypatch, capsys, argv):
+    code, out, err, calls = run_cli(monkeypatch, capsys, POSTED, argv=argv)
+    assert "the link names no comment" in str(code) and calls == []
+
+
+@pytest.mark.parametrize("argv", [
+    ("comments", link("10")),
+    ("comment", "--reply", link("10"), "Done"),
+    ("comment", "--react", link("10")),
+    ("comment", "--delete", link("10")),
+])
+def test_a_link_to_another_file_than_dash_t_is_refused(monkeypatch, capsys, argv):
+    monkeypatch.setattr(figaro, "TARGET", None)
+    other = "K2aaaaaaaaaaaaaaaaaaaa"
+    for target in (other, link("10", key=other)):
+        code, out, err, calls = run_cli(monkeypatch, capsys, POSTED, argv=(*argv, "-T", target))
+        assert f"the comment is from file {LINK_KEY}, but -T is {other}" in str(code) and calls == []

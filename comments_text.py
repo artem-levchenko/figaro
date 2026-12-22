@@ -193,13 +193,41 @@ def render(resp, answers):
         for line in describe(t, None if answers is None else answers.get(t["id"], {}), key, name):
             out.append("  " + line)
         for r in t.get("replies") or []:
-            out.append(f'  reply, {r["author"]}, {when(r.get("at"))}:')
+            out.append(f'  reply, {r["author"]}, {when(r.get("at"))}{_linked(resp, r["id"])}:')
             out.append(_indent(r["message"], "    | "))
     if threads:
         out.append("")
         out.append("A comment is often pinned to a frame, not to the layer it talks about: look among "
                    "the frame's children (figaro tree <id>, figaro shot <id>).")
+    if resp.get("comment"):
+        out[0] = _one_head(resp)  # one thread, asked by a link to a comment: no count of open ones
     return out
+
+
+# ─── a link to a comment ──────────────────────────────────────────────────
+
+def pick(resp, cid):
+    """The answer of a bridge older than `comment` in POST /comments, which lists every open
+    thread, cut down to the thread of `cid`, shaped as a newer one's; None when it isn't listed."""
+    for t in resp.get("comments") or []:
+        if cid == t["id"] or any(r["id"] == cid for r in t.get("replies") or []):
+            return {"ok": True, "file": resp.get("file"), "fileKey": resp.get("fileKey"),
+                    "connected": resp.get("connected"), "comment": cid, "comments": [dict(t, resolved=False)]}
+    return None
+
+
+def _one_head(resp):
+    thread, cid = resp["comments"][0], resp["comment"]
+    head = f'comment #{thread["id"]} in "{resp.get("file") or "Untitled"}"'
+    if cid != thread["id"]:
+        head = f"the thread of {head}: the link points at its reply #{cid}"
+    if thread.get("resolved"):
+        head += ": RESOLVED (the thread is marked as resolved in Figma)"
+    return head
+
+
+def _linked(resp, reply_id):
+    return f", #{reply_id}, the link points at this reply" if reply_id == resp.get("comment") else ""
 
 
 # ─── figaro comment ───────────────────────────────────────────────────────

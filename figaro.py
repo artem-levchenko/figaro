@@ -24,8 +24,8 @@ Commands:
     figaro shot <id> ...            # picture(s) saved to files; tall ones cut in parts
     figaro link <id|sel> ...        # clickable links to layers, for reports
     figaro image <id> <file> [--mode fill|fit|crop|tile]   # fill a layer with a PNG, JPEG or GIF
-    figaro comments [<link>]        # the file's open Figma comments, each with the layer it is pinned to
-    figaro comment <id> "<text>"    # a new Figma comment on a layer; --reply, --react, --delete <comment id>
+    figaro comments [<link>]        # the file's open Figma comments, each with the layer it is pinned to; a link to a comment: its thread
+    figaro comment <id> "<text>"    # a new Figma comment on a layer; --reply, --react, --delete <comment id or link>
     figaro "<js>"                   # shorthand for `exec`
 
 -R / --read-only: the script must not change the file; if it does, the plugin

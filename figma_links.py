@@ -7,6 +7,10 @@ A link names a file by its key and a layer by `node-id`:
     https://www.figma.com/design/<key>/branch/<branch key>/<slug>   (a branch is a file of its own)
     https://figma.com/proto/<key>/…, /board/<key>/…, /slides/<key>/…
 
+and a link to a comment ends in `#<comment id>`:
+
+    https://www.figma.com/design/<key>/<slug>?node-id=1-11#2037271803
+
 So `-T <link>` picks the file, a link (or a bare `1-11`) works wherever a node
 id does, and replies link back to layers. No imports beyond the standard
 library: the CLI loads this on every call.
@@ -26,12 +30,14 @@ _PATH = re.compile(r"^/(?:design|file|proto|board|slides|deck|make|site)/([A-Za-
 _NODE = re.compile(r"I?\d+[:-]\d+(?:;\d+[:-]\d+)*")
 # File keys are 22 letters and digits — what a bare key in -T looks like.
 FILE_KEY = re.compile(r"^[A-Za-z0-9]{22}\Z")  # \Z: "$" would let a "\n" after it through
+COMMENT_ID = re.compile(r"^[0-9]{1,24}\Z")   # what Figma's comment ids are
 
 
 # key: the file's key, what figma.fileKey says in that file; node: the layer in API form
-# ("1:11"), if the link has one, else None; url: the link as given. Not a typing.NamedTuple:
+# ("1:11"), if the link has one, else None; url: the link as given; comment: the comment's id,
+# if the link is to one, else None. Not a typing.NamedTuple:
 # the CLI loads this module on every call, and typing alone costs it ~1.7 ms.
-Link = namedtuple("Link", "key node url")
+Link = namedtuple("Link", "key node url comment", defaults=(None,))
 
 
 def node_id(text):
@@ -55,7 +61,8 @@ def parse(text):
     if not m:
         return None
     node = parse_qs(parts.query).get("node-id")
-    return Link(m.group(2) or m.group(1), node_id(node[0]) if node else None, url)
+    return Link(m.group(2) or m.group(1), node_id(node[0]) if node else None, url,
+                parts.fragment if COMMENT_ID.match(parts.fragment) else None)
 
 
 def slug(name):

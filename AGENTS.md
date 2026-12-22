@@ -179,7 +179,12 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   answers 403 `needs_token` and puts the file's `ask` on the board (the island's callout; `ask-hide` is Not now,
   kept until the bridge restarts; a stored token Figma refuses with a 401, its answer to a bad token, sets the
   board's `figma.rejected`, which brings the ask back and shows the token block as refused; a 403 is a missing
-  scope or a file the token's account can't open, and leaves the token as it is). A file key from the plugin's `hello` is checked like a
+  scope or a file the token's account can't open, and leaves the token as it is). With `comment: "<id>"` (a link to
+  a comment ends in `#<id>`, `figma_links.Link.comment`) it answers with that one thread instead, the one the comment
+  starts or replies in, resolved or not (`resolved`), and the id back in `comment`; a 404 with `missing` when the file
+  has none. An older bridge ignores the field and lists the open ones: the CLI picks the thread out of them
+  (`comments_text.pick`). `figaro comment --reply <link>` asks the same way for the comment that starts the thread, and
+  sends the linked id as it is when the bridge can't say. A file key from the plugin's `hello` is checked like a
   link's before it goes in a REST path. `POST /comment` writes there: a new comment on a layer (`client_meta`
   with `node_id` and `node_offset`), a reply (`comment_id`; a reply to a reply is Figma's 400), a reaction (a
   shortcode only), or deleting a comment Figaro posted (their ids are kept in `posted-comments.json` next to the

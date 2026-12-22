@@ -67,3 +67,18 @@ def test_open_hint():
     assert f"https://www.figma.com/design/{KEY} " in figma_links.open_hint(KEY)
     assert figma_links.open_hint("Sandbox") is None
     assert figma_links.open_hint(None) is None
+
+
+@pytest.mark.parametrize("url, comment, node", [
+    (f"https://www.figma.com/design/{KEY}/UI?node-id=7838-7132#2037271803", "2037271803", "7838:7132"),
+    (f"figma.com/design/{KEY}/UI#12", "12", None),
+    (f"https://www.figma.com/design/{KEY}/UI?node-id=1-2", None, "1:2"),
+    (f"https://www.figma.com/design/{KEY}/UI?node-id=1-2#", None, "1:2"),
+    (f"https://www.figma.com/design/{KEY}/UI#section-2", None, None),
+    (f"https://www.figma.com/design/{KEY}/UI#12abc", None, None),
+    (f"https://www.figma.com/design/{KEY}/UI#{'1' * 25}", None, None),
+])
+def test_a_link_to_a_comment_carries_its_id(url, comment, node):
+    link = figma_links.parse(url)
+    assert (link.key, link.node, link.comment) == (KEY, node, comment)
+    assert link.url == url
