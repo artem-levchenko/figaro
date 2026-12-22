@@ -4,7 +4,8 @@ The bridge reads a library's catalogue with the designer's Figma token (bridge_l
 `POST /library`). This module keeps it on this computer and searches it:
 `<state folder>/libraries/<file key>.json` (the state folder is FIGARO_STATE_DIR's, else
 ~/.cache/figaro; folders 0700, files 0600). A catalogue older than FRESH is read again,
-and the kept one still answers when that fails. It needs no plugin and no open file.
+and the kept one still answers when that fails; one not used for KEEP_DAYS goes when
+another is saved. It needs no plugin and no open file.
 """
 from __future__ import annotations
 
@@ -19,12 +20,14 @@ from urllib.parse import unquote, urlsplit
 import figma_links
 
 FRESH = 24 * 3600      # s: a kept catalogue younger than this is not read again
+KEEP_DAYS = 90         # a file's time is when it was last used, not when it was read
 VERSION = 1            # of the file; another one is read anew
 TIMEOUT = 150          # s for the bridge: three lists of up to 40 s each
 AXIS_VALUES = 12       # values of one axis shown
 PAGES_MAX = 20         # pages a summary lists
 DESCRIPTION = 100      # characters of a description shown
 KEY = re.compile(r"[A-Za-z0-9]{10,}\Z")
+TRUE, FALSE = ("true", "yes", "on"), ("false", "no", "off")
 KINDS = (("sets", "set"), ("components", "component"), ("styles", "style"))
 USE = ("Use a key: await h.importComp(KEY) (a component or a variant) · (await "
        "figma.importComponentSetByKeyAsync(KEY)).defaultVariant (a set) · await figma.importStyleByKeyAsync(KEY)")
@@ -91,6 +94,25 @@ def save(catalogue):
         except OSError:
             pass
         raise
+    _sweep()
+
+
+def _sweep():
+    """Remove what nothing has used for KEEP_DAYS, as snapshots.py does with its files."""
+    now = time.time()
+    for path in list(folder().glob("*")):
+        try:
+            if now - path.stat().st_mtime > KEEP_DAYS * 86400:
+                path.unlink()
+        except OSError:
+            pass
+
+
+def _used(key):
+    try:
+        os.utime(path_of(key))
+    except OSError:
+        pass
 
 
 def forget(key):
@@ -122,24 +144,30 @@ def _link_name(link):
 
 
 def _fetch(cli, key):
-    """The bridge's answer to `POST /library`."""
+    """The bridge's answer to `POST /library`, with `network` when nothing answered it, the
+    bridge or Figma."""
     status, resp = cli._request("POST", "/library", {"file": key}, timeout=TIMEOUT)
     if status == 404:  # an older bridge has no such route (this one answers a missing file with 409)
         import cli_extras
         return {"ok": False, "error": "the bridge runs code older than `figaro ds`",
                 "hint": "restart it when no other agent is using it:  " + cli_extras.start_hint(restart=True)}
+    if status == 0:
+        return dict(resp, ok=False, network=True)
     if resp.get("ok") and not _complete(resp):
         return {"ok": False, "error": "the bridge's answer about the library is not complete"}
     return resp
 
 
-def read(cli, key, link=None, refresh=False):
+def read(cli, key, link=None, refresh=False, silent=None):
     """(catalogue or None, the bridge's failed answer or None). Both: the kept catalogue, as
-    reading it again failed."""
+    reading it again failed. `silent`: the answer that said nothing answers, which stands for
+    this library too, so it is not asked about."""
     old = load(key)
+    if old:
+        _used(key)
     if old and not refresh and 0 <= time.time() - old["read"] < FRESH:
         return old, None
-    resp = _fetch(cli, key)
+    resp = silent or _fetch(cli, key)
     if not resp.get("ok"):
         return old, resp
     name = resp.get("name") or _link_name(link) or (old or {}).get("name") or key
@@ -185,16 +213,30 @@ def axes(entry):
     return out
 
 
+def _points(word, variant):
+    """How much a word speaks for a variant: 2 for a whole value, 1 for a part of its name.
+    The name of a True/False axis speaks for its True (Yes, On) and against its False."""
+    low = variant.casefold()
+    props = [(axis.casefold(), value.casefold()) for axis, value in _props(variant)]
+    if any(word == value for _, value in props):
+        return 2
+    if not any(word in value for _, value in props):
+        flags = [value for axis, value in props if word in axis and value in TRUE + FALSE]
+        if flags:
+            return 1 if any(v in TRUE for v in flags) else -1
+    return 1 if word in low else 0
+
+
 def _variant(entry, words, missing):
-    """(name, key) of the variant of a set that has every word of `missing`, the one with most
-    of `words` (a whole value counts twice), then most "Default" values, then the first listed."""
+    """(name, key) of the variant of a set that has every word of `missing`, the one the words
+    speak for most, then with most "Default" values, then the first listed."""
     best, score = None, None
     for name, key in entry.get("variants", []):
         low = name.casefold()
         if any(w not in low for w in missing):
             continue
         values = [v.casefold() for _, v in _props(name)]
-        mine = (sum((w in low) + (w in values) for w in words), values.count("default"))
+        mine = (sum(_points(w, name) for w in words), values.count("default"))
         if score is None or mine > score:
             best, score = (name, key), mine
     return best
@@ -211,7 +253,8 @@ def match(entry, words):
         return None
     low = variant[0].casefold() if variant else ""
     rank = 0 if all(w in name for w in words) else 1 if all(w in name or w in low for w in words) else 2
-    return rank, variant, any(w in low for w in words)
+    points = [_points(w, variant[0]) for w in words] if variant else []
+    return rank, variant, any(p > 0 for p in points) and not any(p < 0 for p in points)
 
 
 def search(catalogues, words):
@@ -304,7 +347,11 @@ def _library_of(word):
         return link.key, link
     if "figma.com/" in word:
         sys.exit(f"figaro: {word} is not a link to a Figma file")
-    return (word, None) if figma_links.FILE_KEY.match(word) else (None, None)
+    # A word of 22 letters can be a layer's name (NavigationBarComponent): a key has a digit,
+    # or is one kept here.
+    if figma_links.FILE_KEY.match(word) and (any(c.isdigit() for c in word) or path_of(word).is_file()):
+        return word, None
+    return None, None
 
 
 def _refuse(cli, args, resp):
@@ -326,9 +373,14 @@ def run(args, cli):
             return _refuse(cli, args, failed)
         catalogues, failures = [catalogue], [(catalogue, failed)] if failed else []
     else:
-        catalogues, failures, lost = [], [], None
-        for one in kept():
-            catalogue, failed = read(cli, one, refresh=args.refresh)
+        catalogues, failures, lost, silent = [], [], None, None
+        here = kept()
+        for one in here:
+            _used(one)  # all are being searched: saving one must not sweep another of them away
+        for one in here:
+            catalogue, failed = read(cli, one, refresh=args.refresh, silent=silent)
+            if failed and failed.get("network"):
+                silent = failed
             if catalogue is None:
                 lost = failed
                 say(f"  ⚠ the library {one} is left out: {failed.get('error')}")
@@ -343,7 +395,7 @@ def run(args, cli):
                            'no library is kept on this computer yet: give its link first, as in figaro ds '
                            '"<link to the library file>" button (open that file in Figma → Share → Copy link)'})
     warnings = [f'couldn\'t read "{c["name"]}" again ({f.get("error")}); this is what was read {age(c)}'
-                for c, f in failures]
+                + (f'; {f["hint"]}' if f.get("hint") else "") for c, f in failures]
     for warning in warnings:
         say(f"  ⚠ {warning}")
     query = [w.casefold() for w in words]

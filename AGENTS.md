@@ -234,8 +234,9 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   `published(key, token)` is the REST part for other callers. It needs no plugin and no file. A 401 marks the
   token refused; a missing scope and a 403 don't; Figma's 404 is answered with a 409, as 404 means an older
   bridge. `catalog.py` is the CLI's side of `figaro ds`, lazy imported by `cli_extras.py`: the catalogue kept
-  in `<STATE_DIR>/libraries/<file key>.json` (folder 0700, file 0600, `FRESH` a day; a file that publishes
-  nothing is not kept), the search and the text.
+  in `<STATE_DIR>/libraries/<file key>.json` (folder 0700, file 0600, `FRESH` a day; its mtime is when it
+  was last used, and one unused for `KEEP_DAYS` goes when another is saved; a file that publishes nothing is
+  not kept), the search (the name of a True/False axis picks its True variant) and the text.
 - `bridge_review.py` — the Reviewer, a built-in agent in each file's Agents (`board.files[].reviewer`, only
   with the settings' Reviewer on). Its switch is per file, kept by file key in `reviewer.json` next to the token,
   off by default. `bridge_board.finished` hands it the layers a script changed (`track`: the ids of `changes.top`

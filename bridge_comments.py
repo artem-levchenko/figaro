@@ -374,8 +374,8 @@ FAILS = {
     "rejected": (403, "Figma didn't accept the token Figaro has: it may have expired, or can't read "
                       "comments, or its account can't open this file. Tell the designer to replace it in "
                       "the Figaro window's settings (⚙ → Figma token): it needs the scopes "
-                      "file_comments:read and file_versions:read, and file_comments:write for agents "
-                      "to post comments"),
+                      "file_comments:read and file_versions:read, file_comments:write for agents "
+                      "to post comments, and library_content:read for `figaro ds`"),
     "nofile": (409,"Figma has no such file for this token: check the file, and that the token's "
                     "account can open it"),
     "busy": (429, "Figma is busy: try again in a minute"),
@@ -384,9 +384,10 @@ FAILS = {
 
 WRITE_REFUSED = ("Figma refused (403): the token may only read comments, or its account can't comment in "
                  "this file. Tell the designer to make a new token in Figma (Settings → Security → Generate "
-                 "new token) that can read and write comments (file_comments:read, file_comments:write) and "
-                 "read file versions (file_versions:read), and to replace the one in the Figaro window's "
-                 "settings (⚙ → Figma token)")
+                 "new token) that can read and write comments (file_comments:read, file_comments:write), "
+                 "read file versions (file_versions:read) and published components and styles "
+                 "(library_content:read), and to replace the one in the Figaro window's settings "
+                 "(⚙ → Figma token)")
 
 
 def _fail(text, status, **extra):

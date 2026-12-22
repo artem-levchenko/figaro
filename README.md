@@ -632,8 +632,10 @@ scripts and the pictures it takes stay on your computer and in Figma.
   and when an agent runs them, to read that file's comments, to post what the
   agent writes there, or to list what a library publishes. Nothing else goes
   there, and the token stays in `~/.figaro/figma-token`. The list of a library
-  (names, descriptions, keys) is kept on your computer for a day, in
-  `~/.cache/figaro/libraries`, readable by you alone.
+  (names, descriptions, keys) is kept on your computer, in
+  `~/.cache/figaro/libraries`, readable by you alone: after a day it is read
+  again, and until that works the kept one stays. One not used for 90 days goes
+  when another is saved; delete the folder to remove them all.
 
 ---
 

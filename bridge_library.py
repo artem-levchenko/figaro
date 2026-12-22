@@ -16,8 +16,8 @@ plugin and no open file.
 
     Errors: 400 a `file` that is no link or key; 403 `needs_token`, `token_rejected`
     (Figma's 401), `needs_scope` or a file the account can't open; 409 Figma has no such
-    file; 429 with `retry_after`, in seconds; 502 no answer. Never 404: the CLI reads
-    that as a bridge from before this route.
+    file; 429 with `retry_after`, in seconds; 502 no answer (`network` when none came
+    at all). Never 404: the CLI reads that as a bridge from before this route.
 """
 from __future__ import annotations
 
@@ -184,7 +184,7 @@ def _failed(e, key):
     if e.status == 400:
         return 400, f"Figma refused it: {e.said or 'a bad request, or the library is too large to answer in time'}", {}
     status, text = bridge_comments.FAILS["network" if e.why == "network" else "busy"]
-    return status, text, {}
+    return status, text, {"network": True} if e.status == 0 else {}
 
 
 def _open_name(key):

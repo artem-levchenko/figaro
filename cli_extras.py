@@ -1286,7 +1286,7 @@ def add_parsers(sub, common):
     p.add_argument("words", nargs="*", metavar="<library> <words>",
                    help="a link to the library file or its key, then words to find (without the library: "
                         "every one kept on this computer; without words: what it has). -T is not read")
-    p.add_argument("--refresh", action="store_true", help="read the library again now (kept for 24 hours)")
+    p.add_argument("--refresh", action="store_true", help="read the library again now (by itself: after a day)")
     p.add_argument("--json", action="store_true", help="print the data as JSON")
     p.add_argument("--limit", type=above_zero, default=30, metavar="N", help="matches shown (default 30)")
 

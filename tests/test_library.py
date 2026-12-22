@@ -584,3 +584,153 @@ def test_a_link_that_is_no_file_is_not_searched_for(monkeypatch, capsys):
     with pytest.raises(SystemExit) as done:
         figaro.main()
     assert "not a link to a Figma file" in str(done.value)
+
+
+# ─── True/False axes ──────────────────────────────────────────────────────
+
+FLAGS = [["State=Default, Disabled=False, Has icon=No", "plain"],
+         ["State=Default, Disabled=True, Has icon=No", "off"],
+         ["State=Default, Disabled=False, Has icon=Yes", "icon"],
+         ["State=Hover, Disabled=False, Has icon=No", "hover"],
+         ["State=Disabled, Disabled=False, Has icon=No", "state"]]
+
+
+def fits(words, variants):
+    cat = {"name": "K", "fileKey": KEY, "components": [], "styles": [],
+           "sets": [{"key": "s", "name": "Button", "variants": variants}]}
+    [(_, _, variant_, chosen, _)] = catalog.search([cat], words.split())
+    return variant_[1], chosen
+
+
+@pytest.mark.parametrize("words,variants,want", [
+    ("button disabled", FLAGS[:4], ("off", True)),        # an axis's name: its True, not its False
+    ("button icon", FLAGS, ("icon", True)),               # …its Yes, not its No
+    ("button disabled", FLAGS, ("state", True)),          # a value wins as before
+    ("button hover", FLAGS, ("hover", True)),
+    ("button", FLAGS, ("plain", False)),                  # no word about an axis
+    ("button true", FLAGS, ("off", True)),
+    ("button loading", [["Loading=Off", "no"], ["Loading=On", "yes"]], ("yes", True)),
+    ("button loading", [["Loading=False", "no"]], ("no", False)),  # nothing is on: not said to fit
+], ids=["name-true", "name-yes", "value-wins", "value", "none", "true", "on-off", "only-false"])
+def test_the_name_of_a_true_false_axis_means_its_true(words, variants, want):
+    assert fits(words, variants) == want
+
+
+# ─── a word or a key ──────────────────────────────────────────────────────
+
+WORD = "NavigationBarComponent"  # 22 letters, as long as a file key
+
+
+def test_a_word_as_long_as_a_key_is_searched_for(monkeypatch, capsys):
+    async def body(figma, b):
+        await b.ds(LINK)
+        asked = len(figma.seen)
+        code, out, err = await b.ds(WORD)
+        assert code == 0 and f'matches "{WORD}"' in out and len(figma.seen) == asked
+
+    scenario(monkeypatch, capsys, body)
+
+
+def test_a_key_without_a_digit_is_a_key_once_it_is_kept(monkeypatch, capsys):
+    async def body(figma, b):
+        await b.ds(f"https://www.figma.com/design/{WORD}/Kit")
+        asked = len(figma.seen)
+        code, out, _ = await b.ds(WORD, "button")
+        assert code == 0 and "key setbtn" in out and len(figma.seen) == asked
+
+    scenario(monkeypatch, capsys, body)
+
+
+# ─── what is kept and for how long ────────────────────────────────────────
+
+def unused(days, key):
+    then = time.time() - days * 86400
+    os.utime(kept(key), (then, then))
+
+
+def test_a_catalogue_unused_for_90_days_goes_when_another_is_saved(monkeypatch, capsys):
+    third = "L3cccccccccccccccccccc"
+
+    async def body(figma, b):
+        await b.ds(KEY2)
+        await b.ds(third)
+        unused(91, KEY2)
+        unused(91, third)
+        await b.ds(third, "button")  # used: its time is now, so it stays
+        await b.ds(KEY)
+        assert [kept(k).exists() for k in (KEY, KEY2, third)] == [True, False, True]
+
+    scenario(monkeypatch, capsys, body)
+
+
+def test_a_search_of_all_keeps_every_one_it_searches(monkeypatch, capsys):
+    async def body(figma, b):
+        await b.ds(KEY)
+        await b.ds(KEY2)
+        age_it(2 * 86400, KEY)  # the first one read is stale: it is saved during the search
+        unused(91, KEY)
+        unused(91, KEY2)
+        code, out, _ = await b.ds("button")
+        assert code == 0 and "in 2 libraries" in out and kept(KEY2).exists()
+
+    scenario(monkeypatch, capsys, body)
+
+
+# ─── when it cannot be read ───────────────────────────────────────────────
+
+def test_an_older_bridge_and_an_old_catalogue_say_to_restart_it(monkeypatch, capsys):
+    async def body(figma, b):
+        await b.ds(LINK)
+        age_it(2 * 86400)
+        monkeypatch.setattr(figaro, "_request", lambda *a, **k: (404, {"ok": False, "error": "404: Not Found"}))
+        code, out, err = await b.ds(LINK, "button")
+        assert code == 0 and "key setbtn" in out
+        assert "older than `figaro ds`" in err and "restart it" in err and "start-bridge" in err
+        _, out, _ = await b.ds(LINK, "button", "--json")
+        assert "start-bridge" in json.loads(out)["warnings"][0]
+
+    scenario(monkeypatch, capsys, body)
+
+
+@pytest.mark.parametrize("how", ["figma", "bridge"])
+def test_after_no_answer_the_other_old_catalogues_are_not_asked_about(monkeypatch, capsys, how):
+    third = "L3cccccccccccccccccccc"
+
+    async def body(figma, b):
+        for key in (KEY, KEY2, third):
+            await b.ds(key)
+            age_it(2 * 86400, key)
+        asked = []
+        real = figaro._request
+
+        def request(method, path, payload=None, timeout=65, on_logs=None):
+            asked.append(path)
+            if how == "bridge":
+                return 0, {"ok": False, "error": "request timed out"}
+            return real(method, path, payload, timeout, on_logs)
+
+        monkeypatch.setattr(figaro, "_request", request)
+        monkeypatch.setattr(bridge_comments, "API", NOBODY)
+        code, out, err = await b.ds("button")
+        assert code == 0 and asked == ["/library"] and "in 3 libraries" in out
+        assert err.count("couldn't read") == 3
+
+    scenario(monkeypatch, capsys, body)
+
+
+def test_a_refusal_for_one_library_does_not_stop_the_others(monkeypatch, capsys):
+    async def body(figma, b):
+        for key in (KEY, KEY2):
+            await b.ds(key)
+            age_it(2 * 86400, key)
+        asked = len(figma.seen)
+        figma.fail = said(404, "Not found")
+        await b.ds("button")
+        assert len(figma.seen) == asked + 2
+
+    scenario(monkeypatch, capsys, body)
+
+
+def test_every_text_that_names_a_new_tokens_scopes_names_the_librarys():
+    for text in (bridge_comments.WRITE_REFUSED, bridge_comments.FAILS["rejected"][1], bridge_library.SCOPES):
+        assert "library_content:read" in text and "file_versions:read" in text
