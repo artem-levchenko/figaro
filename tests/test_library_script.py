@@ -17,11 +17,14 @@ pytestmark = pytest.mark.skipif(not shutil.which("node"), reason="node is not in
 
 RUNNER = r"""
 const [code, specText] = process.argv.slice(1);
-const spec = JSON.parse(specText);  // {hang: [kinds], page: "full" | "empty" | "hidden" | "stuck"}
+// {hang: [kinds], refuse: [kinds], page: "full" | "empty" | "hidden" | "stuck"}
+const spec = JSON.parse(specText);
 const never = () => new Promise(() => {});
 const asked = {};
 const answer = (kind, value) => (key) => {
   asked[kind] = key === undefined ? true : key;
+  // Figma refuses a key with a plain string, not an Error
+  if (spec.refuse.includes(kind)) return Promise.reject("Could not find a published component with the key k");
   return spec.hang.includes(kind) ? never() : Promise.resolve(value);
 };
 const comp = (key, name, parent) => ({ key, name, remote: true, parent: parent || null });
@@ -57,8 +60,8 @@ new AsyncFunction("figma", code)(figma).then((value) => {
 """
 
 
-def run(page="full", hang=(), wait_ms=900):
-    spec = json.dumps({"page": page, "hang": list(hang)})
+def run(page="full", hang=(), wait_ms=900, refuse=()):
+    spec = json.dumps({"page": page, "hang": list(hang), "refuse": list(refuse)})
     out = subprocess.run(["node", "-e", RUNNER, figaro._library_script(wait_ms), spec],
                          capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
@@ -80,6 +83,12 @@ def test_what_hangs_is_told_from_what_answers():
     got = run(hang=["component"])
     assert hung(got) == ["component"]
     assert all("ms" in got["value"][k] for k in ("list", "style", "variable"))
+
+
+def test_a_key_figma_refuses_is_an_answer():
+    got = run(refuse=["component"])
+    assert hung(got) == []
+    assert got["value"]["component"]["error"] == "Could not find a published component with the key k"
 
 
 def test_all_of_them_wait_at_once_and_not_one_after_another():

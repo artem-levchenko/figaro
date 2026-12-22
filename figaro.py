@@ -911,6 +911,10 @@ def _library_script(wait_ms):
     return f"const WAIT_MS = {int(wait_ms)};" + LIBRARY_SCRIPT
 
 
+ASK_ASSETS = ("ask the designer to open the Assets panel in this file and wait a few seconds; if that "
+              "doesn't help, to insert any component from it")
+
+
 def _and(words):
     return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
 
@@ -924,8 +928,8 @@ def _library_probe(ok):
                       import_timeout=LIBRARY_PROBE)
     if not r.get("ok"):
         if status in (0, 504) or "did not answer" in str(r.get("error", "")):
-            print(f"  !  library: no answer in {LIBRARY_PROBE} s — imports by key will hang; "
-                  "retry later or reload the file")
+            print(f"  !  library: no answer in {LIBRARY_PROBE} s — imports by key will hang")
+            print(f"     → {ASK_ASSETS}")
         else:
             print(f"  !  library: {r.get('error', 'no answer')}")
         return
@@ -957,8 +961,7 @@ def _library_probe(ok):
         if answer:
             line += f"; {_and(answer)} do"
         print(f"  !  library: {line}" + (f"; {note}" if note else ""))
-        print("     → insert any component from Figma's Assets panel, or take it from an instance "
-              "on the page" if hung else "     → retry later or reload the file")
+        print("     → " + ("take it from an instance on the page, or " if hung else "") + ASK_ASSETS)
         return
     parts = [listed, f"imports of {_and(answer)} answer" if answer else None, note]
     ok("library: " + "; ".join(p for p in parts if p))

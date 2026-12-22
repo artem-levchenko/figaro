@@ -533,14 +533,22 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   open at once with the same library enabled: in one, `importComponentByKeyAsync` and
   `importComponentSetByKeyAsync` never answered and variables and styles did in ~260 ms; in the other none of
   the four did. The list of libraries answered in 9–155 ms in both, so it says nothing about imports. The
-  file already using the component made no difference, and a made-up key hung the same way (in a healthy
-  file it fails with "Could not find a published component"). A hung import had not answered 45 s later; on
-  2026-12-08 they came back a minute after the designer inserted a component from the Assets panel.
-  `getMainComponentAsync()` of an instance answers at once there, and `createInstance()` of what it returns
-  works. `figaro doctor` (`LIBRARY_SCRIPT` in `figaro.py`) imports one component, style and variable that the
-  open page uses, all at once, in one quick script whose own waits end before its time does. It takes no
-  component nested in an instance and no name that starts with `.` or `_`: what isn't published would look
-  like a hang.
+  file already using the component made no difference. `getMainComponentAsync()` of an instance answers at
+  once there, and `createInstance()` of what it returns works.
+  - Opening the Assets panel was enough (2026-12-22, seen once): the designer opened it in the second file and
+    inserted nothing, and then every import there answered in 24–39 ms, and components in the first file too.
+    On 2026-12-08 they came back a minute after the designer inserted a component from that panel. The first
+    file, closed and opened again without the panel, answered at once (150–230 ms): a freshly opened file
+    doesn't bring the hang. What causes it isn't known.
+  - A hung import is not lost: one started during the hang was fulfilled 280 s later, when Figma answered
+    again. An import that hit its limit may still come through later; it changes no layer.
+  - A made-up key can hang in a file whose real imports answer in 30 ms (seen twice), and another time fails
+    after 0.4 s with "Could not find a published component with the key …". So one hung key doesn't prove the
+    file is stuck: the other kinds, or a component the page already uses, tell.
+  - Figma rejects such a key with a plain string, not an `Error`: `e.message` is undefined.
+  - `figaro doctor` (`LIBRARY_SCRIPT` in `figaro.py`) imports one component, style and variable that the open
+    page uses, all at once, in one quick script whose own waits end before its time does. It takes no component
+    nested in an instance and no name that starts with `.` or `_`: what isn't published would look like a hang.
 - **`documentchange` doesn't say who made a change**, only `origin` LOCAL or REMOTE: Figma's own updates
   (instances on a page that a script loads for the first time in a large file) and the user's edits during
   a script come as the script's, though they aren't its undo step — and the Plugin API has no redo. So the

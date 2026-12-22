@@ -419,18 +419,19 @@ FROZEN_HINT = ("node.fills, node.strokes, node.effects and their paints are froz
 # or hours (25 to 420 s on 2026-11-28), in one file and not in another, its
 # library enabled in both. On 2026-12-22 one file answered imports of variables
 # and styles and never those of components; another answered none of them; the
-# list of libraries answered in both. A key no library published hangs too. In
-# such a file, imports answered again after the designer inserted a component
-# from the Assets panel, and a layer's own component needed no import at all.
-LIBRARY_HINT = ("library requests do not answer right now. It can last minutes or hours, and it can be this "
-                "file's: the same import may answer in another file meanwhile, and components can hang while "
+# list of libraries answered in both. Opening the Assets panel was enough that
+# day to get them answering again, and a layer's own component needs no import.
+# A key no library published can hang too, in a file whose real imports answer.
+LIBRARY_HINT = ("library requests do not answer right now, or no enabled library publishes this key: such a "
+                "key can hang instead of failing, in a healthy file too (`figaro doctor` tells which). A hang "
+                "can last minutes or hours, in one file and not in another, and components can hang while "
                 "variables and styles answer. The shortest way out, in this order: take it from an instance on "
                 "the page, (await inst.getMainComponentAsync()).createInstance(), and a style or a variable by "
                 "id (`figaro inspect` of a layer that uses it prints the id; h.importComp, h.var_ and the other "
                 "helpers that import by key do this on their own for what the open page uses); else ask the user "
-                "to insert any library component from Figma's Assets panel (and delete it) or to reload the "
-                "file; else go on without it (a script can catch the error). Don't retry in a loop: a key that "
-                "none of the file's libraries publishes hangs the same way")
+                "to open the Assets panel in this file and wait a few seconds, and only if that doesn't help to "
+                "insert any library component from it (and delete it); else go on without it (a script can catch "
+                "the error). Don't retry in a loop")
 ERROR_HINTS = [
     # The errors agents hit most come first, so they win over the broader
     # matches below.

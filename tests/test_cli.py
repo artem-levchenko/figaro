@@ -544,8 +544,10 @@ def test_doctor_tries_the_imports_in_one_read_only_call_of_a_bounded_time(monkey
         assert call in probe["code"]
 
 
-HELP = "     → insert any component from Figma's Assets panel, or take it from an instance on the page"
-LATER = "     → retry later or reload the file"
+ASK = ("ask the designer to open the Assets panel in this file and wait a few seconds; if that doesn't help, "
+       "to insert any component from it")
+HELP = "     → take it from an instance on the page, or " + ASK
+LATER = "     → " + ASK
 
 
 @pytest.mark.parametrize("got, lines", [
@@ -586,8 +588,8 @@ def test_doctor_names_library_requests_that_hang_and_still_passes(monkeypatch, c
     rc, out, _, _ = cli(monkeypatch, capsys, "doctor",
                         bridge_reply=doctor_with_library({"ok": False, "error": error}))
     assert rc == 0
-    assert ("  !  library: no answer in 10 s — imports by key will hang; retry later or reload the file"
-            in out)
+    assert "  !  library: no answer in 10 s — imports by key will hang\n" + LATER in out
+    assert "reload the file" not in out
     assert 'editing "Draft"' in out  # the checks after it still run
 
 

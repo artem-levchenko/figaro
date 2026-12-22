@@ -28,7 +28,8 @@ const component = (key, name, parent) => ({ type: "COMPONENT", key, name, remote
 const instance = (main, children, counter) => ({ type: "INSTANCE", name: "inst", children: children || [],
   getMainComponentAsync: async () => { if (counter) counter.looks++; return main; } });
 
-// `how[kind]` says how the next imports of a kind answer: "hang" (the default), "ok", "no" (refused).
+// `how[kind]` says how the next imports of a kind answer: "hang" (the default), "ok", "late" (after
+// the limit, as a hung one does once Figma wakes), "no" (refused, with a plain string, as Figma does).
 function load(page, more) {
   const posted = [];
   const how = {};
@@ -38,7 +39,8 @@ function load(page, more) {
     calls[kind] = (calls[kind] || 0) + 1;
     const next = Array.isArray(how[kind]) ? how[kind].shift() || "hang" : how[kind] || "hang";
     if (next === "ok") return Promise.resolve(value);
-    if (next === "no") return Promise.reject(new Error("Could not find a published component"));
+    if (next === "no") return Promise.reject("Could not find a published component with the key k");
+    if (next === "late") return new Promise((r) => setTimeout(() => r(value), LIMIT + 100));
     return never();
   };
   const variables = new Map();
@@ -82,7 +84,8 @@ function check(label, actual, expected) {
 const IN_TURN = (calls) => `const out = [];
 for (const call of [${calls.join(", ")}]) {
   try { await call(); out.push("answered"); }
-  catch (e) { const m = /did not answer in ([\\d.]+ s)/.exec(e.message); out.push(m ? m[1] + (e.message.indexOf("cut short") > 0 ? " short" : "") : e.message); }
+  catch (e) { const text = String((e && e.message) || e); const m = /did not answer in ([\\d.]+ s)/.exec(text);
+    out.push(m ? m[1] + (text.indexOf("cut short") > 0 ? " short" : "") : text); }
 }
 return out;`;
 const comp = '() => figma.importComponentByKeyAsync("k")';
@@ -106,7 +109,15 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     env.how.component = ["hang", "ok", "hang", "no", "hang"];
     const reset = await env.exec(IN_TURN([comp, comp, comp, comp, comp]));
     check("an answer of the kind, a refusal too, brings the whole limit back", reset.value,
-      ["0.4 s", "answered", "0.4 s", "Could not find a published component", "0.4 s"]);
+      ["0.4 s", "answered", "0.4 s", "Could not find a published component with the key k", "0.4 s"]);
+    env.how.component = ["late"];
+    const woke = await env.exec(`const waits = [];
+for (let i = 0; i < 2; i++) {
+  try { await figma.importComponentByKeyAsync("k"); } catch (e) { waits.push(/in ([\\d.]+ s)/.exec(e.message)[1]); }
+  if (!i) await new Promise((r) => setTimeout(r, 300));
+}
+return waits;`);
+    check("an import that comes through after its limit counts as an answer too", woke.value, ["0.4 s", "0.4 s"]);
     env.how.component = [];
     env.how.style = ["ok"];
     const other = await env.exec(IN_TURN([comp, style, comp]));
@@ -158,7 +169,7 @@ return waits;`);
     env.how.component = ["no"];
     const refused = await env.exec('return await h.importComp("CARD");');
     check("a key Figma refuses is not looked for on the page", [refused.type, refused.text],
-      ["error", "Could not find a published component"]);
+      ["error", "Could not find a published component with the key k"]);
     env.how.component = ["ok"];
     const fine = await env.exec('return (await h.importComp("CARD")).name;');
     check("an import that answers is used as it is", [fine.value, fine.logs], ["Lib", []]);

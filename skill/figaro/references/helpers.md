@@ -264,7 +264,9 @@ const v = await figma.variables.importVariableByKeyAsync(VAR_KEY);
 
 Import by key takes only what is published in an enabled library, and at times Figma doesn't answer it, for
 minutes or hours: the call fails at `--import-timeout` (20 s). `figaro doctor` says which kinds of import
-answer right now; the way around is in `pitfalls.md`.
+answer right now. The way around: take it from a layer on the page; else ask the user to open the Assets panel
+in this file and wait a few seconds (`pitfalls.md`). A key Figma refuses throws a plain string, not an Error:
+in a `catch`, print `String(e)`.
 
 **The variables of the enabled libraries** (the collections list holds variables only; a library's
 components and styles, with their keys, are `figaro ds`, not the Plugin API). When Figma doesn't answer `teamLibrary` (the call fails at `--import-timeout`), take the
