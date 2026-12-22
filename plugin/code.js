@@ -227,8 +227,10 @@ function copyPaints(node, prop, who) {
 // Figma takes the alpha again: when the variable's value changes (checked
 // live), in an instance (at once), at a copy and paste (ownOpacity). So the helpers
 // don't keep it: they say what changed, that putting it back won't last, and
-// what holds instead.
+// what holds instead. A paint at 100% had no opacity to lose: one bound to a
+// tint is what was asked for, and nothing is said.
 function opacityNote(who, node, prop, idx, had) {
+  if (had >= 0.995) return;
   const paint = Array.isArray(node[prop]) ? node[prop][idx] : null;
   const now = paint && typeof paint.opacity === "number" ? paint.opacity : 1;
   if (Math.abs(now - had) < 0.005) return;

@@ -127,8 +127,8 @@ order. If you write it by hand:
 - **`setBoundVariableForPaint` returns a new paint** — it has to be assigned; `h.bF` does that itself.
 - **A colour token's paint has the token's opacity, and no other.** On the layer, a paint bound to a colour
   variable takes the colour's alpha as its opacity: a fill at 10% bound to an opaque colour is at 100%
-  (`h.bF` and `h.bS` print a `⚠` line when that happens). Figma's own UI can't give such a paint an opacity
-  of its own. Don't give it one either (`{ ...bound, opacity: 0.1 }`): Figma draws it on that layer and its
+  (`h.bF` and `h.bS` print a `⚠` line when that changes an opacity the paint had; a paint at 100% bound to a
+  tint gets none). Figma's own UI can't give such a paint an opacity of its own. Don't give it one either (`{ ...bound, opacity: 0.1 }`): Figma draws it on that layer and its
   `clone()`, but an instance has the token's alpha at once, and a copy and paste or a change of the variable
   brings that alpha back too, so the designer's tint turns solid. After a script that leaves one, `exec` says so
   (`⚠`). For a fill at 10%, first: a colour variable that is this colour at 10%. A composed colour keeps the

@@ -235,6 +235,17 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
       "and an opacity; one in the file, which the design system's owner adds to a library), or give the opacity " +
       "to a layer that holds only this stroke (a layer's opacity fades all of it)",
   ]);
+  // A paint at 100% had no opacity to lose: binding a tint to it is on purpose, as the line above advises.
+  vars["VariableID:1:3"] = { id: "VariableID:1:3", name: "brand/12", a: 0.12 };
+  printed.length = 0;
+  const tint = layer("Tint", [solid(1), solid()], [solid(0.999)]);
+  await run(async () => {
+    await h.bF(tint, 0, "VariableID:1:3");
+    await h.bF(tint, 1, "VariableID:1:2");
+    await h.bS(tint, 0, "VariableID:1:3");
+  });
+  check("bF/bS: a paint at 100% takes a tint without a word",
+    [tint.fills.map((p) => p.opacity), tint.strokes[0].opacity, printed], [[0.12, 0.5], 0.12, []]);
   console.log(failed ? `\n${failed} FAILED` : "\nall helper checks passed");
   process.exit(failed ? 1 : 0);
 })();
