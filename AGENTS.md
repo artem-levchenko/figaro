@@ -547,9 +547,11 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
     after 0.4 s with "Could not find a published component with the key …". So one hung key doesn't prove the
     file is stuck: the other kinds, or a component the page already uses, tell.
   - Figma rejects such a key with a plain string, not an `Error`: `e.message` is undefined.
-  - `figaro doctor` (`LIBRARY_SCRIPT` in `figaro.py`) imports one component, style and variable that the open
-    page uses, all at once, in one quick script whose own waits end before its time does. It takes no component
-    nested in an instance and no name that starts with `.` or `_`: what isn't published would look like a hang.
+  - `figaro doctor` (`LIBRARY_SCRIPT` in `figaro.py`) imports up to three components, styles and variables that
+    the open page uses, all at once, in one quick script whose own waits end before its time does, and says a
+    kind doesn't answer only when all of its samples hang: one key that no enabled library publishes can hang
+    in a healthy file. With one sample alone it says it may be that. Layers outside instances are looked at
+    first, components nested in instances and names that start with `.` or `_` not at all.
 - **`documentchange` doesn't say who made a change**, only `origin` LOCAL or REMOTE: Figma's own updates
   (instances on a page that a script loads for the first time in a large file) and the user's edits during
   a script come as the script's, though they aren't its undo step — and the Plugin API has no redo. So the

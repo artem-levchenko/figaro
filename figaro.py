@@ -839,25 +839,41 @@ def _piped_script():
 
 
 # doctor's library check, run in the file as a quick script: the list of libraries and, at the
-# same time, the import by key of one component, one style and one variable that the open page
-# uses from a library. Every request ends after WAIT_MS, so the script answers in time whatever
-# hangs, with any plugin. The look reads the open page only, its first 3000 layers for 2 s at
-# most; it takes no component nested in an instance and no name that starts with . or _, which
-# may be unpublished and then hangs in a healthy file too.
+# same time, the import by key of up to three components, styles and variables that the open page
+# uses from a library, so that one key no enabled library publishes (it can hang in a healthy
+# file) doesn't speak for its kind. Every request ends after WAIT_MS, so the script answers in
+# time whatever hangs, with any plugin. The look reads the open page only, its first 3000 layers
+# for 2 s at most, those outside instances first; it takes no component nested in an instance and
+# no name that starts with . or _, which may be unpublished.
 LIBRARY_SCRIPT = """
 const t0 = Date.now();
 const ask = (run) => {
   const started = Date.now();
+  const took = () => Date.now() - started;
   let timer;
-  const late = new Promise((r) => { timer = setTimeout(() => r({ hung: true }), t0 + WAIT_MS - started); });
-  const got = new Promise((r) => r(run())).then(() => ({ ms: Date.now() - started }), (e) => {
+  const late = new Promise((r) => { timer = setTimeout(() => r({ hung: true, ms: took() }), t0 + WAIT_MS - started); });
+  const got = new Promise((r) => r(run())).then(() => ({ ms: took() }), (e) => {
     const error = String((e && e.message) || e);
-    return /did not answer/.test(error) ? { hung: true } : { ms: Date.now() - started, error };
+    return /did not answer/.test(error) ? { hung: true, ms: took() } : { ms: took(), error };
   });
   return Promise.race([got, late]).then((x) => { clearTimeout(timer); return x; });
 };
 const list = ask(() => figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync());
-const found = {};
+// what to try, in the order found: one of a component set, styles by key, variables by key
+const found = { component: new Map(), style: new Map(), variable: new Map() };
+const add = (kind, id, key, group) => {
+  if (key && !found[kind].has(id)) found[kind].set(id, { key, group: group || id });
+};
+// three of different groups (a variable's collection: likely another library)
+const enough = (kind) => new Set(Array.from(found[kind].values(), (x) => x.group)).size >= 3;
+const pick = (kind) => {
+  const first = new Map(), rest = [];
+  for (const x of found[kind].values()) {
+    if (first.has(x.group)) rest.push(x.key);
+    else first.set(x.group, x.key);
+  }
+  return Array.from(first.values()).concat(rest).slice(0, 3);
+};
 const aliases = (b, out) => {
   if (b && typeof b === "object") {
     if (b.type === "VARIABLE_ALIAS") out.push(b.id);
@@ -866,42 +882,51 @@ const aliases = (b, out) => {
   return out;
 };
 const shown = (x) => !!x && !/^[._]/.test(x.name || "");
+const seen = new Set();  // style and variable ids asked
 let over = false;
 const look = async () => {
-  const queue = Array.from(figma.currentPage.children || [], (n) => [n, false]);
-  for (let i = 0; i < queue.length && i < 3000 && !over; i++) {
-    if (found.component && found.style && found.variable) break;
-    const [n, inside] = queue[i];
-    try {
-      const below = queue.length < 3000 && n.children;
-      if (below) for (const c of below) queue.push([c, inside || n.type === "INSTANCE"]);
-      if (!found.component && !inside && n.type === "INSTANCE") {
-        const c = await n.getMainComponentAsync();
-        const set = c && c.parent && c.parent.type === "COMPONENT_SET" ? c.parent : null;
-        if (c && c.remote && shown(c) && (!set || shown(set))) found.component = c.key;
-      }
-      for (const p of ["fillStyleId", "strokeStyleId", "textStyleId", "effectStyleId", "gridStyleId"]) {
-        if (found.style || typeof n[p] !== "string" || !n[p]) continue;
-        const s = await figma.getStyleByIdAsync(n[p]);
-        if (s && s.remote && shown(s)) found.style = s.key;
-      }
-      for (const id of aliases(n.boundVariables, [])) {
-        if (found.variable) break;
-        const v = await figma.variables.getVariableByIdAsync(id);
-        if (v && v.remote && !v.hiddenFromPublishing && shown(v)) found.variable = v.key;
-      }
-    } catch (e) { /* a layer or a library that is gone: the next one */ }
+  const outside = Array.from(figma.currentPage.children || []);
+  const inside = [];  // layers in instances, looked at after: a library's own parts may be unpublished
+  let layers = 0;
+  for (const queue of [outside, inside]) {
+    const nested = queue === inside;
+    for (let i = 0; i < queue.length && layers < 3000 && !over; i++, layers++) {
+      if (enough("component") && enough("style") && enough("variable")) return;
+      const n = queue[i];
+      try {
+        const below = outside.length + inside.length < 3000 && n.children;
+        if (below) for (const c of below) (nested || n.type === "INSTANCE" ? inside : outside).push(c);
+        if (!nested && n.type === "INSTANCE" && !enough("component")) {
+          const c = await n.getMainComponentAsync();
+          const set = c && c.parent && c.parent.type === "COMPONENT_SET" ? c.parent : null;
+          if (c && c.remote && shown(c) && (!set || shown(set))) add("component", (set || c).key, c.key);
+        }
+        for (const p of ["fillStyleId", "strokeStyleId", "textStyleId", "effectStyleId", "gridStyleId"]) {
+          const id = n[p];
+          if (enough("style") || typeof id !== "string" || !id || seen.has(id)) continue;
+          seen.add(id);
+          const s = await figma.getStyleByIdAsync(id);
+          if (s && s.remote && shown(s)) add("style", s.key, s.key);
+        }
+        for (const id of aliases(n.boundVariables, [])) {
+          if (enough("variable") || seen.has(id)) continue;
+          seen.add(id);
+          const v = await figma.variables.getVariableByIdAsync(id);
+          if (v && v.remote && !v.hiddenFromPublishing && shown(v)) add("variable", v.key, v.key, v.variableCollectionId);
+        }
+      } catch (e) { /* a layer or a library that is gone: the next one */ }
+    }
   }
 };
 let timer;
 await Promise.race([look().catch(() => {}), new Promise((r) => { timer = setTimeout(r, Math.min(2000, WAIT_MS / 3)); })]);
 clearTimeout(timer);
 over = true;
-const imports = (key, run) => (key ? ask(() => run(key)) : null);
+const tried = (kind, load) => Promise.all(pick(kind).map((key) => ask(() => load(key))));
 const [component, style, variable] = await Promise.all([
-  imports(found.component, (k) => figma.importComponentByKeyAsync(k)),
-  imports(found.style, (k) => figma.importStyleByKeyAsync(k)),
-  imports(found.variable, (k) => figma.variables.importVariableByKeyAsync(k)),
+  tried("component", (k) => figma.importComponentByKeyAsync(k)),
+  tried("style", (k) => figma.importStyleByKeyAsync(k)),
+  tried("variable", (k) => figma.variables.importVariableByKeyAsync(k)),
 ]);
 return { list: await list, component, style, variable };
 """
@@ -923,9 +948,8 @@ def _library_probe(ok):
     """Whether library requests answer, LIBRARY_PROBE seconds in all: import by key and
     figma.teamLibrary go without an answer at times, one kind and not another, while the rest
     of Figma answers. A line either way; never a failure of doctor."""
-    waited = LIBRARY_PROBE - 1  # the script's answer needs a moment too
-    status, r = _exec(_library_script(waited * 1000), LIBRARY_PROBE, quick=True, probe=True,
-                      import_timeout=LIBRARY_PROBE)
+    status, r = _exec(_library_script((LIBRARY_PROBE - 1) * 1000),  # its answer needs a moment too
+                      LIBRARY_PROBE, quick=True, probe=True, import_timeout=LIBRARY_PROBE)
     if not r.get("ok"):
         if status in (0, 504) or "did not answer" in str(r.get("error", "")):
             print(f"  !  library: no answer in {LIBRARY_PROBE} s — imports by key will hang")
@@ -938,31 +962,48 @@ def _library_probe(ok):
         ok("library: answers")
         return
     lst = value["list"]
-    kinds = [(name, value.get(key)) for key, name in
+    # per kind, what each sample said; none: nothing of that kind to try
+    kinds = [(name, value.get(key) or []) for key, name in
              (("component", "components"), ("style", "styles"), ("variable", "variables"))]
-    hung = [name for name, got in kinds if got and got.get("hung")]
-    answer = [name for name, got in kinds if got and not got.get("hung")]
     untried = [name for name, got in kinds if not got]
+    answer = [name for name, got in kinds if any(not x.get("hung") for x in got)]
+    mute = [(name, got) for name, got in kinds if got and all(x.get("hung") for x in got)]
+    # one sample alone says less: its library may not be enabled here
+    sure = [("the list of libraries", [lst])] if lst.get("hung") else []
+    sure += [(name, got) for name, got in mute if len(got) > 1]
+    lone = [(name, got) for name, got in mute if len(got) == 1]
     if lst.get("error"):
         print(f"  !  library: the list of libraries failed: {lst['error']}")
-        if not hung and not answer:
+        if not mute and not answer:
             return
-    listed = f"answers ({lst['ms']} ms)" if "ms" in lst and not lst.get("error") else None
     if len(untried) == len(kinds):
-        note = "imports not tried: nothing on the open page comes from a library"
+        note = "imports not tried: nothing from a library found on the open page"
     elif untried:
-        note = f"not tried: {_and(untried)} (the open page uses none from a library)"
+        note = f"not tried: {_and(untried)} (none from a library found on the open page)"
     else:
         note = None
-    if hung or lst.get("hung"):
-        silent = (["the list of libraries"] if lst.get("hung") else []) + hung
-        verb = "doesn't" if silent == ["the list of libraries"] else "don't"
-        line = f"{_and(silent)} {verb} answer ({waited} s)"
+    if sure or lone:
+        def waited(group):  # the seconds all of them had, at least
+            return round(min(x.get("ms", 0) for _, got in group for x in got) / 1000)
+
+        parts = []
+        if sure:
+            names = [name for name, _ in sure]
+            verb = "doesn't" if names == ["the list of libraries"] else "don't"
+            parts.append(f"{_and(names)} {verb} answer ({waited(sure)} s)")
+        if lone:
+            one, its = (("the one", "its library isn't") if len(lone) == 1
+                        else ("the one of each", "their libraries aren't"))
+            parts.append(f"{_and([name for name, _ in lone])}: {one} tried didn't answer ({waited(lone)} s): "
+                         f"imports may hang, or {its} enabled in this file")
         if answer:
-            line += f"; {_and(answer)} do"
-        print(f"  !  library: {line}" + (f"; {note}" if note else ""))
-        print("     → " + ("take it from an instance on the page, or " if hung else "") + ASK_ASSETS)
+            parts.append(f"{_and(answer)} {'do' if sure and not lone else 'answer'}")
+        if note:
+            parts.append(note)
+        print("  !  library: " + "; ".join(parts))
+        print("     → " + ("take it from an instance on the page, or " if mute else "") + ASK_ASSETS)
         return
+    listed = f"answers ({lst['ms']} ms)" if "ms" in lst and not lst.get("error") else None
     parts = [listed, f"imports of {_and(answer)} answer" if answer else None, note]
     ok("library: " + "; ".join(p for p in parts if p))
 

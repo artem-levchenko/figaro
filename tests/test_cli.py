@@ -524,12 +524,14 @@ def doctor_with_library(answer):
     return FakeBridge(status, trip)
 
 
-OK, HUNG = {"ms": 89}, {"hung": True}
-NONE = None  # nothing of that kind from a library on the open page
+OK, HUNG = {"ms": 89}, {"hung": True, "ms": 7012}
+LIST_HUNG = {"hung": True, "ms": 9003}
+NONE = []  # nothing of that kind from a library on the open page
+UP, DOWN = [OK], [HUNG, HUNG, HUNG]  # what the samples of a kind said
 
 
 def test_doctor_tries_the_imports_in_one_read_only_call_of_a_bounded_time(monkeypatch, capsys):
-    reply = {"ok": True, "value": {"list": OK, "component": OK, "style": OK, "variable": OK}}
+    reply = {"ok": True, "value": {"list": OK, "component": UP, "style": UP, "variable": UP}}
     rc, out, _, calls = cli(monkeypatch, capsys, "doctor", bridge_reply=doctor_with_library(reply))
     assert rc == 0
     assert "✓  library: answers (89 ms); imports of components, styles and variables answer" in out
@@ -548,21 +550,31 @@ ASK = ("ask the designer to open the Assets panel in this file and wait a few se
        "to insert any component from it")
 HELP = "     → take it from an instance on the page, or " + ASK
 LATER = "     → " + ASK
+ONE = "the one tried didn't answer (7 s): imports may hang, or its library isn't enabled in this file"
 
 
 @pytest.mark.parametrize("got, lines", [
-    ((OK, HUNG, OK, OK), ["  !  library: components don't answer (9 s); styles and variables do", HELP]),
-    ((HUNG, HUNG, HUNG, HUNG), ["  !  library: the list of libraries, components, styles and variables "
-                                "don't answer (9 s)", HELP]),
-    ((OK, HUNG, HUNG, HUNG), ["  !  library: components, styles and variables don't answer (9 s)", HELP]),
-    ((HUNG, OK, OK, OK), ["  !  library: the list of libraries doesn't answer (9 s); components, styles "
-                          "and variables do", LATER]),
-    ((OK, HUNG, NONE, OK), ["  !  library: components don't answer (9 s); variables do; not tried: styles "
-                            "(the open page uses none from a library)", HELP]),
-    ((OK, OK, NONE, NONE), ["  ✓  library: answers (89 ms); imports of components answer; not tried: styles "
-                            "and variables (the open page uses none from a library)"]),
-    ((OK, NONE, NONE, NONE), ["  ✓  library: answers (89 ms); imports not tried: nothing on the open page "
-                              "comes from a library"]),
+    ((OK, DOWN, UP, UP), ["  !  library: components don't answer (7 s); styles and variables do", HELP]),
+    ((LIST_HUNG, DOWN, DOWN, DOWN), ["  !  library: the list of libraries, components, styles and variables "
+                                     "don't answer (7 s)", HELP]),
+    ((LIST_HUNG, UP, UP, UP), ["  !  library: the list of libraries doesn't answer (9 s); components, styles "
+                               "and variables do", LATER]),
+    # one sample of three answering is enough for its kind
+    ((OK, [HUNG, OK, HUNG], UP, [HUNG, HUNG]), ["  !  library: variables don't answer (7 s); components and "
+                                                "styles do", HELP]),
+    # one sample alone can't tell a hang from a library the file lacks
+    ((OK, [HUNG], UP, UP), [f"  !  library: components: {ONE}; styles and variables answer", HELP]),
+    ((OK, DOWN, [HUNG], UP), ["  !  library: components don't answer (7 s); styles: " + ONE + "; variables answer",
+                              HELP]),
+    ((OK, UP, [HUNG], [HUNG]), ["  !  library: styles and variables: the one of each tried didn't answer (7 s): "
+                                "imports may hang, or their libraries aren't enabled in this file; components answer",
+                                HELP]),
+    ((OK, DOWN, NONE, UP), ["  !  library: components don't answer (7 s); variables do; not tried: styles "
+                            "(none from a library found on the open page)", HELP]),
+    ((OK, UP, NONE, NONE), ["  ✓  library: answers (89 ms); imports of components answer; not tried: styles "
+                            "and variables (none from a library found on the open page)"]),
+    ((OK, NONE, NONE, NONE), ["  ✓  library: answers (89 ms); imports not tried: nothing from a library found "
+                              "on the open page"]),
     (({"ms": 3, "error": "no teamlibrary permission"}, NONE, NONE, NONE),
      ["  !  library: the list of libraries failed: no teamlibrary permission"]),
 ])
