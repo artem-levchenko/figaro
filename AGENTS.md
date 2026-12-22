@@ -580,9 +580,9 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   - An import of a style also puts a copy of its newest version in the file, reported as a change of "styles";
     layers keep the version they had.
   - The plugin's window says its `document.visibilityState` (`hello`, then a `visible` message on a change), and
-    `/status` has it as the file's `visible`, absent for an older window. Whether the plugin's iframe sees the
-    state of Figma's tab is not checked yet, so only `false` is taken as a fact: the hint of a library call that
-    hit its limit is certain then and names the likely cause otherwise, and `true` reads as before.
+    `/status` has it as the file's `visible`, absent for an older window. The plugin's iframe sees the
+    state of Figma's tab (checked live: false behind other apps, true within a second of the tab being shown). The
+    hint of a library call that hit its limit is certain when it is `false`, and names the likely cause otherwise.
   - The hangs seen earlier (25 to 420 s on 2026-11-28; in one file and not in another on 2026-12-08) fit this,
     though the tab wasn't checked then.
   - A key no enabled library publishes can hang instead of failing. Figma rejects a refused key with a plain
