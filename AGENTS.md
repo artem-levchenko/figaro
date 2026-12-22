@@ -139,8 +139,10 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   them, and the layers the agent's scripts removed), and `after_done` reads their top-level frames: at most
   `DONE_FRAMES`, none over `DONE_LAYERS` (2000; `snap` takes 20000), within `DONE_BUDGET`. The script sizes
   each frame first and reads the small ones first, and one that fails or runs out of time doesn't lose the
-  others. `diff` also reads each instance's main component (`own`), so what a swap or a variant switch brings
-  by itself is not told. All of `done`'s share is within `DONE_WAIT`: one pass over each older snapshot's text
+  others. Every instance inside an instance is recorded (`nestedOf`: main component, properties; they count
+  to the layer limits), since Figma's overrides leave their swaps out, and behind a swap, where ids are new,
+  layers pair by names (`_nested_pairs`). `diff` also reads each instance's main component and the instances
+  in it (`own`, `ownNested`), so what a swap or a variant switch brings by itself is not told. All of `done`'s share is within `DONE_WAIT`: one pass over each older snapshot's text
   (`holding`), then the read with what is left. A failure is one ⚠ line and `done` succeeds. A report lists 30
   changed layers per script (`plugin/code.js` `ITEMS_MAX`), so `snap` has `partial: true` after a cut report, or
   a script that failed or ran out of time with changes, and `done` says that not everything was kept. An older
@@ -376,6 +378,12 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
 
 ## Figma facts that cost time
 
+- **`instance.overrides` leaves out a nested instance's swap and variant switch** (by `setProperties`,
+  `swapComponent` or the outer instance's swap property): only its `mainComponent` and properties change, so a
+  card with another icon inside lists no override at all. A nested TEXT or BOOLEAN property is listed, as
+  `componentProperties` on the nested instance. A swapped instance keeps its id (`I<instance>;<layer>`); the
+  layers inside it get new ids, and their overrides come along under those. So `snapshots.py` records every
+  nested instance's component and properties.
 - **The plugin's window connects with `Origin: null`** and a User-Agent that names the app (Electron):
   `Figma/<version>`, `FigmaBeta/` and `FigmaGov/` in those builds, `figma-linux/<version>` in lowercase in
   figma-linux. A web page can make its Origin "null" (a sandboxed iframe) but can't change its User-Agent,

@@ -42,6 +42,18 @@ const build = (s, parent) => {
   }
   if (n.type === "TEXT") n.getStyledTextSegments = () => n.segments || [];
   if (n.type === "INSTANCE") n.getMainComponentAsync = async () => (n.main ? byId[n.main] : null);
+  n.findAllWithCriteria = (q) => {
+    const out = [];
+    const go = (m) => {
+      for (const c of m.children || []) {
+        if (figma.skipInvisibleInstanceChildren && c.visible === false) continue;
+        if (q.types.includes(c.type)) out.push(c);
+        go(c);
+      }
+    };
+    go(n);
+    return out;
+  };
   return n;
 };
 const root = { id: "0:0", name: "Draft", type: "DOCUMENT", parent: null };
@@ -50,6 +62,7 @@ root.children = pages;
 for (const s of spec.library || []) build(s, null);
 for (const id of spec.hideFromSync || []) delete byId[id];
 const figma = {
+  skipInvisibleInstanceChildren: !!spec.skip,
   mixed: MIXED, fileKey: spec.fileKey === undefined ? "KEY" : spec.fileKey, root,
   getNodeById: (id) => byId[id] || null,
   variables: { getVariableByIdAsync: async (id) => (spec.vars && spec.vars[id] ? { name: spec.vars[id] } : null) },
@@ -68,7 +81,7 @@ const h = {
 };
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 new AsyncFunction("figma", "h", '"use strict";\n' + code)(figma, h)
-  .then((r) => console.log(JSON.stringify({ r, checks })));
+  .then((r) => console.log(JSON.stringify({ r, checks, skip: figma.skipInvisibleInstanceChildren })));
 """
 
 
@@ -586,58 +599,201 @@ def test_instance_overrides_new_reset_and_after_a_variant_switch():
     assert lines(instance(), instance(override("#000000", ("locked",)))) == []
 
 
-def layer_override(path, fill, mains=None, fields=("fills",)):
+def layer_override(path, fill, up=None, fields=("fills",)):
     x = {"path": path, "fields": list(fields), "state": node("s", path[-1], fills=[solid(fill)]),
          "base": node("b", path[-1], fills=[solid("#111111")])}
-    if mains:
-        x["mains"] = mains
+    if up:
+        x["up"] = up
     return x
 
 
-def a_list(over):
-    return node("1:9", "List", "INSTANCE", inst={"main": {"id": "5:0", "name": "List"}, "props": {}, "over": over})
+def a_list(over, nested=None):
+    return node("1:9", "List", "INSTANCE",
+                inst={"main": {"id": "5:0", "name": "List"}, "props": {}, "over": over, "nested": nested or {}})
+
+
+def a_record_of(name, main):
+    return {"path": [name], "main": {"id": main, "name": main}, "props": {}}
 
 
 def test_an_override_moved_between_two_layers_of_one_name_is_two_changes():
-    row = [[1, "5:1"]]  # both rows are instances of the same component
-    before = a_list({"I1:9;1:1;5:1": layer_override(["Item", "Label"], "#ff0000", row)})
-    after = a_list({"I1:9;1:2;5:1": layer_override(["Item", "Label"], "#ff0000", row)})
+    rows = {"I1:9;1:1": a_record_of("Item", "5:1"), "I1:9;1:2": a_record_of("Item", "5:1")}
+    before = a_list({"I1:9;1:1;5:1": layer_override(["Item", "Label"], "#ff0000", "I1:9;1:1")}, rows)
+    after = a_list({"I1:9;1:2;5:1": layer_override(["Item", "Label"], "#ff0000", "I1:9;1:2")}, rows)
     assert [snapshots.entry_line(e) for e in snapshots.compare(before, after)] == [
         "List > Item > Label (I1:9;1:2;5:1): fill #111111 → #ff0000",
         "List > Item > Label (I1:9;1:1;5:1): fill #ff0000 → #111111 (override reset)",
     ]
 
 
-def test_a_swapped_nested_instance_pairs_its_layers_by_name():
-    def nested(main):
-        return {"path": ["Icon"], "fields": ["mainComponent"],
-                "state": node("I1:9;2:0", "Icon", "INSTANCE", inst={"main": {"id": main, "name": main}, "props": {}}),
-                "base": node("2:0", "Icon", "INSTANCE", inst={"main": {"id": "A", "name": "A"}, "props": {}})}
+# ─── nested instances ─────────────────────────────────────────────────────
 
-    def lines(a, b):
-        return [snapshots.entry_line(e) for e in snapshots.compare(a_list(a), a_list(b))]
+# A card instance with a button (a text property and a boolean one; Size=M and L) and an icon
+# behind the card's swap property, in the shapes Figma gives: `overrides` never names a nested
+# swap or variant switch.
 
-    before = {"I1:9;2:0;3:1": layer_override(["Icon", "Shape"], "#ff0000", [[1, "A"]])}
-    kept = {"I1:9;2:0": nested("B"), "I1:9;2:0;4:1": layer_override(["Icon", "Shape"], "#ff0000", [[1, "B"]])}
-    assert lines(before, kept) == ["List > Icon (I1:9;2:0): component A → B"]
-    # not kept: what the layer shows now is the new component's, which wasn't read
-    assert lines(before, {"I1:9;2:0": nested("B")}) == [
-        "List > Icon (I1:9;2:0): component A → B",
-        "List > Icon > Shape (I1:9;2:0;3:1): fill was #ff0000 (override gone with the swap)",
-    ]
+def label(id, chars, fill="#000000", **kw):
+    return layer(id, "Label", "TEXT", characters=chars, textAlignHorizontal="LEFT", textAlignVertical="TOP",
+                 textAutoResize="NONE", segments=[seg(chars, fill=fill)], **kw)
+
+
+def button_props(size="M", text="Buy", star=True):
+    return {"Size": {"type": "VARIANT", "value": size}, "Text#1:0": {"type": "TEXT", "value": text},
+            "Star#1:1": {"type": "BOOLEAN", "value": star}}
+
+
+def icon(id, which="A", fill="#000000", at=None, **kw):
+    """An instance of Icon A or B; `at`: what its sublayer's id starts with."""
+    n = {"A": "6:1", "B": "6:2"}[which]
+    return layer(id, "Icon " + which, "INSTANCE", main=n, componentProperties={}, overrides=[],
+                 children=[label(f"{at or id};{n}1", which, fill)], **kw)
+
+
+def button(id, size="M", text="Buy", star=True, inner=None, **kw):
+    main = {"M": "7:1", "L": "7:2"}[size]
+    kids = [label(f"{id};{main}1", text)]
+    if inner:
+        kids.append(icon(f"{id};{main}2", inner))
+    return layer(id, "Button", "INSTANCE", main=main, componentProperties=button_props(size, text, star),
+                 overrides=[], children=kids, **kw)
+
+
+def card(size="M", text="Buy", which="A", prop="A", fill="#000000", overrides=(), inner=None, star=True,
+         main="8:1", nested=None):
+    """A frame with a card instance. `which`: the icon it shows; `prop`: what the card's swap
+    property says."""
+    ids = {"8:1": ("I1:40;8:2", "I1:40;8:3"), "8:4": ("I1:40;8:5", "I1:40;8:6")}[main]
+    kids = [button(ids[0], size, text, star, inner, **(nested or {})),
+            icon(ids[1], which, fill, componentPropertyReferences={"mainComponent": "Icon#9:1"})]
+    instance = layer("1:40", "Card", "INSTANCE", main=main, overrides=list(overrides), children=kids,
+                     componentProperties={"Icon#9:1": {"type": "INSTANCE_SWAP",
+                                                       "value": {"A": "6:1", "B": "6:2"}[prop]}})
+
+    def component(id, name, size, ids, inner=None):
+        return layer(id, name, "COMPONENT", componentProperties={}, children=[
+            button(ids[0], size, "Buy", True, inner),
+            icon(ids[1], "A", componentPropertyReferences={"mainComponent": "Icon#9:1"})])
+
+    library = [
+        {"id": "7:0", "name": "Button", "type": "COMPONENT_SET", "children": [
+            layer("7:1", "Size=M", "COMPONENT", children=[label("7:11", "Buy")]),
+            layer("7:2", "Size=L", "COMPONENT", children=[label("7:21", "Buy")])]},
+        layer("6:1", "Icon A", "COMPONENT", children=[label("6:11", "A")]),
+        layer("6:2", "Icon B", "COMPONENT", children=[label("6:21", "B")]),
+        component("8:1", "Card", "M", ("8:2", "8:3"), inner),
+        component("8:4", "Card compact", "L", ("8:5", "8:6"), inner and "B")]
+    frame = layer("1:10", "Frame", children=[instance])
+    return {"pages": [{"id": "0:1", "name": "Page 1", "type": "PAGE", "children": [frame]}], "library": library}
+
+
+def told(before, after):
+    trees = [read(spec, own=own)[0]["results"][0]["tree"] for spec, own in ((before, False), (after, True))]
+    return [snapshots.entry_line(e) for e in snapshots.compare(*trees)]
+
+
+def override(id, *fields):
+    return {"id": id, "overriddenFields": list(fields)}
+
+
+BLUE_HEX = "#0000ff"
+INSIDE = "Frame > Card"
 
 
 @needs_node
-def test_the_script_names_the_components_of_the_instances_above_an_override():
-    spec = design()
-    card = spec["pages"][0]["children"][0]["children"][0]
-    chip = next(c for c in card["children"] if c["id"] == "1:30")
-    chip["children"].append(layer("I1:30;5:9", "Icon", "INSTANCE", main="6:1", componentProperties={},
-                                  overrides=[], children=[layer("I1:30;5:9;6:2", "Shape", "RECTANGLE")]))
-    chip["overrides"] = [{"id": "I1:30;5:9;6:2", "overriddenFields": ["fills"]},
-                         {"id": "I1:30;5:3", "overriddenFields": ["fills"]}]
-    over = read(spec)[0]["results"][0]["tree"]["kids"][1]["inst"]["over"]
-    assert over["I1:30;5:9;6:2"]["mains"] == [[1, "6:1"]] and "mains" not in over["I1:30;5:3"]
+@pytest.mark.parametrize("before, after, expected", [
+    ({}, {}, []),
+    # a variant of the nested button, by setProperties
+    ({}, {"size": "L"}, [f'{INSIDE} > Button (I1:40;8:2): Size "M" → "L"']),
+    # swapped by the card's own property: one line, the card's
+    ({}, {"which": "B", "prop": "B"}, [f'{INSIDE} (1:40): Icon "Icon A" → "Icon B"']),
+    # by swapComponent: only the nested instance changed
+    ({}, {"which": "B"}, [f"{INSIDE} > Icon A (I1:40;8:3): component Icon A → Icon B"]),
+    # an override inside came along under the new id
+    ({"fill": BLUE_HEX, "overrides": [override("I1:40;8:3;6:11", "fills")]},
+     {"which": "B", "fill": BLUE_HEX, "overrides": [override("I1:40;8:3;6:21", "fills")]},
+     [f"{INSIDE} > Icon A (I1:40;8:3): component Icon A → Icon B"]),
+    # it didn't come along
+    ({"fill": BLUE_HEX, "overrides": [override("I1:40;8:3;6:11", "fills")]}, {"which": "B"},
+     [f"{INSIDE} > Icon A (I1:40;8:3): component Icon A → Icon B",
+      f"{INSIDE} > Icon A > Label (I1:40;8:3;6:11): fill was {BLUE_HEX} (override gone with the swap)"]),
+    # made after the swap: told against the new component's own
+    ({}, {"which": "B", "fill": BLUE_HEX, "overrides": [override("I1:40;8:3;6:21", "fills")]},
+     [f"{INSIDE} > Icon A (I1:40;8:3): component Icon A → Icon B",
+      f"{INSIDE} > Icon B > Label (I1:40;8:3;6:21): fill #000000 → {BLUE_HEX}"]),
+    # a text property, or text typed into the nested button
+    ({}, {"text": "Pay", "overrides": [override("I1:40;8:2", "componentProperties")]},
+     [f'{INSIDE} > Button (I1:40;8:2): Text "Buy" → "Pay"']),
+    ({"text": "Pay", "overrides": [override("I1:40;8:2", "componentProperties")]},
+     {"text": "Go", "overrides": [override("I1:40;8:2", "componentProperties")]},
+     [f'{INSIDE} > Button (I1:40;8:2): Text "Pay" → "Go"']),
+    ({"text": "Pay", "overrides": [override("I1:40;8:2", "componentProperties")]}, {},
+     [f'{INSIDE} > Button (I1:40;8:2): Text "Pay" → "Buy"']),
+    ({}, {"star": False, "overrides": [override("I1:40;8:2", "componentProperties")]},
+     [f"{INSIDE} > Button (I1:40;8:2): Star true → false"]),
+    # hidden, or its opacity, comes with the overrides; a property with it shares the line
+    ({}, {"nested": {"visible": False}, "overrides": [override("I1:40;8:2", "visible")]},
+     [f"{INSIDE} > Button (I1:40;8:2): hidden"]),
+    ({}, {"size": "L", "nested": {"opacity": 0.5}, "overrides": [override("I1:40;8:2", "opacity")]},
+     [f'{INSIDE} > Button (I1:40;8:2): Size "M" → "L", opacity 100% → 50%']),
+    # an icon inside the button: what the new size brings isn't told, what is set on top is
+    ({"inner": "A"}, {"inner": "A", "size": "L"}, [f'{INSIDE} > Button (I1:40;8:2): Size "M" → "L"']),
+    # another card component: its nested layers came with it
+    ({}, {"main": "8:4", "size": "L"}, [f"{INSIDE} (1:40): component Card → Card compact"]),
+    ({}, {"main": "8:4", "size": "L", "text": "Pay"},
+     [f"{INSIDE} (1:40): component Card → Card compact", f'{INSIDE} > Button (I1:40;8:5): Text "Buy" → "Pay"']),
+])
+def test_diff_tells_what_happened_to_a_nested_instance(before, after, expected):
+    assert told(card(**before), card(**after)) == expected
+
+
+@needs_node
+def test_the_script_records_every_nested_instance():
+    spec = card(inner="A", nested={"visible": False})
+    spec["skip"] = True  # a script before left the hidden layers of instances off
+    value, _ = read(spec)
+    nested = value["results"][0]["tree"]["kids"][0]["inst"]["nested"]
+    assert sorted(nested) == ["I1:40;8:2", "I1:40;8:2;7:12", "I1:40;8:3"]
+    deep = nested["I1:40;8:2;7:12"]
+    assert deep["path"] == ["Button", "Icon A"] and deep["up"] == "I1:40;8:2"
+    assert deep["main"] == {"id": "6:1", "name": "Icon A"}
+    assert nested["I1:40;8:2"]["set"] == {"id": "7:0", "name": "Button"} and "up" not in nested["I1:40;8:2"]
+    assert nested["I1:40;8:3"]["ref"] == "Icon#9:1"
+    # the plugin's switch is left as it was
+    code = snapshots.read_code(["1:10"])
+    out = subprocess.run(["node", "-e", STUB, code, json.dumps(spec)], capture_output=True, text=True,
+                         encoding="utf-8", timeout=30)
+    assert json.loads(out.stdout)["skip"] is True
+
+
+@needs_node
+def test_nested_instances_count_to_the_layer_limit():
+    # a frame, an instance in it and three instances inside that one
+    assert "over" not in read(card(inner="A"), max_layers=5)[0]["results"][0]
+    assert read(card(inner="A"), max_layers=4)[0]["results"][0]["over"] is True
+
+
+@needs_node
+def test_the_script_names_the_nested_instance_above_an_override():
+    spec = card(overrides=[override("I1:40;8:3;6:11", "fills"), override("I1:40;8:2", "opacity")])
+    over = read(spec)[0]["results"][0]["tree"]["kids"][0]["inst"]["over"]
+    assert over["I1:40;8:3;6:11"]["up"] == "I1:40;8:3" and "up" not in over["I1:40;8:2"]
+    assert over["I1:40;8:3;6:11"]["base"]["id"] == "6:11"
+
+
+def test_two_nested_instances_of_one_name_are_each_told_against_their_own():
+    def icon_of(which):
+        return {"path": ["Icon"], "main": {"id": which, "name": which}, "props": {}}
+
+    def a_card(main, left, right, first):
+        return node("1:9", "Card", "INSTANCE", inst={
+            "main": {"id": main, "name": main}, "props": {}, "ownNested": [icon_of("A"), icon_of("B")],
+            "nested": {f"I1:9;{first}": icon_of(left), f"I1:9;{first + 1}": icon_of(right)}})
+
+    def lines(after):
+        return [snapshots.entry_line(e) for e in snapshots.compare(a_card("5:1", "C", "C", 1), after)]
+
+    assert lines(a_card("5:2", "A", "B", 3))[1:] == []  # both came with the card's new component
+    assert lines(a_card("5:2", "B", "B", 3))[1:] == ["Card > Icon (I1:9;3): component C → B"]
 
 
 # ─── the files ───────────────────────────────────────────────────────────

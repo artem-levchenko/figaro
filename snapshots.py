@@ -176,19 +176,13 @@ const textOf = async (n) => {
   return o;
 };
 
-const owns = new Map();  // a main component's id -> the component's own values, its insides aside
-const instanceOf = async (n) => {
+// What an instance is: its main component, that one's set and its properties.
+const componentOf = async (n) => {
   const o = {};
   let main = null;
   try { main = await n.getMainComponentAsync(); } catch (e) { h.ck(); }
   if (main) {
     o.main = { id: main.id, name: main.name };
-    if (job.own) {
-      try {
-        if (!owns.has(main.id)) owns.set(main.id, await state(main));
-        o.own = owns.get(main.id);
-      } catch (e) { h.ck(); }
-    }
     const set = main.parent && main.parent.type === "COMPONENT_SET" ? main.parent : null;
     if (set) o.set = { id: set.id, name: set.name };
   }
@@ -205,6 +199,68 @@ const instanceOf = async (n) => {
     const v = p.boundVariables && (await alias(p.boundVariables.value));
     if (v) x.var = v;
     o.props[k] = x;
+  }
+  return { o, main };
+};
+
+// Every instance inside a layer, the hidden ones too: a script before may have left them off.
+const found = new Map();
+const instancesIn = (n) => {
+  if (!found.has(n.id)) {
+    const was = figma.skipInvisibleInstanceChildren;
+    figma.skipInvisibleInstanceChildren = false;
+    try {
+      found.set(n.id, safe(() => n.findAllWithCriteria({ types: ["INSTANCE"] })) || []);
+    } finally {
+      figma.skipInvisibleInstanceChildren = was;
+    }
+  }
+  return found.get(n.id);
+};
+// Figma lists no swap or variant switch of a nested instance in `overrides`, so what each one
+// is gets recorded, by id. `path`: the names below `root`; `up`: the nested instance it is in;
+// `ref`: the property of the instance around it that swaps it.
+const nestedOf = async (root, own) => {
+  const got = {};
+  for (const c of instancesIn(root)) {
+    check();
+    const path = [];
+    let up = null;
+    for (let p = c; p && p.id !== root.id; p = p.parent) {
+      path.unshift(p.name);
+      if (!up && p !== c && p.type === "INSTANCE") up = p.id;
+    }
+    const { o, main } = await componentOf(c);
+    const x = Object.assign({ path }, o);
+    if (up) x.up = up;
+    const ref = safe(() => c.componentPropertyReferences.mainComponent);
+    if (ref) x.ref = ref;
+    if (own && main) {
+      const inside = await nestedIn(main);
+      if (inside) x.own = inside;
+    }
+    got[c.id] = x;
+  }
+  return Object.keys(got).length ? got : undefined;
+};
+const nestedIns = new Map();  // a main component's id -> the instances it has inside
+const nestedIn = async (main) => {
+  if (!nestedIns.has(main.id)) {
+    let got;
+    try { got = await nestedOf(main, false); } catch (e) { if (e === LATE) throw e; h.ck(); }
+    nestedIns.set(main.id, got && Object.values(got));
+  }
+  return nestedIns.get(main.id);
+};
+
+const owns = new Map();  // a main component's id -> the component's own values, its insides aside
+const instanceOf = async (n) => {
+  const { o, main } = await componentOf(n);
+  if (main && job.own) {
+    try {
+      if (!owns.has(main.id)) owns.set(main.id, await state(main));
+      o.own = owns.get(main.id);
+    } catch (e) { h.ck(); }
   }
   return o;
 };
@@ -278,15 +334,6 @@ const baseId = (id) => {
   const parts = id.slice(1).split(";");
   return parts.length < 2 ? null : parts.length === 2 ? parts[1] : "I" + parts.slice(1).join(";");
 };
-const mainIds = new Map();  // a nested instance's id -> its main component's
-const mainId = async (i) => {
-  if (!mainIds.has(i.id)) {
-    let main = null;
-    try { main = await i.getMainComponentAsync(); } catch (e) { h.ck(); }
-    mainIds.set(i.id, main ? main.id : null);
-  }
-  return mainIds.get(i.id);
-};
 const overridesOf = async (n) => {
   const got = {};
   for (const ov of safe(() => n.overrides) || []) {
@@ -296,16 +343,16 @@ const overridesOf = async (n) => {
     if (!layer) continue;
     const path = [];
     for (let p = layer; p && p.id !== n.id; p = p.parent) path.unshift(p.name);
-    const base = baseId(ov.id) && safe(() => figma.getNodeById(baseId(ov.id)));
-    const x = { path, fields: ov.overriddenFields, state: await state(layer) };
-    // the components of the instances between: another one there means other layers, with other ids
-    const mains = [];
-    let depth = path.length;
-    for (let p = layer.parent; p && p.id !== n.id; p = p.parent) {
-      depth--;
-      if (p.type === "INSTANCE") mains.unshift([depth, await mainId(p)]);
+    let up = null;  // the nearest nested instance above it
+    for (let p = layer.parent; p && !up && p.id !== n.id; p = p.parent) if (p.type === "INSTANCE") up = p.id;
+    // the component's own layer; after a swap in between, the one of the component it has now
+    let base = baseId(ov.id) && safe(() => figma.getNodeById(baseId(ov.id)));
+    if (!base && up && ov.id.startsWith(up + ";")) {
+      const rest = ov.id.slice(up.length + 1);
+      base = safe(() => figma.getNodeById(rest.includes(";") ? "I" + rest : rest));
     }
-    if (mains.length) x.mains = mains;
+    const x = { path, fields: ov.overriddenFields, state: await state(layer) };
+    if (up) x.up = up;
     if (base) x.base = await state(base);
     got[ov.id] = x;
   }
@@ -318,19 +365,28 @@ const walk = async (n) => {
   if (n.type === "INSTANCE") {
     const over = await overridesOf(n);
     if (over) o.inst.over = over;
+    const nested = await nestedOf(n, job.own);
+    if (nested) o.inst.nested = nested;
+    if (job.own && safe(() => instancesIn(n).length)) {
+      const main = o.inst.main && safe(() => figma.getNodeById(o.inst.main.id));
+      const inside = main && (await nestedIn(main));
+      if (inside) o.inst.ownNested = inside;
+    }
   } else if ("children" in n) {
     o.kids = [];
     for (const c of n.children) o.kids.push(await walk(c));
   }
   return o;
 };
-const size = (n, max) => {
+// `deep`: with the instances inside an instance, which are read one by one.
+const size = (n, max, deep) => {
   let total = 0;
   const stack = [n];
   while (stack.length && total <= max) {
     check();
     const c = stack.pop();
     total++;
+    if (deep && c.type === "INSTANCE") total += instancesIn(c).length;
     for (const k of inside(c)) stack.push(k);
   }
   return total;
@@ -390,7 +446,7 @@ const failed = (n, e) => {
 };
 for (const [i, n] of kept.entries()) {
   try {
-    const layers = size(n, job.max);
+    const layers = size(n, job.max, true);
     if (layers > job.max) results[i] = { id: n.id, name: n.name, type: n.type, over: true };
     else sized.push([layers, i, n]);
   } catch (e) { results[i] = failed(n, e); }
@@ -1201,6 +1257,9 @@ _FIELD_GROUPS = {
 }
 
 
+_RECORDED = ("componentProperties", "mainComponent")  # what a nested instance's record holds
+
+
 def _groups(layer, fields):
     """The groups of properties `fields` override in `layer`; None for all of them."""
     if "boundVariables" in fields:
@@ -1213,62 +1272,156 @@ def _groups(layer, fields):
     return got
 
 
-def _under_a_swap(x, entries):
-    """Whether an instance above this override's layer, inside the outer one, has another
-    component by `entries`, the overrides now."""
-    for depth, main in x.get("mains") or []:
-        for y in entries:
-            now = ((y["state"].get("inst") or {}).get("main") or {}).get("id")
-            if y["path"] == x["path"][:depth] and now and now != main:
-                return True
-    return False
+def _main(record):
+    return (record.get("main") or {}).get("id")
 
 
-def _override_entries(a, b, path):
-    """The layers inside an instance whose overrides differ, as entries under `path`."""
-    old = dict((a.get("inst") or {}).get("over") or {})
-    new = dict((b.get("inst") or {}).get("over") or {})
-    now = list(new.values())
-    swapped = _swapped(a, b)
-    pairs = [(i, old.pop(i), new.pop(i)) for i in list(new) if i in old]
+def _below(records, x):
+    """The names of `x` (a nested instance or an override) below the nested instance it is in."""
+    above = (records.get(x.get("up")) or {}).get("path") or []
+    return tuple(x["path"][len(above):])
+
+
+def _above(records, up):
+    """The nested instances around a layer, the nearest first."""
+    while up in records:
+        yield up
+        up = records[up].get("up")
+
+
+def _nested_pairs(a, b):
+    """The instances inside an instance, then and now: {id now: id then}, and the ids now that are
+    swapped or inside a swapped one. Behind a swap, ids are others: those pair by their names."""
+    old = (a.get("inst") or {}).get("nested") or {}
+    new = (b.get("inst") or {}).get("nested") or {}
+    outer = _swapped(a, b)
+    left = {}
+    for i, o in old.items():
+        if i not in new:
+            left.setdefault((o.get("up"), _below(old, o)), []).append(i)
+    pairs, swapped = {}, set()
+    for i, n in sorted(new.items(), key=lambda kv: len(kv[1]["path"])):  # the outer ones first
+        up = n.get("up")
+        behind = outer or up in swapped
+        j = i if i in old else None
+        if j is None and behind and (not up or up in pairs):
+            match = left.get((pairs.get(up), _below(new, n)))
+            j = match.pop(0) if match else None
+        if j is not None:
+            pairs[i] = j
+        if behind or (j is not None and _main(old[j]) != _main(n)):
+            swapped.add(i)
+    return pairs, swapped
+
+
+def _nested_lines(a, b, pairs):
+    """{id now: (names, changes)} of the nested instances that were swapped or had a property set."""
+    ia, ib = a.get("inst") or {}, b.get("inst") or {}
+    old, new = ia.get("nested") or {}, ib.get("nested") or {}
+    out = {}
+    for i, n in new.items():
+        if i not in pairs:
+            continue
+        o = old[pairs[i]]
+        changes = instance_changes(o, n)
+        if not changes:
+            continue
+        # what a swapped instance around it brought by itself: nobody changed it
+        around = [(j, new[j]["path"], new[j].get("own")) for j in _above(new, n.get("up"))
+                  if j in pairs and _main(old[pairs[j]]) != _main(new[j])]
+        if _swapped(a, b):
+            around.append((None, [], ib.get("ownNested")))
+        for top, path, own in around:
+            # its twin in that component: the same names below, the same one of those in order
+            alike = [j for j, m in new.items() if m["path"] == n["path"] and (not top or top in _above(new, j))]
+            twins = [x for x in own or [] if x["path"] == n["path"][len(path):]]
+            if alike.index(i) < len(twins):
+                differ = {c["prop"] for c in instance_changes(twins[alike.index(i)], n)}
+                changes = [c for c in changes if c["prop"] in differ or (differ and c["prop"] == "component")]
+        # swapped by a property of the instance around it: that one's line says so
+        ref = n.get("ref")
+        if ref and _main(o) != _main(n):
+            was = ((old.get(o.get("up")) or ia).get("props") or {}).get(ref)
+            now = ((new.get(n.get("up")) or ib).get("props") or {}).get(ref)
+            if was and now and was.get("id") != now.get("id"):
+                changes = []
+        if changes:  # under the name it had: a swap renames the layer after its component
+            out[i] = ((o if _main(o) != _main(n) else n)["path"], changes)
+    return out
+
+
+def _instance_entries(a, b, path):
+    """The layers inside an instance that differ, as entries under `path`: the nested instances
+    that were swapped or had a property set, and the overrides."""
+    ia, ib = a.get("inst") or {}, b.get("inst") or {}
+    olds, news = ia.get("nested") or {}, ib.get("nested") or {}
+    pairs, swapped = _nested_pairs(a, b)
+    outer = _swapped(a, b)
+    old, new = dict(ia.get("over") or {}), dict(ib.get("over") or {})
+    matched = [(i, old.pop(i), new.pop(i)) for i in list(new) if i in old]
     # Another component gives the same layers other ids: only then they pair up by their names.
     names = {}
     for i, o in old.items():
-        names.setdefault(tuple(o["path"]), []).append(i)
+        names.setdefault((o.get("up"), _below(olds, o)), []).append(i)
     for i in list(new):
-        same_names = names.get(tuple(new[i]["path"])) or []
-        match = next((j for j in same_names if swapped or old[j].get("mains") != new[i].get("mains")), None)
-        if match:
-            same_names.remove(match)
-            pairs.append((i, old.pop(match), new.pop(i)))
-    pairs += [(i, None, n) for i, n in new.items()] + [(i, o, None) for i, o in old.items()]
-    out = []
-    for nid, x, y in pairs:
+        up = new[i].get("up")
+        if (outer or up in swapped) and (not up or up in pairs):
+            match = names.get((pairs.get(up), _below(news, new[i])))
+            if match:
+                j = match.pop(0)
+                matched.append((i, old.pop(j), new.pop(i)))
+    matched += [(i, None, n) for i, n in new.items()] + [(i, o, None) for i, o in old.items()]
+    # the nested instances that are behind a swap, by their ids then
+    gone = {pairs[i] for i in swapped if i in pairs}
+    for i, o in sorted(olds.items(), key=lambda kv: len(kv[1]["path"])):
+        if o.get("up") in gone:
+            gone.add(i)
+
+    entries = {}
+
+    def entry(nid, name, kind, below, changes):
+        if nid in entries:
+            entries[nid]["changes"] += changes
+        else:
+            entries[nid] = {"id": nid, "name": name, "type": kind, "path": path + list(below),
+                            "status": "changed", "changes": list(changes)}
+
+    for nid, (below, changes) in _nested_lines(a, b, pairs).items():
+        entry(nid, below[-1], "INSTANCE", below, changes)
+    for nid, x, y in matched:
         layer = (y or x)["state"]
-        groups = _groups(layer, list((x or {}).get("fields") or []) + list((y or {}).get("fields") or []))
+        fields = list((x or {}).get("fields") or []) + list((y or {}).get("fields") or [])
+        groups = _groups(layer, fields)
+        if nid in news or nid in olds:  # its component and properties are told from the record
+            groups = (set(_FIELD_GROUPS.values()) if groups is None else groups) - {"inst"}
+            x, y = (v and dict(v, fields=[f for f in v.get("fields") or [] if f not in _RECORDED]) for v in (x, y))
         if x and y:
+            behind = outer or y.get("up") in swapped
             changes = node_changes(x["state"], y["state"], pos=False, only=groups)
-            if (swapped or x.get("mains") != y.get("mains")) and y.get("base"):
+            own = (y["state"].get("inst") or {}).get("own")
+            if behind and y.get("base"):
                 changes = _beyond(changes, y["base"], y["state"], only=groups)
+            elif nid in swapped and own:  # itself swapped: its new component's own came with it
+                changes = _beyond(changes, own, y["state"], only=groups)
         elif y:  # overridden since: what it replaced is the component's own layer
             changes = node_changes(y["base"], y["state"], pos=False, only=groups) if y.get("base") else []
-            if not y.get("base"):
-                fields = ", ".join(y.get("fields") or [])
-                changes = [change("override", None, fields, f"now overrides {fields}")]
+            if not y.get("base") and y.get("fields"):
+                said = ", ".join(y["fields"])
+                changes = [change("override", None, said, f"now overrides {said}")]
         else:
             changes = node_changes(x["state"], x["base"], pos=False, only=groups) if x.get("base") else []
-            if swapped or _under_a_swap(x, now):  # it shows the new component's, which wasn't read
+            said = ", ".join(x.get("fields") or [])
+            if outer or nid in gone or x.get("up") in gone:  # it shows the new component's, which wasn't read
                 changes = [dict(c, to=None, text=f"{c['prop']} was "
                                 f"{quote(c['from']) if c['prop'] == 'text' else c['from']} "
                                 "(override gone with the swap)") for c in changes]
             else:
                 changes = [dict(c, text=c["text"] + " (override reset)") for c in changes]
-            changes = (changes if x.get("base") else [change("override", ", ".join(x.get("fields") or []), None,
-                                    "override reset (" + ", ".join(x.get("fields") or []) + ")")])
+            if not x.get("base") and said:
+                changes = [change("override", said, None, f"override reset ({said})")]
         if changes:
-            out.append({"id": nid, "name": layer.get("name"), "type": layer.get("type"),
-                        "path": path + (y or x)["path"], "status": "changed", "changes": changes})
-    return out
+            entry(nid, layer.get("name"), layer.get("type"), (y or x)["path"], changes)
+    return list(entries.values())
 
 
 # ─── a tree ───────────────────────────────────────────────────────────────
@@ -1396,7 +1549,7 @@ def compare(before, after, moved_from=None, moved_to=None):
         changes += node_changes(a, node, pos=pos, size=size)
         if changes:
             out.append(entry(nid, node, path, "changed", changes))
-        out.extend(_override_entries(a, node, path))
+        out.extend(_instance_entries(a, node, path))
     for nid, (node, parent, path) in old.items():
         if nid not in new and (parent is None or parent in new):
             out.append(entry(nid, node, path, "removed", inside=inside(node, new)))
