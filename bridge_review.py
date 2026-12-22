@@ -2,7 +2,7 @@
 
 It is the last row of every file's Agents in the window. When an agent runs
 `figaro done`, the bridge checks the layers that agent changed since its last
-check (and, when a change report was cut, what is on the pages it made) with
+check (and what is on the pages it made, where the reports may not name it) with
 `h.audit` (a read-only script in the file's queue, no agent's work) and shows the
 notes to the designer, not to the agent. The designer ticks the notes the agent
 should fix and sends them; the agent waits for that answer with
@@ -87,7 +87,8 @@ LOCKS: dict = {}     # doc key -> a check at a time per file
 MARKED: dict = {}    # file key (else doc key) -> {rule: {layer id: None}}: on purpose, not raised again
 
 # What TRACK keeps per id: a layer, a page the agent made, or such a page of which the reports may
-# not name everything, so its top-level layers are checked too.
+# not name everything, so its top-level layers are checked too (as they are on a made page on which
+# no tracked layer lies).
 PLAIN, MADE, WHOLE = 0, 1, 2
 
 
@@ -184,17 +185,22 @@ def track(doc, agent, changes):
     """A script of `agent` changed layers: remember them for the next check, and which of
     them are pages it made. A page only renamed or recoloured is a `~` item and no more. A
     report that was cut doesn't name all its script changed, so it makes every page the agent
-    has made so far a WHOLE one, as the script may have built on any of them."""
+    has made so far a WHOLE one, as the script may have built on any of them. A page made by a
+    script whose report has no made layer is WHOLE at once: a copy is reported alone."""
     if not isinstance(changes, dict):
         return
-    ids = {}
-    for t in changes.get("top") or []:  # only made layers are listed there
+    ids, layers = {}, False  # layers: the report has a made one
+    for t in changes.get("top") or []:  # only made layers and pages are listed there
         if isinstance(t, dict) and isinstance(t.get("id"), str):
             ids[t["id"]] = MADE if t.get("type") == "PAGE" else PLAIN
+            layers = layers or t.get("type") != "PAGE"
     for i in changes.get("items") or []:
         if (isinstance(i, dict) and i.get("op") in ("+", "~") and isinstance(i.get("id"), str)
                 and i.get("type") not in ("STYLE", "DOCUMENT")):
             ids.setdefault(i["id"], MADE if i["op"] == "+" and i.get("type") == "PAGE" else PLAIN)
+            layers = layers or (i["op"] == "+" and i.get("type") != "PAGE")
+    if not layers:
+        ids = {i: WHOLE if kind == MADE else kind for i, kind in ids.items()}
     cut = bool(changes.get("more") or changes.get("topMore"))  # items or top-most layers left out
     if not ids and not cut:
         return
@@ -251,23 +257,24 @@ def _recent(doc, event):
 
 # ─── the check ────────────────────────────────────────────────────────────
 
-def _script(ids, pages=()):
-    """The check of the layers `ids`; of the `pages` among them the top-level layers are
-    checked too."""
+def _script(ids, pages=None):
+    """The check of the layers `ids`; `pages`, {id: check it whole}, are those among them that
+    the agent made."""
     return _SCRIPT.replace("__IDS__", json.dumps(list(ids))) \
-                  .replace("__PAGES__", json.dumps(list(pages))) \
+                  .replace("__PAGES__", json.dumps(pages or {})) \
                   .replace("__MS__", str(CHECK_MS)).replace("__ROOTS__", str(ROOTS_MAX))
 
 
 # The top-most changed layers that still exist, audited; each note carries the
 # first layers it names, with their names and types. A page is no layer and hides
-# none; of one in `pages` the top-level layers are checked as well, after those
-# the reports named. One that can't be read fails the check: it is not gone.
+# none. Of a made page the top-level layers are checked as well, after those the
+# reports named, when it is to be checked whole or none of them lies on it (it was
+# copied). One that can't be read fails the check: it is not gone.
 _SCRIPT = """
 const ids = __IDS__;
 const tracked = new Set(ids);
-const pages = new Set(__PAGES__);
-const nodes = new Map();
+const pages = __PAGES__;
+const nodes = new Map(), made = [];
 for (const id of ids) {
   h.ck();
   let n = null;
@@ -277,13 +284,19 @@ for (const id of ids) {
   } catch (e) { n = null; }
   if (!n) continue;
   if (n.type !== "PAGE") nodes.set(n.id, n);
-  else if (pages.has(id)) {
-    try {
-      if (typeof n.loadAsync === "function") await n.loadAsync();
-      for (const k of n.children) nodes.set(k.id, k);
-    } catch (e) {
-      throw new Error("couldn't read a page you made: " + ((e && e.message) || e));
-    }
+  else if (id in pages) made.push(n);
+}
+const under = new Set();  // what the reports' layers lie in
+for (const n of nodes.values()) {
+  try { for (let p = n.parent; p; p = p.parent) under.add(p.id); } catch (e) { /* gone */ }
+}
+for (const page of made) {
+  if (!pages[page.id] && under.has(page.id)) continue;
+  try {
+    if (typeof page.loadAsync === "function") await page.loadAsync();
+    for (const k of page.children) nodes.set(k.id, k);
+  } catch (e) {
+    throw new Error("couldn't read a page you made: " + ((e && e.message) || e));
   }
 }
 const named = new Set();  // the top-most layers that are, or hold, one the reports named
@@ -492,7 +505,7 @@ async def _check(request, conn_id, doc, ids):
         ws = (bridge.PLUGINS.get(conn_id) or {}).get("ws")
         if ws is None:
             return web.json_response({"ok": False, "error": "the file's window closed"})
-        pages = [i for i, kind in ids.items() if kind == WHOLE]
+        pages = {i: kind == WHOLE for i, kind in ids.items() if kind}
         return await bridge._dispatch(
             ws, conn_id, _script(ids, pages), CHECK_TIMEOUT, False, meta=meta,
             board=False, fields={"readOnly": True, "quick": True, "agent": AGENT})

@@ -769,6 +769,7 @@ def report(*items, **left_out):
 
 NEW_PAGE = report(("9:1", "+", "PAGE"), ("9:2", "+", "FRAME"), ("9:3", "+", "TEXT"))
 PAGE_CUT = report(("9:1", "+", "PAGE"), more=40)  # what was built on the page did not fit
+PAGE_ALONE = report(("9:1", "+", "PAGE"))         # a copied page: nothing on it is named
 RENAMED = report(("9:1", "~", "PAGE"))
 
 
@@ -802,9 +803,27 @@ def test_the_layers_on_a_page_the_agent_made_are_checked(tmp_path):
 
 def test_a_made_page_of_a_cut_report_has_its_top_level_layers_checked(tmp_path):
     pages = [page("9:1", frame("9:2", text("9:3")), frame("9:4", text("9:5", missing=True)))]
-    review, notes, _ = checked(tmp_path, pages, PAGE_CUT)
+    cut = report(("9:1", "+", "PAGE"), ("9:2", "+", "FRAME"), more=40)
+    review, notes, _ = checked(tmp_path, pages, cut)
     assert (review["state"], review["layers"]) == ("notes", 2)
     assert found_on(notes) == {"missing-font": ["9:5"]}
+
+
+@pytest.mark.parametrize("reports", [
+    [PAGE_ALONE],
+    [PAGE_ALONE, report(("9:3", "~", "TEXT"))],
+    [report(("9:1", "+", "PAGE"), ("9:3", "~", "TEXT"))],
+], ids=["copy", "then-texts", "with-texts"])
+def test_a_copied_page_is_checked_whole(tmp_path, reports):
+    pages = [page("9:1", frame("9:2", text("9:3")), frame("9:4", text("9:5", missing=True)))]
+    _, notes, _ = checked(tmp_path, pages, *reports)
+    assert found_on(notes) == {"missing-font": ["9:5"]}
+
+
+def test_a_page_copied_by_a_script_that_made_layers_elsewhere_is_checked_whole(tmp_path):
+    pages = [page("1:0", frame("1:2")), page("9:1", frame("9:2", text("9:3", missing=True)))]
+    review, notes, _ = checked(tmp_path, pages, report(("9:1", "+", "PAGE"), ("1:2", "+", "FRAME")))
+    assert review["layers"] == 2 and found_on(notes) == {"missing-font": ["9:3"]}
 
 
 def test_a_made_page_that_only_top_names_is_a_made_page(tmp_path):

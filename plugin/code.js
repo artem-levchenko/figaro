@@ -2177,12 +2177,15 @@ const TOP_MAX = 5;
 function topCreated(run) {
   const list = [];
   let more = 0;
-  for (const id of run.created) {
+  // Made pages come first and are never cut: a report may name a page nowhere else (the Reviewer reads it).
+  const isPage = (id) => { try { return run.createdNodes.get(id).type === "PAGE"; } catch (e) { return false; } };
+  const created = Array.from(run.created);
+  for (const id of created.filter(isPage).concat(created.filter((id) => !isPage(id)))) {
     const node = run.createdNodes.get(id);
     let parent = null;
     try { parent = node ? node.parent : null; } catch (e) { parent = null; }
     if (parent && run.created.has(parent.id)) continue;
-    if (list.length >= TOP_MAX) { more++; continue; }
+    if (list.length >= TOP_MAX && !isPage(id)) { more++; continue; }
     let name, type;
     try { name = node ? node.name : undefined; type = node ? node.type : undefined; } catch (e) { /* gone */ }
     list.push({ id, name, type });

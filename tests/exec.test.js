@@ -11,7 +11,7 @@ const path = require("path");
 const src = fs.readFileSync(path.join(__dirname, "..", "plugin", "code.js"), "utf8");
 const html = fs.readFileSync(path.join(__dirname, "..", "plugin", "ui.html"), "utf8");
 
-// "+5:1 Box" creates, "-5:1" deletes, "~1:1 Card fills strokes" changes
+// "+5:1 Box" creates ("+8:1 Home @PAGE": a page), "-5:1" deletes, "~1:1 Card fills strokes" changes
 // properties ("~1:1 Card y=10" sets a value the layer then has), "s9 Brand"
 // creates a style.
 function parse(spec, origin) {
@@ -22,6 +22,8 @@ function parse(spec, origin) {
   // "+5:2 Label ^5:1": made inside 5:1
   const up = props.find((p) => p[0] === "^");
   if (up) node.parent = { id: up.slice(1) };
+  const kind = props.find((p) => p[0] === "@");
+  if (kind) node.type = kind.slice(1);
   if (op === "+") return { origin, type: "CREATE", id, node };
   if (op === "-") return { origin, type: "DELETE", id, node };
   if (op === "~") {
@@ -933,6 +935,23 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
       r.changes.top.map((t) => t.id + " " + t.name), ["5:1 Set", "6:1 Note"]);
     const many = await exec(env, "for (let i = 1; i <= 7; i++) figma.edit(\"+9:\" + i + \" Card\"); return 1;");
     check("…at most five of them", [many.changes.top.length, many.changes.topMore], [5, 2]);
+  }
+  {
+    // six frames of six layers on an old page, then a page with a frame: more than `items` and `top` list
+    const env = load();
+    const specs = [];
+    for (let f = 1; f <= 6; f++) {
+      specs.push("+7:" + f + " Card ^0:1");
+      for (let k = 1; k <= 6; k++) specs.push("+7:" + f + k + " Row ^7:" + f);
+    }
+    specs.push("+8:1 Mockups @PAGE ^0:0", "+8:2 Screen ^8:1");
+    const r = await exec(env, "figma.edit(..." + JSON.stringify(specs) + "); return 1;");
+    const c = r.changes;
+    check("a made page comes first in the new layers, past the cap that drops the rest",
+      [c.created, c.more, c.items.some((i) => i.id === "8:1"), c.top[0].id + " " + c.top[0].type, c.top.length, c.topMore],
+      [44, 14, false, "8:1 PAGE", 5, 2]);
+    const pages = await exec(env, "for (let i = 1; i <= 7; i++) figma.edit(\"+6:\" + i + \" Page @PAGE ^0:0\"); return 1;");
+    check("…and no made page is cut", [pages.changes.top.length, pages.changes.topMore], [7, undefined]);
   }
 
   // ─── Figma's own undo steps inside a script ─────────────────────────────
