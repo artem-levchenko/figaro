@@ -529,7 +529,8 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
 - **The helpers that import by key fall back to the open page** (`importOrCopy`, `figaro icomp` too through
   `h.importComp`): only when the import hit its limit, a look through the page's layers (`COPY_LAYERS`,
   `COPY_MS`, ending before the script's deadline) for a component or a variable with that key, with a `⚠`
-  line. A key that got one gets it again in the same script without importing. Plain `figma.import…` throws.
+  line. The page is walked once a script (`walkPage`): what it found is kept by key, and a walk that ran out
+  of time isn't repeated. A key that got a copy gets it again without importing. Plain `figma.import…` throws.
 - **An import by key can hang in one file only, and one kind of it only.** Measured on 2026-12-22, two files
   open at once with the same library enabled: in one, `importComponentByKeyAsync` and
   `importComponentSetByKeyAsync` never answered and variables and styles did in ~260 ms; in the other none of
