@@ -14,6 +14,9 @@ from aiohttp.test_utils import TestClient
 # Bridges the tests start (some run the real start-bridge.sh) never ask GitHub
 # for releases.
 os.environ["FIGARO_NO_UPDATE_CHECK"] = "1"
+# start-bridge.sh runs the checkout's venv, else this, else whatever python3 is,
+# which may lack aiohttp: in a checkout with no venv it is the tests' own Python.
+os.environ.setdefault("FIGARO_PYTHON", sys.executable)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import bridge  # noqa: E402
 import bridge_board  # noqa: E402
@@ -46,10 +49,12 @@ def clean_state(tmp_path, tmp_path_factory, monkeypatch):
     # test client sends it, unless a test removes it (tests/test_token.py).
     monkeypatch.setattr(bridge, "TOKEN", TEST_TOKEN)
     # figaro.main() keeps its flags in the module: what a test ran with (-T, -A)
-    # must not reach the next one, which in a parallel run is not the same one.
-    for name in ("HOST", "PORT", "TARGET", "PARALLEL", "AGENT", "QUEUE_TIMEOUT", "READ_ONLY",
-                 "CHECKPOINT", "NOTICE_ALWAYS", "IMPORT_TIMEOUT"):
-        monkeypatch.setattr(figaro, name, getattr(figaro, name))
+    # must not reach the next one. Which one that is depends on the files run
+    # and, in a parallel run, on the worker.
+    for name, value in (("HOST", figaro.DEFAULT_HOST), ("PORT", figaro.DEFAULT_PORT), ("TARGET", None),
+                        ("PARALLEL", False), ("AGENT", None), ("QUEUE_TIMEOUT", None), ("READ_ONLY", False),
+                        ("CHECKPOINT", None), ("NOTICE_ALWAYS", False), ("IMPORT_TIMEOUT", None)):
+        monkeypatch.setattr(figaro, name, value)
     # The CLI's token file: never the real ~/.figaro.
     token_file = tmp_path_factory.mktemp("figaro-home") / "token"
     token_file.write_text(TEST_TOKEN)

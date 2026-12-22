@@ -1030,13 +1030,11 @@ def bridge_files(port, folder="/tmp"):
             pass  # Windows still holds the log of a bridge it is ending
 
 
-# start-bridge.sh runs the checkout's venv, else FIGARO_PYTHON, else whatever
-# python3 is, which may lack aiohttp: the real bridges below get this Python.
 @pytest.mark.skipif(sys.platform == "win32", reason="start-bridge.sh is for macOS / Linux")
 def test_status_starts_a_real_bridge_that_outlives_the_call():
     port = free_port()
     env = dict(os.environ, FIGARO_PORT=str(port), FIGARO_AUTOSTART="1",
-               FIGARO_PLUGIN_WAIT="0.3", FIGARO_IDLE_EXIT="120", FIGARO_PYTHON=sys.executable)
+               FIGARO_PLUGIN_WAIT="0.3", FIGARO_IDLE_EXIT="120")
     pidfile = Path(f"/tmp/figaro-bridge-{port}.pid")  # none under tmux
     try:
         r = subprocess.run([sys.executable, str(ROOT / "figaro.py"), "status"], env=env,
@@ -1080,7 +1078,7 @@ def test_a_bridge_in_tmux_gets_the_figaro_settings(tmp_path):
     fake.chmod(0o755)
     token = tmp_path / "elsewhere" / "token"
     port, session = free_port(), tmp_path / "tmux.pid"
-    env = dict(os.environ, FIGARO_PYTHON=sys.executable, PATH=f"{fake.parent}{os.pathsep}{os.environ['PATH']}",
+    env = dict(os.environ, PATH=f"{fake.parent}{os.pathsep}{os.environ['PATH']}",
                HOME=str(tmp_path / "home"), FIGARO_PORT=str(port),
                FIGARO_TOKEN_FILE=str(token), FIGARO_IDLE_EXIT="120",
                FAKE_TMUX_PID=str(session))
