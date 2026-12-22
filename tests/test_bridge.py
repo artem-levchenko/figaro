@@ -657,7 +657,7 @@ def test_two_documents_sharing_a_name_stay_ambiguous():
      "(--import-timeout)", "getMainComponentAsync()).createInstance()"),
     ("figma.importStyleByKeyAsync() did not answer in 3 s, the limit for library requests "
      "(--import-timeout), cut short as one like it had just not answered",
-     "Ask the designer to bring it to the front for a few seconds"),
+     "Ask the designer to bring Figma to the front with this file's tab open, for a few seconds"),
     ("figma.importStyleByKeyAsync() did not answer in 20 s, the limit for library requests (--import-timeout)",
      "Keep imports in a short script of their own"),
     ("aborted: figma.importStyleByKeyAsync() did not answer before --timeout ran out — the script was stopped",
@@ -694,7 +694,7 @@ def test_the_hint_of_a_library_call_names_the_tab(error, visible, cause):
     hint = bridge.find_hint(error, visible)
     assert cause in hint
     assert ("likely" in hint) is (visible is not False)
-    way = [hint.index(part) for part in (cause, "bring it to the front", "an instance on the page",
+    way = [hint.index(part) for part in (cause, "bring Figma to the front with this file's tab open", "an instance on the page",
                                          "nothing published in an enabled library")]
     assert way == sorted(way)
     assert "Assets" not in hint and "\0" not in hint

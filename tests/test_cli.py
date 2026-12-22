@@ -551,7 +551,10 @@ def test_doctor_says_that_a_hidden_tab_loads_nothing(monkeypatch, capsys):
     rc, out, _, calls = cli(monkeypatch, capsys, "doctor",
                             bridge_reply=doctor_with_library(ANSWERS, [tab_file("Draft", False)]))
     assert rc == 0  # never a failure of doctor
-    assert HIDDEN in out.splitlines() and out.count("library:") == 1
+    said = out.splitlines()
+    assert said[said.index(HIDDEN) + 1] == ("     → ask the designer to bring Figma to the front with this file's "
+                                            "tab open, for a few seconds")
+    assert out.count("library:") == 1
     assert not any("teamLibrary" in c["code"] for c in calls if c)
     assert 'editing "Draft"' in out  # the checks after it still run
 

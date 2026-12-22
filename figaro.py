@@ -849,6 +849,7 @@ def _library_probe(ok, visible):
     if visible is False:
         print("  !  library: this file's tab is hidden: imports by key of what Figma hasn't loaded yet wait "
               "until it is on the screen (then about 2 s)")
+        print("     → ask the designer to bring Figma to the front with this file's tab open, for a few seconds")
         return
     code = ("const t0 = Date.now();"
             "await figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync();"

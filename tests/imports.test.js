@@ -167,7 +167,10 @@ await one("Component"); await one("Component");`));
     check("…and so after one that hit the whole limit", long.value, ["0.4 s", "0.4 s", "0.4 s"]);
     const next = await env.exec(IN_TURN([comp, comp]));
     check("…in that script only", next.value, ["0.4 s", "0.1 s short"]);
-    check("the short limit is 5 s", /const IMPORT_SHORT_MS = (\d+);/.exec(src)[1], "5000");
+    const [limit, after] = ["IMPORT_LIMIT_MS", "IMPORT_SHORT_MS"]
+      .map((name) => Number(new RegExp("const " + name + " = (\\d+);").exec(src)[1]));
+    check("the short limit is 4 s: nine hung imports fit the default --timeout of 60 s",
+      [after, limit + 8 * after < 60000], [4000, true]);
   }
 
   // ─── h.importComp and figaro icomp: the component the page uses ──────────

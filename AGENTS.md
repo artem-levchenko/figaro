@@ -526,7 +526,7 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   helpers aren't covered. A library call (import by key, `figma.teamLibrary`) has its own, shorter limit:
   `--import-timeout`, `IMPORT_LIMIT_MS` = 20 s in `plugin/code.js` (30 s for `icomp`'s default, `figaro.py`).
   Without a given limit, after one call of a kind (component and set; style; variable; `teamLibrary`) hit
-  it, the script's next ones of that kind get `IMPORT_SHORT_MS` (5 s) until one answers; once a call given up
+  it, the script's next ones of that kind get `IMPORT_SHORT_MS` (4 s) until one answers; once a call given up
   on answers after all, the kind is slow, not hung, and nothing of it is cut short again in that script.
   `figma.teamLibrary` and import by key are the usual culprits.
 - **The helpers that import by key fall back to the open page** (`importOrCopy`, `figaro icomp` too through

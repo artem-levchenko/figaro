@@ -34,8 +34,8 @@ The references next to this file — read each one when you reach its step:
   Figaro there on purpose, with the ✕ on the file's island in the plugin's window: it closes only where no
   agent is at work, which is why `figaro done` matters.
 - Before a script that imports something new to the file, `figaro doctor -T "<link>"` tells if its tab is
-  hidden, where Figma loads nothing from a library: ask the user to show the tab first, and import everything
-  in one short script before the big edit.
+  hidden, where Figma loads nothing from a library: ask the user to bring Figma to the front with this file's
+  tab open, for a few seconds, and import everything then, in one short script before the big edit.
 - "This frame", "the selection" → `figaro sel -T …`; don't ask for ids.
 - The CLI starts the bridge by itself. Don't start it in background tasks, and don't stop it unless the user
   asks (then `bash start-bridge.sh --stop` in the Figaro folder).

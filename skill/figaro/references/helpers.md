@@ -14,7 +14,7 @@ A `figaro exec` script runs as the body of an async function with the parameters
   `figma.teamLibrary` — has a shorter limit, **`--import-timeout`** (20 s; `icomp`: 30 s): then it throws
   "did not answer in 20 s, the limit for library requests", which the script can catch to go on without
   the import (`try { … } catch (e) { … }`). After one, the next calls of its kind (components, styles,
-  variables, `teamLibrary`) get 5 s until one answers, and none is cut short again once a call that was given up
+  variables, `teamLibrary`) get 4 s until one answers, and none is cut short again once a call that was given up
   on answers after all; your `--import-timeout` holds for every call. When many calls that each answered used
   the time up, the error says "--timeout ran out while the script waited for figma.…()" (or "the loop on line N
   waited for Figma most of its time") and where the time went: `of the 181 s it ran, its calls to Figma took 178 s: figma.importComponentByKeyAsync() ×41, 150 s`.
@@ -265,9 +265,10 @@ const v = await figma.variables.importVariableByKeyAsync(VAR_KEY);
 
 Import by key takes only what is published in an enabled library. Figma loads from a library only while the
 file's tab is on the screen: on a hidden one, an import of what this session hasn't loaded waits, and the call
-fails at `--import-timeout` (20 s). `figaro doctor -T "<link>"` says if the tab is hidden: ask the user to show
-it before you import, and import everything in one short script before the big edit. Or take it from a layer
-on the page (`pitfalls.md`). A key Figma refuses throws a plain string, not an Error: in a `catch`, print
+fails at `--import-timeout` (20 s). `figaro doctor -T "<link>"` says if the tab is hidden. Before you import,
+ask the user to bring Figma to the front with this file's tab open, for a few seconds (the tab may be the
+chosen one while Figma lies behind other apps), and import everything then, in one short script before the
+big edit. Or take it from a layer on the page (`pitfalls.md`). A key Figma refuses throws a plain string, not an Error: in a `catch`, print
 `String(e)`.
 
 **The variables of the enabled libraries** (the collections list holds variables only; a library's

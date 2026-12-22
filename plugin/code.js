@@ -589,7 +589,7 @@ const GATES = new Map();  // exec id -> fail()
 // healthy imports of a few seconds each, would else all fail).
 const LIBRARY_CALL = /^(?:import\w*ByKeyAsync|variables\.importVariableByKeyAsync|teamLibrary\.\w+)$/;
 const IMPORT_LIMIT_MS = 20000;
-const IMPORT_SHORT_MS = 5000;  // 68 imports once took ~2.7 s each on average
+const IMPORT_SHORT_MS = 4000;  // over the ~2.7 s 68 imports once took each; nine hung ones fit --timeout 60
 // The library calls that share a fate: Figma can stop answering imports of
 // components and still answer those of variables and styles.
 function libraryKind(name) {
