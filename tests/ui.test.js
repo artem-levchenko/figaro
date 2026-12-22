@@ -1185,7 +1185,7 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
            /Figaro keeps it on this computer only\./.test(env.app())],
           [true, true, true]);
     check("…its help says where to make the token, with a link to Figma's",
-          [/In Figma: <b>Settings<\/b> → <b>Security<\/b> → <b>Generate new token<\/b>\. Allow comments \(read and write\), versions, published components and styles\./.test(env.app()),
+          [/In Figma: <b>Settings<\/b> → <b>Security<\/b> → <b>Generate new token<\/b>\. Tick file_comments:read and :write, file_versions:read, library_content:read, library_assets:read\. /.test(env.app()),
            /data-act="release" data-url="https:\/\/help\.figma\.com[^"]*"><span>Figma help<\/span>/.test(env.app())], [true, true]);
     check("empty: a figd_… field, Save disabled and no Add or Cancel",
           [field()[1], field()[2], /placeholder="figd_…"/.test(env.app()), save()[1], /Add|Cancel/.test(env.app().split("Figma token")[1].split("Figaro 1")[0])],

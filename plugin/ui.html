@@ -1662,7 +1662,7 @@ function tokenCard() {
   const checking = fg.check === "checking", failed = fg.check === "error";
   const can = conn === "ok" && !checking;
   const how = '<p class="help">In Figma: <b>Settings</b> → <b>Security</b> → <b>Generate new token</b>. '
-    + `Allow comments (read and write), versions, published components and styles. <button type="button" class="lnk" data-act="release" data-url="${TOKEN_HELP}"><span>Figma help</span>${ICON.out}</button></p>`;
+    + `Tick file_comments:read and :write, file_versions:read, library_content:read, library_assets:read. <button type="button" class="lnk" data-act="release" data-url="${TOKEN_HELP}"><span>Figma help</span>${ICON.out}</button></p>`;
   const why = failed ? `<p class="help err">${TOKEN_WHY[fg.why] || TOKEN_WHY.rejected}</p>`
     : refused ? `<p class="help err">Figma no longer accepts the saved token, ${esc(fg.token)}. Paste a new one, or remove it.</p>` : "";
   const drop = refused ? `<button type="button" class="go2" data-act="token-remove"${conn === "ok" ? "" : " disabled"}>Remove</button>` : "";
