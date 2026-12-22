@@ -26,8 +26,9 @@ file; the release notes say when it has to be imported again.
 ### Fixed
 
 - **The plugin starts again.** Figma refused to run the 1.17.0 plugin from its menu ("An error occurred while running
-  this plugin"), as its text had something that looks like an `import` expression. With 1.17.0 installed there is no
-  window with an Update button to press: run `git pull` in Figaro's folder, then start the plugin from the menu.
+  this plugin"), as its text had something that looks like an `import` expression. If the window is still open, press
+  Update. If the plugin doesn't start, run `git pull` in Figaro's folder (with WSL2, copy `plugin/` to Windows again),
+  then start it from the menu.
 
 ## [1.17.0] — 2026-12-22
 
