@@ -87,6 +87,8 @@ root.children = (spec.pages || []).map((p) => build(p, root));
 const styles = spec.styles || {}, variables = spec.variables || {}, collections = spec.collections || {};
 const own = (o) => Object.assign({ getPublishStatusAsync: () => { asked.push(o.name); return answer(o.status); } }, o);
 const local = spec.local || {};
+// Figma says hiddenFromPublishing of every copy from a library, a published one too
+const copy = (o) => (o ? Object.assign({}, o, o.remote && { hiddenFromPublishing: true }) : null);
 const figma = {
   skipInvisibleInstanceChildren: !!spec.skip,
   mixed: MIXED, fileKey: "KEY", root,
@@ -94,8 +96,8 @@ const figma = {
   getNodeById: (id) => (all[id] && !(figma.skipInvisibleInstanceChildren && all[id].unseen) ? all[id] : null),
   getStyleByIdAsync: async (id) => (styles[id] ? styles[id] : null),
   variables: {
-    getVariableByIdAsync: async (id) => variables[id] || null,
-    getVariableCollectionByIdAsync: async (id) => collections[id] || null,
+    getVariableByIdAsync: async (id) => copy(variables[id]),
+    getVariableCollectionByIdAsync: async (id) => copy(collections[id]),
     getLocalVariableCollectionsAsync: async () => (local.collections || []).map(own),
     getLocalVariablesAsync: async () => (local.variables || []).map(own),
   },
@@ -399,16 +401,16 @@ def test_problems_are_what_is_dead_or_foreign():
     _, problems, _ = built(design(), answers=known(gone=[("components", "toast1"), ("components", "vmed"),
                                                          ("styles", "sth1")]))
     kinds = [p["kind"] for p in problems]
-    assert kinds == ["deleted", "unpublished", "unpublished", "unpublished", "foreign", "hidden"]
-    said = [p["text"] for p in problems]
+    assert kinds == ["hidden", "deleted", "unpublished", "unpublished", "unpublished", "foreign"]
+    hidden, *said = [p["text"] for p in problems]
     assert said[0] == 'local component "Old header" was deleted (it is on no page) but is still used'
     assert said[1] == 'component "Button" (variant "Size=M") is published no more, or was never in a library REST can see'
     assert said[2] == 'component "Toast" is published no more, or was never in a library REST can see'
     assert said[3] == 'style "Heading/H1" is published no more, or was never in a library REST can see'
     assert said[4] == '1 variable of collection "Legacy" (old/bg): in no enabled library'
-    assert said[5] == ('1 variable of collection "_internal" (inner): may be a hidden collection of an '
-                       'enabled library')
-    foreign = problems[4]
+    assert hidden == ('maybe hidden collections of an enabled library: 1 collection with 1 variable on 1 layer '
+                      '("_internal")')
+    foreign = problems[5]
     assert foreign["count"] == 3 and len(foreign["layers"]) == 3
 
 
@@ -417,8 +419,9 @@ def test_a_hidden_component_that_figma_has_not_is_not_called_dead():
     spec = design()
     spec["library"][3]["name"] = "_Toast base"
     _, problems, _ = built(spec, answers=known(gone=[("components", "toast1")]))
-    [hidden] = [p for p in problems if p["kind"] == "hidden" and p["name"] == "_Toast base"]
-    assert "may be a hidden component" in hidden["text"]
+    [hidden] = [p for p in problems if p["kind"] == "hidden" and p["names"] == ["_Toast base"]]
+    assert hidden["text"] == 'not published, maybe hidden parts of a library: 1 component on 1 layer ("_Toast base")'
+    assert not any(p["kind"] == "unpublished" and "_Toast" in p["text"] for p in problems)
 
 
 @needs_node
@@ -714,7 +717,8 @@ def test_json_and_a_layer_and_nothing_wrong(monkeypatch, capsys):
         code, out, err = await libs("--json")
         data = json.loads(out)
         assert code == 0 and data["ok"] and data["unchecked"] == 0 and data["notes"] == []
-        assert {p["kind"] for p in data["problems"]} == {"deleted", "unpublished", "foreign", "hidden"}
+        assert {p["kind"] for p in data["problems"]} == {"deleted", "unpublished", "foreign"}
+        assert [p["kind"] for p in data["check"]] == ["hidden"]
         assert data["problems"][0]["says"] and "text" not in data["problems"][0]
         code, out, _ = await libs("1:4")
         assert code == 0 and "No problems: nothing dead or foreign." in out and "Problems:" not in out
@@ -898,12 +902,13 @@ def test_what_is_from_a_library_that_is_not_enabled_is_named(monkeypatch, capsys
     async def body(figma, b, libs, sent):
         figma.names = {LIB: "Tokens", OTHER: "Old marks"}  # "Tokens" is the enabled one
         _, out, _ = await libs()
-        first = out.split("check them.\n")[1].splitlines()[0]
-        assert first == '  "Old marks": 1 component ("icon/star"): "icon swapped" I1:10;swap', out
-        assert '"Tokens": ' not in out.split("check them.\n")[1] and "(Figma tells a plugin only which" not in out
+        first = out.split("by itself:\n")[1].splitlines()[0]
+        assert first == ('  "Old marks", not among the enabled libraries with variables: 1 component ("icon/star"): '
+                         '"icon swapped" I1:10;swap'), out
+        assert '"Tokens", not among' not in out.split("by itself:\n")[1] and "(Figma tells a plugin only which" not in out
         data = json.loads((await libs("--json"))[1])
-        assert data["elsewhere"][0]["kind"] == "elsewhere" and data["elsewhere"][0]["fileKey"] == OTHER
-        assert all(p["kind"] != "elsewhere" for p in data["problems"])
+        assert data["check"][0]["kind"] == "elsewhere" and data["check"][0]["fileKey"] == OTHER
+        assert all(p["kind"] not in library_report.CHECK for p in data["problems"])
 
     scenario(monkeypatch, capsys, body)
 
@@ -915,11 +920,11 @@ def test_a_name_read_off_a_link_is_not_compared(monkeypatch, capsys):
 
     async def body(figma, b, libs, sent):
         _, out, _ = await libs()
-        assert '"Tokens kit": 1 component' in out and "not seen as enabled" not in out
+        assert '"Tokens kit": 1 component' in out and "not among the enabled" not in out
         figma.names = {LIB: "Core UI", OTHER: "Tokens"}  # what Figma calls them, once the token may ask
         _, out, _ = await libs()
-        checked = out.split("check them.\n")[1].split("Problems:")[0]
-        assert '"Core UI": ' in checked and '"Tokens": ' not in checked and '"Tokens kit"' not in out
+        checked = out.split("by itself:\n")[1].split("Problems:")[0]
+        assert '"Core UI", not among' in checked and '"Tokens", not among' not in checked and '"Tokens kit"' not in out
 
     scenario(monkeypatch, capsys, body)
 
@@ -992,12 +997,12 @@ def test_a_library_not_seen_as_enabled_is_to_check_and_not_a_problem(monkeypatch
     async def body(figma, b, libs, sent):
         figma.names = {LIB: "Icons"}
         code, out, _ = await libs()
-        assert code == 0 and out.index("Libraries used") < out.index("From libraries not seen as enabled here")
-        assert ('check them.\n  "Icons": 1 component ("icon/search"): "search" 1:1\n'
+        assert code == 0 and out.index("Libraries used") < out.index("Check them")
+        assert ('by itself:\n  "Icons", not among the enabled libraries with variables: 1 component ("icon/search"): "search" 1:1\n'
                 "No problems: nothing dead or foreign.\n") in out, out
         assert "Problems:" not in out
         data = json.loads((await libs("--json"))[1])
-        assert data["problems"] == [] and data["elsewhere"][0]["fileKey"] == LIB
+        assert data["problems"] == [] and data["check"][0]["fileKey"] == LIB
 
     scenario(monkeypatch, capsys, body, spec=two_libraries())
 
@@ -1006,14 +1011,14 @@ def test_a_library_not_seen_as_enabled_is_to_check_and_not_a_problem(monkeypatch
 def test_only_a_name_read_within_a_day_is_compared(monkeypatch, capsys):
     async def body(figma, b, libs, sent):
         figma.names = {LIB: "Icons"}
-        assert "not seen as enabled" in (await libs())[1]
+        assert "not among the enabled" in (await libs())[1]
         names = catalog.file_names()
         for a in names.values():
             a["at"] -= 2 * 86400
         catalog.keep_keys({}, names)
         bridge_comments.STATE["token"] = None  # nothing reads the name again
         _, out, _ = await libs()
-        assert '"Icons": 1 component' in out and "not seen as enabled" not in out
+        assert '"Icons": 1 component' in out and "not among the enabled" not in out
 
     scenario(monkeypatch, capsys, body, spec=two_libraries())
 
@@ -1080,12 +1085,35 @@ def test_more_closed_keys_than_a_run_asks_do_not_keep_the_others_waiting(monkeyp
 
 
 @needs_node
-def test_a_collection_hidden_from_publishing_counts_as_hidden():
-    spec = design()
-    spec["collections"]["C:old"]["hiddenFromPublishing"] = True
-    _, problems, _ = built(spec)
-    [p] = [p for p in problems if p.get("name") == "Legacy"]
-    assert p["kind"] == "hidden" and "may be a hidden collection of an enabled library" in p["text"]
+def test_a_library_s_copy_says_it_is_hidden_so_only_its_name_counts():
+    _, lines, _ = built(design())
+    assert [p["kind"] for p in lines if p.get("name") == "Legacy"] == ["foreign"]
+
+
+@needs_node
+def test_what_is_named_as_hidden_is_one_line_a_kind_to_check(monkeypatch, capsys):
+    names = [".wrapper", ".title", ".radio", ".prefix"]
+    spec = two_libraries()
+    spec["pages"][0]["children"] = [
+        node(f"5:{i}:{n}", f"part {i}", "INSTANCE", main=f"R:{i}", children=[]) for i in range(4) for n in (0, 1)]
+    spec["pages"][0]["children"] += [node(f"6:{i}", f"v{i}", "RECTANGLE", **bound(f"V:{i}")) for i in range(2)]
+    spec["library"] = [remote_comp(f"R:{i}", name, f"h{i}") for i, name in enumerate(names)]
+    spec["variables"] = {f"V:{i}": {"name": f"n{i}", "remote": True, "variableCollectionId": f"C:{i}"}
+                         for i in range(2)}
+    spec["collections"] = {f"C:{i}": {"key": f"col{i}", "name": name, "remote": True}
+                           for i, name in enumerate(["_base", ".meta"])}
+
+    async def body(figma, b, libs, sent):
+        _, out, _ = await libs()
+        lines = out.split("Check them, none is a problem by itself:\n")[1].splitlines()
+        assert lines[0] == ('  not published, maybe hidden parts of a library: 4 components on 8 layers '
+                            '(".wrapper", ".title", ".radio" +1): "part 0" 5:0:0, "part 0" 5:0:1, "part 1" 5:1:0 '
+                            "+5 layers more"), out
+        assert lines[1] == ('  maybe hidden collections of an enabled library: 2 collections with 2 variables on '
+                            '2 layers ("_base", ".meta"): "v0" 6:0, "v1" 6:1'), out
+        assert lines[2] == "No problems: nothing dead or foreign." and "Problems:" not in out
+
+    scenario(monkeypatch, capsys, body, spec=spec, files={})
 
 
 @needs_node

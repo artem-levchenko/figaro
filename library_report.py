@@ -31,6 +31,7 @@ STATUS_AT_ONCE = 25    # publish statuses asked together
 AT = 3                 # layers named for each problem
 LINES = 30             # lines a section prints without --all
 NAMES = 3              # variable names a problem line shows
+CHECK = ("elsewhere", "hidden")  # the kinds of line that are to check, not problems
 ASK_MAX = 40           # keys asked in one run; the bridge takes no more
 ASK_TIMEOUT = 75       # s for the bridge to answer them
 
@@ -319,8 +320,8 @@ for (const [id, u] of varIds) {
   if (v && !v.remote) continue;
   const gid = v ? (c && c.key) || v.variableCollectionId : "missing";
   if (!groups.has(gid)) {
-    groups.set(gid, { key: c ? c.key : null, name: c ? c.name : null, hidden: !!(c && c.hiddenFromPublishing),
-                      missing: !v, variables: new Map(), seen: new Map() });
+    groups.set(gid, { key: c ? c.key : null, name: c ? c.name : null, missing: !v, variables: new Map(),
+                      seen: new Map() });
   }
   const g = groups.get(gid);
   g.variables.set((v && v.key) || id, v ? v.name : id);
@@ -332,7 +333,7 @@ const present = new Map((got.list || []).map((c) => [c.key, c.name]));
 return {
   fileKey: figma.fileKey || null, file: figma.root.name, scope, layers, stopped, pagesLeft: left, unread,
   components, styles, collections: [...groups.values()].map((g) => said(g, {
-    key: g.key, name: present.get(g.key) || g.name, hidden: g.hidden, missing: g.missing,
+    key: g.key, name: present.get(g.key) || g.name, missing: g.missing,
     variables: [...g.variables.values()] })),
   enabled: got.list || null, enabledError: got.error || null,
 };
@@ -584,19 +585,22 @@ def _problem(kind, text, items, **more):
                 count=len({number for item in items for number in item["ids"]}))
 
 
+def _shown(names):
+    return ", ".join(f'"{n}"' for n in names[:NAMES]) + (f" +{len(names) - NAMES}" if len(names) > NAMES else "")
+
+
 def _several(kind, things, tail="", head="", **more):
     """One line for several components and styles: `things` is [(what, name, items)]."""
     counts = [_count(sum(1 for w, _, _ in things if w == word), word)
               for word in ("component", "style") if any(w == word for w, _, _ in things)]
     names = [name for _, name, _ in things]
-    shown = ", ".join(f'"{n}"' for n in names[:NAMES]) + (f" +{len(names) - NAMES}" if len(names) > NAMES else "")
-    return _problem(kind, f"{head}{' and '.join(counts)}{tail} ({shown})",
+    return _problem(kind, f"{head}{' and '.join(counts)}{tail} ({_shown(names)})",
                     [i for _, _, items in things for i in items], names=names, **more)
 
 
 def build(answer, answers, listed, names, now, told=None):
     """(libraries, lines, keys not judged) from the script's answer and what is known. A line of
-    the kind "elsewhere" is something to check, the others are problems. `names` are shown;
+    a kind in CHECK is something to check, the others are problems. `names` are shown;
     `told`, the ones Figma itself gave within a day (all of `names` without it), are compared with
     the enabled libraries': an older name, or one read off a link, may differ from the library's."""
     told = names if told is None else told
@@ -610,7 +614,8 @@ def build(answer, answers, listed, names, now, told=None):
         return libraries.setdefault(ident, {"name": name, "fileKey": file_key, "components": 0,
                                             "styles": 0, "variables": 0, "collections": []})
 
-    deleted, gone, foreign, hidden, closed, elsewhere = [], [], [], [], [], {}
+    deleted, gone, foreign, closed, elsewhere = [], [], [], [], {}
+    hidden, hidden_collections = [], []  # named . or _: maybe a library's hidden parts, a line a kind
     for c in answer["components"]:
         if c.get("noPage"):
             name = (c.get("set") or c)["name"]
@@ -634,17 +639,16 @@ def build(answer, answers, listed, names, now, told=None):
                 closed.append((what_name, name, shut))
         if not dead:
             return
+        if _hidden(name):
+            hidden.append((what_name, name, dead))
+            return
         variants = [i["name"] for i in dead if i.get("set")]
         label = f'{what_name} "{name}"'
         if variants:
             label += " (variant " + ", ".join(f'"{v}"' for v in variants[:NAMES]) + (
                 f" +{len(variants) - NAMES}" if len(variants) > NAMES else "") + ")"
-        if _hidden(name):
-            hidden.append(_problem("hidden", f"{label} isn't published: it may be a hidden {what_name} of "
-                                   "a library", dead, name=name))
-        else:
-            gone.append(_problem("unpublished", f"{label} is published no more, or was never in a library "
-                                 "REST can see", dead, name=name))
+        gone.append(_problem("unpublished", f"{label} is published no more, or was never in a library "
+                             "REST can see", dead, name=name))
 
     for group in _groups(answer["components"]):
         place("components", "component", group["name"], group["items"])
@@ -670,14 +674,13 @@ def build(answer, answers, listed, names, now, told=None):
         unknown["variables"] += n
         if enabled is None or not c.get("key"):
             continue  # Figma didn't say what is enabled, or what the collection is: nothing is judged
+        if _hidden(name):
+            hidden_collections.append(c)
+            continue
         listed_names = ", ".join(c["variables"][:NAMES]) + (f", +{n - NAMES}" if n > NAMES else "")
         head = f'{_count(n, "variable")} of collection "{name}" ({listed_names})'
-        if _hidden(name) or c.get("hidden"):
-            hidden.append(_problem("hidden", f"{head}: may be a hidden collection of an enabled library", [c],
-                                   name=name, variables=c["variables"]))
-        else:
-            foreign.append(_problem("foreign", f"{head}: in no enabled library", [c], name=name,
-                                    variables=c["variables"]))
+        foreign.append(_problem("foreign", f"{head}: in no enabled library", [c], name=name,
+                                variables=c["variables"]))
 
     out = []
     for lib in libraries.values():
@@ -686,12 +689,26 @@ def build(answer, answers, listed, names, now, told=None):
     out.sort(key=lambda x: (-(x["components"] + x["styles"] + x["variables"]), x["name"] or x["fileKey"] or ""))
     if any(unknown.values()):
         out.append(dict(unknown, name=None, fileKey=None, enabled=None, unknown=True))
-    # To check, not problems: Figma tells a plugin only of the enabled libraries that have variables.
-    other = [_several("elsewhere", things, head=f'"{told[where]}": ', fileKey=where)
+    # To check, not problems: Figma tells a plugin only of the enabled libraries that have variables,
+    # and what is named . or _ is left unpublished on purpose.
+    check = [_several("elsewhere", things, fileKey=where,
+                      head=f'"{told[where]}", not among the enabled libraries with variables: ')
              for where, things in elsewhere.items()]
+    if hidden:
+        on = len({number for _, _, items in hidden for item in items for number in item["ids"]})
+        check.append(_several("hidden", hidden, f" on {_count(on, 'layer')}",
+                              "not published, maybe hidden parts of a library: "))
+    if hidden_collections:
+        names = [c["name"] for c in hidden_collections]
+        variables = [v for c in hidden_collections for v in c["variables"]]
+        on = len({number for c in hidden_collections for number in c["ids"]})
+        check.append(_problem("hidden", "maybe hidden collections of an enabled library: "
+                              f"{_count(len(names), 'collection')} with {_count(len(variables), 'variable')} "
+                              f"on {_count(on, 'layer')} ({_shown(names)})", hidden_collections,
+                              names=names, variables=variables))
     if closed:
         closed = [_several("closed", closed, " from a library your account can't open")]
-    return out, other + deleted + gone + closed + foreign + hidden, unjudged
+    return out, check + deleted + gone + closed + foreign, unjudged
 
 
 def _where(scope):
@@ -762,8 +779,8 @@ def report(args, cli, answer):
     told.update(said_names)
     shown = dict({k: a["name"] for k, a in cached.items()}, **dict(names, **told))
     libraries, found, unjudged = build(answer, answers, listed, shown, time.time(), told)
-    others = [p for p in found if p["kind"] == "elsewhere"]
-    problems = [p for p in found if p["kind"] != "elsewhere"]
+    check = [p for p in found if p["kind"] in CHECK]
+    problems = [p for p in found if p["kind"] not in CHECK]
     partial = _partial(answer)
     if not unjudged:
         notes = []
@@ -776,7 +793,7 @@ def report(args, cli, answer):
     if args.json:
         said = lambda lines: [{k: v for k, v in p.items() if k != "text"} | {"says": p["text"]} for p in lines]
         data = {"ok": True, "file": answer["file"], "fileKey": answer["fileKey"], "scope": answer["scope"],
-                "layers": answer["layers"], "libraries": libraries, "elsewhere": said(others),
+                "layers": answer["layers"], "libraries": libraries, "check": said(check),
                 "problems": said(problems),
                 "unchecked": unjudged, "notes": partial + notes}
         print(json.dumps(data, ensure_ascii=False))
@@ -786,14 +803,13 @@ def report(args, cli, answer):
         print(f"Libraries used {where}:")
         print("\n".join(_capped([_library_line(x) for x in libraries], args.all)))
         if (answer.get("enabled") is not None and any(not (x["enabled"] or x.get("unknown")) for x in libraries)
-                and not others):
+                and not any(p["kind"] == "elsewhere" for p in check)):
             print("  (Figma tells a plugin only which libraries with variables are enabled)")
     else:
         print(f"No library is used {where}.")
-    if others:
-        print("From libraries not seen as enabled here (Figma tells a plugin only of those with variables): "
-              "check them.")
-        print("\n".join(_capped([_problem_line(p) for p in others], args.all)))
+    if check:
+        print("Check them, none is a problem by itself:")
+        print("\n".join(_capped([_problem_line(p) for p in check], args.all)))
     if problems:
         print("Problems:")
         print("\n".join(_capped([_problem_line(p) for p in problems], args.all)))

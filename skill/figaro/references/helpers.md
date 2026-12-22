@@ -136,11 +136,12 @@ enabled in your file, and can hang (`pitfalls.md`, "Connection and the queue").
 to two lists, each line with up to three layers. `file` reads every page (slow in a big one), a layer or `sel`
 just that; 30 lines a list (`--all`), `--json` gives data.
 
-- **To check** (no problem by itself): components and styles from a library not seen as enabled here. A library
-  of styles or icons alone may be enabled all the same: say so to the user.
+- **To check** (no problem by itself): components and styles from a library not seen as enabled here (a library
+  of styles or icons alone may be enabled all the same: say so to the user); unpublished components and styles,
+  and collections of no enabled library, named `.` or `_`, which may be a library's hidden parts.
 - **Problems:** local components deleted but still used; components and styles published no more (or never in
   a library REST can see); ones from a library the token's account can't open; variables of a collection that is
-  in no enabled library (a hidden one is named as maybe one).
+  in no enabled library.
 
 Overrides and swapped icons inside instances count. What a library's component holds or its style binds is the
 library's. Of what is put into a slot, only the instances are read. Which library a component or a style is

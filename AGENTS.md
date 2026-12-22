@@ -262,9 +262,10 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   ("gone" is asked again after a day, a file key only with what is left of the 40; "closed" is asked every
   run, after all the others, as the next token may open the file, and is shown as closed when it isn't
   asked). Two versions of one thing, under ids of their own, are one by key.
-  What is from a library that isn't among `figma.teamLibrary`'s names is listed to check, not as a problem
-  (`elsewhere`): that list has only libraries with variables. It is told apart by the name Figma gave the
-  library's file within a day, never by an older one or one read off a link. A layer counts once in a line,
+  Listed to check, not as problems (`CHECK`): what is from a library that isn't among
+  `figma.teamLibrary`'s names, as that list has only libraries with variables (told apart by the name Figma
+  gave the library's file within a day, never by an older one or one read off a link), and, a line a kind,
+  unpublished components and styles and foreign collections named `.` or `_`. A layer counts once in a line,
   however many of its things it uses (`ids`, a number per layer). Nothing is ever published, and nothing is
   imported.
 - `bridge_review.py` — the Reviewer, a built-in agent in each file's Agents (`board.files[].reviewer`, only
@@ -432,6 +433,9 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
 
 ## Figma facts that cost time
 
+- **`hiddenFromPublishing` is true on every remote copy** of a variable collection and of a variable, those of
+  an enabled library's published ones too (checked live), so it says nothing about a library's: only a `.` or
+  `_` name does. `libs --publish` reads it on the file's own, where it means what it says.
 - **`instance.overrides` leaves out a nested instance's swap and variant switch** (by `setProperties`,
   `swapComponent` or the outer instance's swap property): only its `mainComponent` and properties change, so a
   card with another icon inside lists no override at all. A nested TEXT or BOOLEAN property is listed, as
