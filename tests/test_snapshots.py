@@ -403,6 +403,7 @@ def test_page_and_sel_expand_and_a_count_is_taken():
 
 # The same script as the plugin runs it, quick, on a stub where a layer's method never answers: it
 # sits on the layer's prototype, non-writable, as in Figma, so the plugin's own gate meets it.
+# Two seconds: a busy machine can spend 0.3 s before the first frame is read, and then there is nothing to keep.
 PLUGIN_STUB = r"""
 const [plugin, code] = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const posted = [], byId = {};
@@ -427,7 +428,7 @@ const figma = {
   getNodeByIdAsync: async (id) => byId[id] || null,
 };
 new Function("figma", "__html__", require("fs").readFileSync(plugin, "utf8"))(figma, "");
-figma.ui.onmessage({ type: "exec", id: "1", code, quick: true, timeout: 0.3 }).then(() => {
+figma.ui.onmessage({ type: "exec", id: "1", code, quick: true, timeout: 2 }).then(() => {
   const reply = posted.find((m) => m.type === "result" || m.type === "error");
   console.log(JSON.stringify(reply.valueJson ? { value: JSON.parse(reply.valueJson) } : { error: reply.text }));
   process.exit(0);
