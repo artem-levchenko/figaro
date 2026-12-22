@@ -9,6 +9,52 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+## [1.16.0] — 2026-12-22
+
+### Added
+
+- **`figaro diff <layer>` says what changed in a layer since the agent left it.** A line per changed layer with
+  what differs (`Card > Box: fill Gray/500 → Blue/600, padding 12 → 16, stroke added`), and what was added or
+  removed; variables and styles by name, and a swapped icon or a switched variant inside a card too. Moves and
+  sizes that auto layout, hug or fill cause by themselves are left out, and so is what a variant switch brings with
+  it. `figaro diff page`, or a link to a page, compares every snapped frame of it and names the new ones. It can't
+  tell who made a change, and it shows an edit of a main component only when you compare the component itself.
+- **`figaro snap <layer>` keeps how layers look now** for `figaro diff`, in files on your computer; nothing is
+  written to Figma. `figaro done` does it by itself for the top-level frames the agent changed: at most 10, none
+  over 2000 layers, within 3 seconds, and `done` succeeds either way. It says when not everything the agent changed
+  was kept.
+- **A link to a comment works.** Copy a comment's link in Figma and give it to an agent: `figaro comments "<link>"`
+  shows that one thread, with its replies and the layer it is pinned to, a resolved one too, and
+  `figaro comment --reply`, `--react` and `--delete` take the link in place of the id. The link names the file, so
+  no `-T` is needed. Given as the layer of a new comment it posts nothing, and `rm`, `text`, `image` and `variant`
+  refuse it, as they would change the layer the comment is pinned to.
+
+### Changed
+
+- **A script's report always lists the pages it made**, first among the new layers, so a page made after many other
+  layers is no longer missing from it.
+- **The test suite runs in parallel.** `pytest -n 4 --dist loadgroup` takes under a minute instead of about three,
+  and CI runs it that way. Tests that failed only side by side or on a busy machine now wait for what they check.
+
+### Fixed
+
+- **A colour token's paint no longer keeps, unsaid, an opacity of its own that Figma drops later.** A paint bound
+  to a colour variable takes the colour's alpha as its opacity, and Figma's UI offers no other. An agent that
+  wanted a token at 12% could still write the bound paint again with `opacity: 0.12`, and Figma drew it so, but an
+  instance of it had the token's alpha at once, and so did a change of the variable: the designer's tint turned
+  solid, long after the agent was gone. Now `figaro exec` warns after a script that leaves such a paint
+  (`⚠ the fill of "Tile" (1:2) is at 12% on Color/Green/500, whose alpha is 100%`) and says what holds instead: a
+  colour variable that is this colour at 12% (a composed colour keeps the link to the token), the opacity of a
+  layer that holds only that colour, or a colour with no token. `h.bF` and `h.bS` say not to put the old opacity
+  back, and say nothing when a paint at 100% gets a tint.
+- **The Reviewer checks what is on a page an agent has just made.** `figaro done` answered `all good` without
+  checking a single layer there. Now the layers on a new page are audited as on any other, a copied page included;
+  where a script's report may not name everything on the page, its top-level layers are all checked, the named ones
+  first.
+- **The Reviewer claims no more than it checked.** When it could audit none of the layers it says so and keeps them
+  for the next `figaro done`, never `all good`. When more top-most layers changed than one check takes, the answer,
+  the window's row and Recent count the audited ones.
+
 ## [1.15.1] — 2026-12-11
 
 ### Fixed
