@@ -16,7 +16,7 @@ figma.skipInvisibleInstanceChildren = true;          // faster; restored at the 
 try {
   const comps = {};
   for (const inst of root.findAllWithCriteria({ types: ["INSTANCE"] }).slice(0, 300)) {
-    h.ck();                                          // node methods don't know the deadline
+    h.ck();                                          // a for … of loop doesn't stop at --timeout by itself
     const main = await inst.getMainComponentAsync();
     if (!main) continue;
     const top = main.parent && main.parent.type === "COMPONENT_SET" ? main.parent : main;

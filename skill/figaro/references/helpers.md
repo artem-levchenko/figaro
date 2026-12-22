@@ -18,9 +18,14 @@ A `figaro exec` script runs as the body of an async function with the parameters
   on answers after all; your `--import-timeout` holds for every call. When many calls that each answered used
   the time up, the error says "--timeout ran out while the script waited for figma.…()" (or "the loop on line N
   waited for Figma most of its time") and where the time went: `of the 181 s it ran, its calls to Figma took 178 s: figma.importComponentByKeyAsync() ×41, 150 s`.
-  A `while`, `do … while` or `for (;;)` loop ends at the deadline too: "the loop on line N was still running when --timeout ran out". Node methods
-  (`getMainComponentAsync`, `exportAsync`, `setTextStyleIdAsync`…), the other helpers and `for … of` loops
-  don't know the deadline — call `h.ck()` in a long `for … of` loop.
+  The methods of layers, styles and variables (`getMainComponentAsync`, `exportAsync`, `setTextStyleIdAsync`…)
+  end at the deadline in the same way, named without `figma.`: "getDevResourcesAsync() did not answer before
+  --timeout ran out". That goes for a method the script names as it calls it (`node.exportAsync(…)`,
+  `node?.exportAsync?.(…)`): one taken into a variable first (`f.call(node)`) or named in brackets
+  (`node["exportAsync"]()`) isn't timed, and if it never answers, a script that only reads is stopped just after
+  the deadline, while one that may write keeps the file until the plugin restarts.
+  A `while`, `do … while` or `for (;;)` loop ends at the deadline too: "the loop on line N was still running
+  when --timeout ran out". `for … of` loops don't: call `h.ck()` in a long one.
 - **`print(...)`** — lines in the answer's `logs`; `figaro exec` prints them as `log: …` while the script
   runs (with `--raw`, in the JSON at the end). They go out when the script awaits something, such as a Figma
   call: a loop that never awaits sends them when it ends.

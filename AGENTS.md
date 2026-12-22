@@ -55,6 +55,7 @@ node tests/commands.test.js              # links, quick reads, --lib, inspect, s
 node tests/ui.test.js                    # the plugin window: islands, buttons; the tone plays only during scripts
 node tests/window.test.js                # the window's height and place: grows down, moves up, comes back, scrolls
 node tests/loops.test.js                 # a loop that never ends stops at --timeout; strings, comments, lines stay
+node tests/gate.test.js                  # a layer's method that never answers ends at --timeout; a script's own …Async stay
 node tests/variants.test.js              # h.variant: short names and #ids, "true"/"false"; h.bN with a key
 
 export FIGARO_TEST_FILE="<link to a draft of yours>"   # the live tests need the plugin running in it
@@ -304,7 +305,7 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   anything else as JSON, indented up to 1 MB and compact past it. The bridge's `result` and the CLI's print
   come from it; it imports only `json`, so the CLI loads it without the bridge.
 - `plugin/` — `manifest.json`, `code.js` (the `HELPERS` object behind `h.*`, running scripts with a deadline,
-  a guard in every loop's head that ends it there (`guardLoops`), change tracking and whose change it was
+  a guard in every loop's head that ends it there and marked `…Async` calls (`guardLoops`), change tracking and whose change it was
   (`codeMayWrite`), undo, selecting a layer from the window, the window's size and place (`fitWindow`), and
   its view, which a file keeps on this computer (`keepView`, `clientStorage`), and `close`, the ✕'s
   `figma.closePlugin()`),
@@ -522,13 +523,25 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   races `makeGate`: on `--timeout` or abort the script fails with "did not answer before --timeout ran out",
   and the bridge waits `GATE_GRACE` (1 s) more, so the agent gets that error rather than a 504 and the file
   isn't blocked. The helpers that import by key (`h.importComp`, `h.importVar`, and `h.var_`, `h.bF`, `h.bS`,
-  `h.bN` with a key) call through it too (`figmaOf`); node methods (`getMainComponentAsync`) and the other
-  helpers aren't covered. A library call (import by key, `figma.teamLibrary`) has its own, shorter limit:
+  `h.bN` with a key) call through it too (`figmaOf`). A library call (import by key, `figma.teamLibrary`)
+  has its own, shorter limit:
   `--import-timeout`, `IMPORT_LIMIT_MS` = 20 s in `plugin/code.js` (30 s for `icomp`'s default, `figaro.py`).
   Without a given limit, after one call of a kind (component and set; style; variable; `teamLibrary`) hit
   it, the script's next ones of that kind get `IMPORT_SHORT_MS` (4 s) until one answers; once a call given up
   on answers after all, the kind is slow, not hung, and nothing of it is cut short again in that script.
   `figma.teamLibrary` and import by key are the usual culprits.
+- **A layer's method can hang for ever too** (`getDevResourcesAsync` in Figma Desktop, three times on
+  2026-12-22: the file stayed red until a reload). Its methods are non-writable and non-configurable on a
+  prototype per layer type, whose own prototype is `Object.prototype`, which takes new properties; a proxy
+  round a layer would break identity, and Figma's methods refuse it as an argument (checked live). So
+  `compileScript` and `compileLib` rewrite `x.fooAsync(a)` to `x.fooAsync⁠(CALL, a)` (`markCalls`, in the
+  same pass as the loop guards), where the name ends in two zero-width joiners (`MARK`) and is a getter on
+  `Object.prototype`: a Figma method (non-writable, non-configurable) comes out going through the run's gate,
+  anything else as it was. `unmark` takes the joiners off what a reply quotes, and `forward`'s proxy answers
+  a marked name with its own member. Helpers call layers' methods through `layerCall`. A call the rewriting
+  can't see (`f.call(node)`, `node["x"]()`) isn't timed: for a script whose code only reads, the run itself
+  ends `LATE_MS` after the deadline (`outlast`); one that may write keeps the file, since it could wake and
+  write under the next caller.
 - **The helpers that import by key fall back to the open page** (`importOrCopy`, `figaro icomp` too through
   `h.importComp`): only when the import hit its limit, a look through the page's layers (`COPY_LAYERS`,
   `COPY_MS`, ending before the script's deadline) for a component or a variable with that key, with a `⚠`

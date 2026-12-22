@@ -473,8 +473,8 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     p1.loadAsync = () => new Promise((res) => setTimeout(res, 1300));
     p2.loadAsync = p3.loadAsync = async () => { later++; };
     r = await exec(env, "return h.find(await h.resolve('file'), {nameHas: 'Button'})", { timeout: 1 });
-    check("find file stops at the script's deadline (h.ck between pages): its own error, no later page loaded",
-      [r.type, /^aborted: past this exec's timeout/.test(r.text), later], ["error", true, 0]);
+    check("find file stops at the script's deadline, on the page that was loading: no later page loaded",
+      [r.type, /^aborted: loadAsync\(\) did not answer before --timeout ran out/.test(r.text), later], ["error", true, 0]);
     delete p1.loadAsync; delete p2.loadAsync; delete p3.loadAsync;
     // the cap
     const many = [];

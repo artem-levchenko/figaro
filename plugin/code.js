@@ -130,6 +130,14 @@ function figmaOf(h) {
 // deadline, its print(), the look through the page and the copies given out.
 const SCRIPT_RUN = Symbol("run");
 
+// The same for a layer's method a helper calls: the script's own calls of …Async
+// members go through this too (markCalls, methodCalls).
+const SCRIPT_CALL = Symbol("call");
+function layerCall(h, node, name, args) {
+  const call = h && h[SCRIPT_CALL];
+  return call ? call(node[name], node, args || [], name) : node[name](...(args || []));
+}
+
 // The files that came with the script (`exec --image NAME=FILE`, `figaro
 // image`): name -> base64, so h.image(node, "name") finds its bytes.
 const SCRIPT_IMAGES = Symbol("images");
@@ -444,7 +452,7 @@ const HELPERS = {
 
   // Available variants for an instance's component
   async variantsOf(instance) {
-    const main = await instance.getMainComponentAsync();
+    const main = await layerCall(this, instance, "getMainComponentAsync");
     if (!main) return null;
     const set = main.parent && main.parent.type === "COMPONENT_SET" ? main.parent : null;
     return set
@@ -599,6 +607,11 @@ function libraryKind(name) {
 function seconds(ms) {
   return (ms < 10000 ? Math.round(ms / 100) / 10 : Math.round(ms / 1000)) + " s";
 }
+// How a call is named in messages: figma's own, or a layer's method (".name").
+function callName(name) {
+  return (name.charAt(0) === "." ? name.slice(1) : "figma." + name) + "()";
+}
+const LATE_MS = 250;  // a run that is still waiting this long after its deadline is given up (outlast)
 function makeGate(id, deadline, importMs, shortMs) {
   let fail;
   const lost = new Promise((_, reject) => { fail = reject; });
@@ -610,10 +623,25 @@ function makeGate(id, deadline, importMs, shortMs) {
   const silent = new Set();  // the kinds of library call whose limit was last hit
   const slowKinds = new Set();  // those where one that hit its limit answered after all
   GATES.set(id, fail);
+  let late = null;  // outlast's timer
   return {
+    // The run itself, for a script whose code only reads: a wait the gate can't time (a method
+    // taken into a variable, a promise of the script's own) ends with the run, and the file is
+    // free. Not for code that may write: Figma can still answer later, and the script would go
+    // on and write under the next caller, so it keeps the file.
+    outlast(run, gaveUp) {
+      return Promise.race([run, lost.then(null, (why) => new Promise((_, reject) => {
+        late = setTimeout(() => {
+          gaveUp();
+          reject(new Error("aborted: " + (why === "timeout" ? "--timeout ran out" : "the bridge stopped the script") +
+            " while the script still waited for something that never answered — the script was stopped " +
+            "(its code only reads, so it changes nothing if that answers later)"));
+        }, LATE_MS);
+      }))]);
+    },
     race(p, name) {
       // made here, so its stack has the script's line that awaited the call
-      const hung = new Error("aborted: figma." + name + "() did not answer before --timeout ran out — " +
+      const hung = new Error("aborted: " + callName(name) + " did not answer before --timeout ran out — " +
         "the script was stopped");
       const t0 = Date.now();
       const tally = calls.get(name) || { n: 0, ms: 0, open: new Set() };
@@ -656,7 +684,7 @@ function makeGate(id, deadline, importMs, shortMs) {
       return Promise.race(racers.concat(lost.then(null, (why) => {
         // Many calls that each answered used the time up, not this one.
         if (why === "timeout" && tally.n > 1 && Date.now() - t0 < (Date.now() - started) / 2) {
-          hung.message = "aborted: --timeout ran out while the script waited for figma." + name + "() — " +
+          hung.message = "aborted: --timeout ran out while the script waited for " + callName(name) + " — " +
             "the script was stopped";
         }
         throw hung;
@@ -673,12 +701,13 @@ function makeGate(id, deadline, importMs, shortMs) {
       if (total < 1000) return null;
       const sec = seconds;
       const text = "of the " + sec(now - started) + " it ran, its calls to Figma took " + sec(total) + ": " +
-        rows.slice(0, 3).filter((r) => r.ms >= 100).map((r) => "figma." + r.name + "() ×" + r.n + ", " + sec(r.ms))
+        rows.slice(0, 3).filter((r) => r.ms >= 100).map((r) => callName(r.name) + " ×" + r.n + ", " + sec(r.ms))
           .join("; ") + (rows.length > 3 ? "; …" : "");
       return { text, mostly: total * 2 >= now - started };
     },
     close() {
       if (timer !== null) clearTimeout(timer);
+      if (late !== null) clearTimeout(late);
       for (const t of limits) clearTimeout(t);
       limits.clear();
       GATES.delete(id);
@@ -957,16 +986,20 @@ figma.ui.onmessage = async (msg) => {
   const given = typeof msg.importTimeout === "number" && msg.importTimeout > 0;
   const gate = makeGate(id, deadline, given ? msg.importTimeout * 1000 : IMPORT_LIMIT_MS,
     given ? Infinity : IMPORT_SHORT_MS);
+  let gaveUp = false;  // the run ended while the script still waited (outlast)
   try {
     const fig = scriptFigma(h.aborted, print, gate);
     h[SCRIPT_FIGMA] = fig;  // a helper's import by key ends at the deadline too
     h[SCRIPT_RUN] = { deadline, print, aborted: h.aborted, copies: new Map(), page: null };
     h[SCRIPT_IMAGES] = scriptImages(msg.images);
     const guard = (name) => loopGuard(id, deadline, name);
-    const lib = loadLibs(msg.libs, fig, print, h, libErrors, guard);  // --lib files
+    const call = methodCalls(h.aborted, gate);
+    h[SCRIPT_CALL] = call;
+    const lib = loadLibs(msg.libs, fig, print, h, libErrors, guard, call);  // --lib files
     const script = compileScript(code);
     shifts = script.shifts;
-    result = await script.fn(fig, print, h, lib, guard(null));
+    const running = script.fn(fig, print, h, lib, guard(null), call);
+    result = await (writes && writes.any ? running : gate.outlast(running, () => { gaveUp = true; }));
     ok = true;
   } catch (e) {
     error = e;
@@ -989,7 +1022,9 @@ figma.ui.onmessage = async (msg) => {
     gate.close();
   }
   const outcome = run ? await finishRun(run) : { fields: {}, error: null };
-  ABORTED.delete(id);
+  // a script given up on may wake: its h.ck(), loops and calls to Figma must go on refusing
+  if (gaveUp) markAborted(id);
+  else ABORTED.delete(id);
   if (libErrors.missing.length) outcome.fields.libMissing = libErrors.missing;
   if (checkpoint) outcome.fields.checkpoint = checkpoint;
   flushLogs();
@@ -2588,9 +2623,87 @@ const GUARD_N = "$figaroN" + RUN_ID;  // names a script can't know beforehand
 const GUARD_G = "$figaroG" + RUN_ID;
 const GUARD_STEP_MAX = 1024;          // rounds between two looks at the clock, at most
 
-// The code with a guard in the head of each loop, and per line the columns it
-// moves: {code, shifts}, shifts null if there is no loop to guard.
-function guardLoops(code) {
+// A call of a member whose name ends in Async — a layer's, a style's or a
+// variable's method as much as figma's — is made under a marked name, with the
+// run's `call` as its first argument: x.fooAsync(a) runs x.fooAsync⁠(CALL, a).
+// Figma's methods can't be replaced (non-writable, non-configurable) and a
+// proxy round a layer would break its identity, so the marked name is a getter
+// on Object.prototype: a Figma method comes out going through `call`, whose
+// promise ends at the deadline; anything else — a script's own function, a
+// value that is no function — comes out as it was, `call` dropped. The mark is
+// two zero-width joiners: valid in a name, not seen, and taken off what a reply
+// quotes (unmark). Calls the rewriting can't see (f.call(n), n["x"]()) are left.
+const MARK = "\u200c\u200d";
+const CALL_G = "$figaroC" + RUN_ID;
+const MARKED = new WeakMap();  // function -> {name, marked}: what a marked name last gave for it
+
+function unmark(text) {
+  return text.indexOf(MARK) === -1 ? text : text.split(MARK).join("");
+}
+
+// Figma's methods sit on the layer's prototype, non-writable and non-configurable;
+// a script's own are writable.
+function figmasMethod(target, name) {
+  for (let o = target, i = 0; o !== null && o !== undefined && i < 20; o = Object.getPrototypeOf(o), i++) {
+    const d = Object.getOwnPropertyDescriptor(o, name);
+    if (d) return d.writable === false && d.configurable === false;
+  }
+  return false;
+}
+
+function markedFunction(target, name, fn) {
+  if (typeof fn !== "function") return fn;  // x.fooAsync?.() stays undefined, x.fooAsync() fails as it did
+  let kept = MARKED.get(fn);
+  if (!kept || kept.name !== name) {
+    const marked = figmasMethod(target, name)
+      ? function (call, ...args) { return call(fn, this, args, name); }
+      : function (call, ...args) { return new.target ? new fn(...args) : fn.apply(this, args); };
+    MARKED.set(fn, kept = { name, marked });
+  }
+  return kept.marked;
+}
+
+function markName(name) {
+  const key = name + MARK;
+  if (Object.prototype.hasOwnProperty.call(Object.prototype, key)) return;
+  Object.defineProperty(Object.prototype, key, {
+    configurable: true,
+    get() { "use strict"; return markedFunction(this, name, this[name]); },
+  });
+}
+
+// What a marked call of a Figma method goes through: it ends at the deadline or on abort, and
+// its time is counted under the method's name.
+function methodCalls(isAborted, gate) {
+  return (fn, self, args, name) => {
+    if (isAborted()) throw new Error(ABORTED_TEXT);
+    const p = fn.apply(self, args);
+    return p && typeof p.then === "function" ? gate.race(p, "." + name) : p;
+  };
+}
+
+// The insertions that mark the calls of …Async members in `mask` (codeMask).
+function markCalls(mask, ins) {
+  // An object with no prototype has no marked names: a script that makes one and has …Async
+  // members of its own runs as it is.
+  if (/\bObject\s*\.\s*create\s*\(\s*null\b|__proto__\s*:\s*null\b|\bsetPrototypeOf\b/.test(mask) &&
+      /(?:^|[^.\w$])[\w$]*Async\b|\.\s*[\w$]*Async\s*=(?!=)/.test(mask)) return;
+  const member = /\.\s*([A-Za-z_$][\w$]*Async)(?=(\s*(?:\?\.\s*)?\())/g;
+  let m;
+  while ((m = member.exec(mask))) {
+    if (mask[m.index - 1] === ".") continue;  // ...spreadAsync()
+    // super.x() looks x up on the class above and calls it with `this`: a getter would find this.x
+    if (/(?:^|[^\w$.])super\s*$/.test(mask.slice(Math.max(0, m.index - 16), m.index))) continue;
+    try { markName(m[1]); } catch (e) { return; }  // Object.prototype takes nothing: no marks
+    const end = m.index + m[0].length;
+    ins.push([end, MARK], [end + m[2].length, CALL_G + ","]);
+  }
+}
+
+// The code with a guard in the head of each loop and its calls of …Async members
+// marked, and per line the columns that moves: {code, shifts}, shifts null if
+// there is nothing to change. `loops: false` leaves the loops as they are.
+function guardLoops(code, loops) {
   const src = String(code);
   const mask = codeMask(src);
   const breaks = [];  // where each line ends
@@ -2611,7 +2724,7 @@ function guardLoops(code) {
   const ins = [];  // [index, text]
   const head = /(^|[^\w$#.\u0080-\uffff])(while|for)\s*(await\b)?\s*\(/g;  // not in a name (éwhile)
   let m;
-  while ((m = head.exec(mask))) {
+  while (loops !== false && (m = head.exec(mask))) {
     const open = m.index + m[0].length - 1;
     head.lastIndex = open + 1;
     if (m[3]) continue;  // for await
@@ -2642,6 +2755,7 @@ function guardLoops(code) {
     if (!mask.slice(a + 1, b).trim()) ins.push([a + 1, guard(a + 1)]);
     else ins.push([a + 1, guard(a + 1) + " && ("], [b, ")"]);
   }
+  markCalls(mask, ins);
   if (!ins.length) return { code: src, shifts: null };
   ins.sort((x, y) => x[0] - y[0]);
   const shifts = {};  // line -> [[column in the code as it was, length], …]
@@ -2691,11 +2805,12 @@ function loopGuard(id, deadline, lib) {
   };
 }
 
-// new Function(...params, body(code)) for the guarded code, or for the code as
-// it is if the guards break it. {fn, shifts}
+// new Function(...params, body(code)) for the rewritten code; without the loop
+// guards if they break it, and as it is if that breaks it too. {fn, shifts}
 function compileGuarded(params, body, code) {
-  const guarded = guardLoops(code);
-  if (guarded.shifts) {
+  for (const loops of [true, false]) {
+    const guarded = guardLoops(code, loops);
+    if (!guarded.shifts) continue;
     try {
       return { fn: new Function(...params, body(guarded.code)), shifts: guarded.shifts };
     } catch (e) {
@@ -2709,8 +2824,8 @@ function compileGuarded(params, body, code) {
 // longer swallows the closing `})();`. `lib` is what the --lib files define.
 // Strict mode, on the first line so the lines don't move: a write that can't
 // happen (node.fills[0].color = …, a frozen array) fails instead of doing
-// nothing, silently. The loops' guard is the last parameter.
-const SCRIPT_PARAMS = ["figma", "print", "h", "lib", GUARD_G];
+// nothing, silently. The loops' guard and the marked calls' `call` come last.
+const SCRIPT_PARAMS = ["figma", "print", "h", "lib", GUARD_G, CALL_G];
 
 function compileScript(code) {
   return compileGuarded(SCRIPT_PARAMS, (text) =>
@@ -2752,7 +2867,7 @@ function scriptPositions(stack, lineCount, shifts) {
 // leads back to itself or a BigInt, as well as it can, never failing the script.
 function printable(a) {
   const isError = (v) => v instanceof Error || Object.prototype.toString.call(v) === "[object Error]";
-  if (isError(a) || a === null || typeof a !== "object") return String(a);
+  if (isError(a) || a === null || typeof a !== "object") return unmark(String(a));
   const plain = (v) => (typeof v === "bigint" || isError(v) ? String(v) : v);
   try {
     return JSON.stringify(a, (key, v) => plain(v), 2);
@@ -2774,7 +2889,7 @@ function printable(a) {
 }
 
 function errorText(e) {
-  if (e && e.message) return String(e.message);
+  if (e && e.message) return unmark(String(e.message));
   if (e && typeof e === "object") {
     return "an error with no text — that is how Figma ends getNodeByIdAsync for an id from another " +
       "file or a deleted node (after ~10 s)";
@@ -2822,7 +2937,7 @@ function ownFrames(stack, own) {
     }
   }
   for (const o of own) delete o.used;
-  return kept.join("\n");
+  return unmark(kept.join("\n"));
 }
 
 // Fonts loaded in this run of the plugin. Figma keeps a loaded font loaded, and
@@ -2885,8 +3000,17 @@ function nodeHere(id) {
 // even without h.ck(), and a call that never settles ends at the deadline.
 function forward(target, overrides, guard, path, guarded) {
   const bound = new Map();
+  const marked = new Map();
   return new Proxy({}, {
-    get(_, key) {
+    get(self, key, receiver) {
+      // a marked call (markCalls) of figma's: the same function as ever, the `call` dropped
+      if (typeof key === "string" && key.endsWith(MARK)) {
+        const plain = this.get(self, key.slice(0, -MARK.length), receiver);
+        if (typeof plain !== "function") return plain;
+        let fn = marked.get(plain);
+        if (!fn) marked.set(plain, fn = function (call, ...args) { return plain.apply(this, args); });
+        return fn;
+      }
       if (Object.prototype.hasOwnProperty.call(overrides, key)) return overrides[key];
       const value = target[key];
       if (typeof value !== "function") return value;
@@ -3429,7 +3553,9 @@ async function inspectTree(root, opts, ctx) {
   };
   const component = async (n) => {
     let mc = null;
-    try { mc = await n.getMainComponentAsync(); } catch (e) { /* its library is gone */ }
+    try { mc = await layerCall(ctx, n, "getMainComponentAsync"); } catch (e) {
+      if (stopped(e)) throw e;  // else: its library is gone
+    }
     if (!mc) return undefined;
     const set = mc.parent && mc.parent.type === "COMPONENT_SET" ? mc.parent : null;
     const label = set ? set.name + " / " + mc.name : mc.name;
@@ -3630,7 +3756,7 @@ function hiddenBy(node) {
   return null;
 }
 
-async function shotOf(node, opts) {
+async function shotOf(node, opts, h) {
   if (!node || typeof node.exportAsync !== "function") {
     throw new Error("h.shot: " + (node ? node.type + " \"" + node.name + "\"" : "no node") +
       " — it cannot be exported");
@@ -3656,7 +3782,7 @@ async function shotOf(node, opts) {
   // A layer whose children or effects stick out of it exports larger than the layer;
   // absolute bounds give exactly its own size (for a picture reused inside a mockup).
   if (opts.absolute) settings.useAbsoluteBounds = true;
-  const bytes = await node.exportAsync(settings);
+  const bytes = await layerCall(h, node, "exportAsync", [settings]);
   // Figma draws nothing for a hidden layer, nor for one inside a hidden layer: the PNG is 1×1
   // and empty. The CLI says so (cli_extras.save_shots), and names the layer that hides it.
   const hider = hiddenBy(node);
@@ -3855,7 +3981,7 @@ function compileLib(item) {
     JSON.stringify(n) + ": typeof " + n + " === 'undefined' ? undefined : " + n).join(", ") + "});";
   const entry = { name: String(item.name || "lib"), base, lines: src.split("\n"), shifts: null };
   try {
-    const compiled = compileGuarded(["figma", "print", "h", "lib", "module", "exports", GUARD_G], (text) =>
+    const compiled = compileGuarded(["figma", "print", "h", "lib", "module", "exports", GUARD_G, CALL_G], (text) =>
       '"use strict"; let ' + GUARD_N + " = 1;" + "\n".repeat(base) + text + tail, src);
     entry.factory = compiled.fn;
     entry.shifts = compiled.shifts;
@@ -3865,7 +3991,7 @@ function compileLib(item) {
   return entry;
 }
 
-function loadLibs(items, fig, print, h, errors, guard) {
+function loadLibs(items, fig, print, h, errors, guard, call) {
   const lib = {};
   if (!Array.isArray(items)) return lib;
   for (const item of items) {
@@ -3884,7 +4010,7 @@ function loadLibs(items, fig, print, h, errors, guard) {
     }
     if (entry.error) throw entry.error;
     const module = { exports: {} };
-    Object.assign(lib, entry.factory(fig, print, h, lib, module, module.exports, guard(entry.name)));
+    Object.assign(lib, entry.factory(fig, print, h, lib, module, module.exports, guard(entry.name), call));
   }
   return lib;
 }
@@ -3941,7 +4067,7 @@ Object.assign(HELPERS, {
   // A picture: {format: png|jpg|svg|pdf, scale, width, absolute}; base64 in `data`.
   async shot(node, opts) {
     const n = typeof node === "string" ? await HELPERS.resolve(node) : node;
-    return await shotOf(n, opts);
+    return await shotOf(n, opts, this);
   },
 
   // Fill a layer with a picture, instead of the fills it has: `source` is the
@@ -4138,7 +4264,7 @@ async function findInFile(h, q) {
   let cut = false;
   for (const page of figma.root.children) {
     if (h && typeof h.ck === "function") h.ck();
-    if (typeof page.loadAsync === "function") await page.loadAsync();
+    if (typeof page.loadAsync === "function") await layerCall(h, page, "loadAsync");
     for (const r of HELPERS.find(page, q)) {
       if (out.length >= FIND_FILE_MAX) { cut = true; break; }
       out.push(Object.assign(r, { page: page.name, pageId: page.id }));
@@ -4489,7 +4615,7 @@ async function auditRun(root, opts, env) {
     seq++;
   };
 
-  if (root.type === "PAGE" && typeof root.loadAsync === "function") await root.loadAsync();
+  if (root.type === "PAGE" && typeof root.loadAsync === "function") await layerCall(env.h, root, "loadAsync");
   const was = fig.skipInvisibleInstanceChildren;
   fig.skipInvisibleInstanceChildren = true;
   const started = Date.now();
@@ -4765,7 +4891,10 @@ async function auditRun(root, opts, env) {
       why = 'it is named "' + auditShort(n.name, 30) + '"';
     } else if (n.type === "INSTANCE") {
       let main = null;
-      try { main = await n.getMainComponentAsync(); } catch (e) { main = null; }
+      try { main = await layerCall(env.h, n, "getMainComponentAsync"); } catch (e) {
+        if (stopped(e)) throw e;
+        main = null;
+      }
       const names = main ? [main.name, main.parent && main.parent.type === "COMPONENT_SET" ? main.parent.name : ""] : [];
       if (names.some((s) => auditWords(s).some((x) => AUDIT_BUTTON.has(x)))) why = 'its component is "' + auditShort(names[1] || names[0], 30) + '"';
     }
@@ -5024,6 +5153,7 @@ Object.assign(HELPERS, {
     const h = this;
     return await auditRun(root, opts, {
       fig: figmaOf(h),
+      h,
       ck: h && typeof h.ck === "function" ? h.ck : null,
       wait,
       resolve: (x) => HELPERS.resolve(x),
