@@ -234,6 +234,32 @@ return [node.fills[0].bound, node.strokes[0].bound, node.itemSpacing];`);
       ["error", true]);
   }
 
+  // ─── one look a script ──────────────────────────────────────────────────
+  {
+    const card = component("CARD", "Card");
+    const counter = { looks: 0 };
+    const env = load([instance(card, [], counter), instance(component("ICON", "Icon"), [], counter)]);
+    const each = `let failed = 0;
+for (const key of ["A", "B", "C"]) { try { await h.importComp(key); } catch (e) { failed++; } }
+return [failed, (await h.importComp("ICON")).name, (await h.importComp("CARD")).name];`;
+    const got = await env.exec(each, { importTimeout: 0.05 });
+    check("the page is walked once a script: keys that aren't there don't walk it again, and it keeps " +
+      "what it found by key", [got.value, counter.looks], [[3, "Icon", "Card"], 2]);
+    await env.exec('return (await h.importComp("CARD")).name;', { importTimeout: 0.05 });
+    check("…and the next script looks anew", counter.looks, 4);
+
+    let asked = 0;
+    const stuck = { type: "INSTANCE", children: [], getMainComponentAsync: () => { asked++; return never(); } };
+    const slow = load([instance(card), stuck], { COPY_MS: 100 });
+    const cut = await slow.exec(`const out = [];
+for (const key of ["A", "B", "CARD"]) {
+  try { out.push((await h.importComp(key)).name); } catch (e) { out.push("none"); }
+}
+return out;`, { importTimeout: 0.05 });
+    check("a look that ran out of time isn't repeated, and what it found by then serves",
+      [cut.value, asked], [["none", "none", "Card"], 1]);
+  }
+
   // ─── the look is bounded ─────────────────────────────────────────────────
   {
     const card = component("CARD", "Card");

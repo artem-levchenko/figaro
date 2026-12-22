@@ -127,7 +127,7 @@ function figmaOf(h) {
 }
 
 // What the script's h needs for an import by key that hung (importOrCopy): its
-// deadline, its print() and the copies found so far.
+// deadline, its print(), the look through the page and the copies given out.
 const SCRIPT_RUN = Symbol("run");
 
 // The files that came with the script (`exec --image NAME=FILE`, `figaro
@@ -154,7 +154,8 @@ function unanswered(e) {
 
 // An import by key that hit the library limit still has a way out when the open
 // page already uses that component or variable: a look through its layers,
-// bounded by their number and by time, that loads no other page.
+// bounded by their number and by time, that loads no other page. It is taken once
+// a script, and what it found is kept by key.
 const COPY_LAYERS = 5000;
 const COPY_MS = 3000;
 const COPY_MARGIN_MS = 500;  // left to the script after the look
@@ -168,45 +169,44 @@ function aliasIds(bound, out) {
   return out;
 }
 
-// The component or variable with this key among what the open page uses, or
-// null: none there, or `over()` said the time is up.
-async function lookOnPage(kind, key, over) {
+// Fills `found` with the components and variables the open page uses, by key,
+// until the page ends or `over()` says the time is up.
+async function lookOnPage(found, over) {
   const queue = Array.from(figma.currentPage.children || []);
   const asked = new Set();  // variable ids
+  const keep = (kind, x) => { if (x && !found[kind].has(x.key)) found[kind].set(x.key, x); };
   for (let i = 0; i < queue.length && !over(); i++) {
     const n = queue[i];
     try {
       const below = queue.length < COPY_LAYERS && n.children;
       if (below) for (const c of below) queue.push(c);
-      if (kind === "variable") {
-        for (const id of aliasIds(n.boundVariables, [])) {
-          if (asked.has(id) || over()) continue;
-          asked.add(id);
-          const v = await figma.variables.getVariableByIdAsync(id);
-          if (v && v.key === key) return v;
-        }
-      } else if (n.type === "COMPONENT") {
-        if (n.key === key) return n;
-      } else if (n.type === "INSTANCE") {
-        const c = await n.getMainComponentAsync();
-        if (c && c.key === key) return c;
-      }
+      if (n.type === "COMPONENT") keep("component", n);
+      else if (n.type === "INSTANCE") keep("component", await n.getMainComponentAsync());
     } catch (e) { /* a layer or a component that can't be read: the next one */ }
+    try {
+      for (const id of aliasIds(n.boundVariables, [])) {
+        if (asked.has(id) || over()) continue;
+        asked.add(id);
+        keep("variable", await figma.variables.getVariableByIdAsync(id));
+      }
+    } catch (e) { /* the same, of its variables */ }
   }
-  return null;
 }
 
-// lookOnPage, within COPY_MS and the script's deadline.
-async function findOnPage(kind, key, run) {
+// lookOnPage, within COPY_MS and the script's deadline. A look that ran out of
+// time gives what it had by then.
+async function walkPage(run) {
+  const found = { component: new Map(), variable: new Map() };
   const until = Math.min(Date.now() + COPY_MS, run.deadline - COPY_MARGIN_MS);
-  if (!(until > Date.now())) return null;
+  if (!(until > Date.now())) return found;
   let timer;
-  const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), until - Date.now()); });
+  const late = new Promise((resolve) => { timer = setTimeout(resolve, until - Date.now()); });
   try {
-    return await Promise.race([late, lookOnPage(kind, key, () => Date.now() >= until || run.aborted())]);
-  } finally {
+    await Promise.race([late, lookOnPage(found, () => Date.now() >= until || run.aborted())]);
+  } catch (e) { /* a page that can't be read: what was found before */ } finally {
     clearTimeout(timer);
   }
+  return found;
 }
 
 // `load()`, the import by key, for a helper of `h`. Only when it hits the library
@@ -217,27 +217,20 @@ async function importOrCopy(h, kind, key, load) {
   const run = h && h[SCRIPT_RUN];
   if (!run) return await load();
   const id = kind + " " + key;
-  if (run.copies.has(id)) {
-    const known = await run.copies.get(id);
-    if (known) return known;
-  }
+  if (run.copies.has(id)) return run.copies.get(id);
   try {
     return await load();
   } catch (e) {
     if (!unanswered(e)) throw e;
-    if (!run.copies.has(id)) {
-      run.copies.set(id, findOnPage(kind, key, run).then((got) => {
-        if (!got) run.copies.delete(id);
-        else {
-          const set = got.parent && got.parent.type === "COMPONENT_SET" ? got.parent.name + " / " : "";
-          run.print("⚠ Figma did not answer the import of " + kind + " \"" + set + got.name + "\" by key: this is " +
-            "the copy the file already has (used on the open page), which may be older than the library's");
-        }
-        return got;
-      }));
-    }
-    const got = await run.copies.get(id);
+    if (!run.page) run.page = walkPage(run);
+    const got = (await run.page)[kind].get(key);
     if (!got) throw e;
+    if (!run.copies.has(id)) {  // two asked for together: one warning
+      run.copies.set(id, got);
+      const set = got.parent && got.parent.type === "COMPONENT_SET" ? got.parent.name + " / " : "";
+      run.print("⚠ Figma did not answer the import of " + kind + " \"" + set + got.name + "\" by key: this is " +
+        "the copy the file already has (used on the open page), which may be older than the library's");
+    }
     return got;
   }
 }
@@ -967,7 +960,7 @@ figma.ui.onmessage = async (msg) => {
   try {
     const fig = scriptFigma(h.aborted, print, gate);
     h[SCRIPT_FIGMA] = fig;  // a helper's import by key ends at the deadline too
-    h[SCRIPT_RUN] = { deadline, print, aborted: h.aborted, copies: new Map() };
+    h[SCRIPT_RUN] = { deadline, print, aborted: h.aborted, copies: new Map(), page: null };
     h[SCRIPT_IMAGES] = scriptImages(msg.images);
     const guard = (name) => loopGuard(id, deadline, name);
     const lib = loadLibs(msg.libs, fig, print, h, libErrors, guard);  // --lib files
