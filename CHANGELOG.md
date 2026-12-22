@@ -23,6 +23,12 @@ file; the release notes say when it has to be imported again.
   were the ones missing. Now the threads with the latest news stay (a new reply in an old thread counts), still
   oldest first, and the answer says plainly how many older threads were left out and how to see them.
 
+### Fixed
+
+- **The plugin starts again.** Figma refused to run the 1.17.0 plugin from its menu ("An error occurred while running
+  this plugin"), as its text had something that looks like an `import` expression. With 1.17.0 installed there is no
+  window with an Update button to press: run `git pull` in Figaro's folder, then start the plugin from the menu.
+
 ## [1.17.0] — 2026-12-22
 
 ### Added

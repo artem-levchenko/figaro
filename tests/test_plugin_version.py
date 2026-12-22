@@ -48,3 +48,20 @@ def test_plugin_version_bumped_with_plugin_code():
         f"plugin/ changed but PLUGIN_VERSION is still {version!r}. Bump it in "
         f"plugin/code.js (e.g. today's date + .1), then run this test again — "
         f"it will print the line to add to {FINGERPRINTS.name}.")
+
+
+# What Figma's sandbox looks for in a plugin's text before it runs it, in strings, comments and regular
+# expressions too (the patterns of realms-shim, whose error Figma shows). `figaro reload` doesn't go through
+# this check, so a build it loads can still fail to start from Figma's menu.
+REFUSED = {"import expression": r"\bimport\s*(?:\(|/[/*])", "direct eval": r"\beval\s*(?:\(|/[/*])",
+           "HTML comment": "<!" + "--|--" + ">"}
+
+
+def refused(text):
+    return [(what, text.count("\n", 0, m.start()) + 1) for what, rx in REFUSED.items() for m in re.finditer(rx, text)]
+
+
+def test_figma_agrees_to_run_the_plugin():
+    for name in ("code.js", "ui.html"):
+        assert refused((PLUGIN / name).read_text(encoding="utf-8")) == [], f"plugin/{name}: Figma won't start it"
+    assert refused("a\n/^import(x)/") == [("import expression", 2)]

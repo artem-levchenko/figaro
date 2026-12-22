@@ -359,6 +359,11 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   older plugin. A changed `manifest.json` reaches Figma no sooner than the plugin's next run from its menu:
   Hot reload and `figaro reload` keep the one it started with. For a new list of `permissions` that run was
   enough (checked live); for other fields, import it again.
+- **Before a release that changes `plugin/`, start the plugin from Figma's menu once.** Figma reads the text of
+  `code.js` and `ui.html` before it runs them and refuses `import` or `eval` with a bracket or a comment right
+  after it, and HTML comments, in strings, comments and regular expressions too ("possible import expression
+  rejected"). `figaro reload` goes round that check: 1.17.0 passed every live test that way and didn't start for
+  anyone. `tests/test_plugin_version.py` looks for the same patterns.
 - **A window and a bridge of different releases meet during an update by hand** (`git pull`, then a re-run of
   the plugin or a restart of the bridge). Builds from before 1.0.0 need nothing, but the 1.0.0 window and
   bridge have no `board`: keep the bridge's `update`, `outdated` and `peers` messages, the window's view

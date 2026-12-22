@@ -9,7 +9,7 @@ figma.showUI(__html__, { width: UI_WIDTH, height: 70, title: "Figaro Relay", the
 // disk and asks for a re-Run when they differ, because a running plugin keeps
 // the code it started with. Bump it on every change to plugin/ —
 // tests/test_plugin_version.py fails until you do.
-const PLUGIN_VERSION = "2026-12-22.2";
+const PLUGIN_VERSION = "2026-12-22.3";
 
 // What this build can do beyond a plain exec, so the bridge knows which
 // requests it may send (an older build gets `figaro reload` first).
@@ -609,8 +609,9 @@ const IMPORT_SHORT_MS = 4000;  // over the ~2.7 s 68 imports once took each; nin
 // The library calls that share a fate: Figma can stop answering imports of
 // components and still answer those of variables and styles.
 function libraryKind(name) {
+  // (?:import), as Figma refuses to run a plugin whose text has "import" and a bracket right after it
   return name.indexOf("teamLibrary.") === 0 ? "teamLibrary"
-    : name.replace(/^variables\./, "").replace(/^import(\w*?)(?:Set)?ByKeyAsync$/, "$1");
+    : name.replace(/^variables\./, "").replace(/^(?:import)(\w*?)(?:Set)?ByKeyAsync$/, "$1");
 }
 function seconds(ms) {
   return (ms < 10000 ? Math.round(ms / 100) / 10 : Math.round(ms / 1000)) + " s";
