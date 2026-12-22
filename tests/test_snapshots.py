@@ -1080,9 +1080,9 @@ def test_done_looks_once_through_each_old_snapshot(monkeypatch):
 
 
 def test_done_stops_looking_in_time_and_leaves_the_read_the_rest(monkeypatch):
-    clock, [(payload, timeout)], lines = done_with(0.4, monkeypatch)
-    assert clock.looks == 3  # it had 1 s of the 3 for that
-    assert timeout == pytest.approx(3 - 1.2) and payload["timeout"] == pytest.approx(3 - 1.2)
+    clock, [(payload, timeout)], lines = done_with(0.3, monkeypatch)
+    assert clock.looks == 3  # it had 0.7 s of the 3 for that
+    assert timeout == pytest.approx(3 - 0.9) and payload["timeout"] == pytest.approx(3 - 0.9)
     assert "not everything you changed was kept" in lines[0] and "figaro snap <frame>" in lines[0]
 
 
