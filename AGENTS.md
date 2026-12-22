@@ -247,17 +247,22 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   `GET /v1/files/:key/meta` (the scope `file_metadata:read`), best effort: it never fails a reply.
 - `library_report.py` — `figaro libs`, lazy imported by `cli_extras.py`: two read-only quick scripts (the
   layers' components, styles and variables, with a layer limit, a time budget and a limit on the library
-  request; `--publish`, the publish status of the file's own things) and the text. An instance is read by its
-  main component, its overrides and the nested instances swapped in it (`own` of the main components tells a
-  swap from what the component holds, which is the library's and isn't counted); a local main component
-  is walked once, wherever it is. Variables are placed by their collection's key among
+  request; `--publish`, the publish status of the file's own things, whose page reading takes at most half of
+  the time) and the text. An instance is read by its main component, its overrides and the nested instances
+  swapped in it (`own` of the main components tells a swap from what the component holds, which is the
+  library's and isn't counted, as a variable bound by a library's style isn't); of what is put into a slot
+  only the instances are found, as any nested instance, and its other layers aren't read. A local main
+  component is walked once, wherever it is. Variables are placed by their collection's key among
   `figma.teamLibrary`'s (a file may hold one collection under several ids, and under its old name);
-  components and styles by the catalogues and `POST /library/keys`, whose answers `catalog.py` keeps, with
-  the files' names, in `libraries/_keys.json` ("gone" and "closed" are asked again after a day, a file key
-  only with what is left of the 40). Two versions of one thing, under ids of their own, are one by key. What
-  is from a library that isn't among `figma.teamLibrary`'s names is told apart by the name Figma gave its
-  file, never by one read off a link; that list has only libraries with variables, and the line says so.
-  Nothing is ever published, and nothing is imported.
+  components and styles by the catalogues (one the report leans on counts as used) and
+  `POST /library/keys`, whose answers `catalog.py` keeps, with the files' names, in `libraries/_keys.json`
+  ("gone" is asked again after a day, a file key only with what is left of the 40; "closed" isn't kept: the
+  next token may open the file). Two versions of one thing, under ids of their own, are one by key.
+  What is from a library that isn't among `figma.teamLibrary`'s names is listed to check, not as a problem
+  (`elsewhere`): that list has only libraries with variables. It is told apart by the name Figma gave the
+  library's file within a day, never by an older one or one read off a link. A layer counts once in a line,
+  however many of its things it uses (`ids`, a number per layer). Nothing is ever published, and nothing is
+  imported.
 - `bridge_review.py` — the Reviewer, a built-in agent in each file's Agents (`board.files[].reviewer`, only
   with the settings' Reviewer on). Its switch is per file, kept by file key in `reviewer.json` next to the token,
   off by default. `bridge_board.finished` hands it the layers a script changed (`track`: the ids of `changes.top`

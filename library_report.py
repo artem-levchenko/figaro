@@ -79,18 +79,28 @@ const use = (map, id, layer, make) => {
 };
 
 const styleUse = (id, layer) => { if (typeof id === "string" && id) use(styleIds, id, layer); };
-const aliases = (v, layer) => {
+// The variables layers bind, each with the style the field takes its value from: what a library's
+// style holds is the library's, as with a component.
+const bindings = [];
+const aliases = (v, layer, style) => {
   if (!v || typeof v !== "object") return;
-  if (v.type === "VARIABLE_ALIAS" && v.id) use(varIds, v.id, layer);
-  else for (const k of Object.keys(v)) aliases(v[k], layer);
+  if (v.type === "VARIABLE_ALIAS" && v.id) bindings.push([v.id, layer, style]);
+  else for (const k of Object.keys(v)) aliases(v[k], layer, style);
 };
-const paints = (list, layer) => {
+const paints = (list, layer, style) => {
   if (!Array.isArray(list)) return;
   for (const p of list) {
-    aliases(p.boundVariables, layer);
-    for (const s of p.gradientStops || []) aliases(s.boundVariables, layer);
+    aliases(p.boundVariables, layer, style);
+    for (const s of p.gradientStops || []) aliases(s.boundVariables, layer, style);
   }
 };
+const TEXT_FIELDS = ["fontSize", "fontFamily", "fontStyle", "fontWeight", "lineHeight", "letterSpacing",
+  "paragraphSpacing", "paragraphIndent"];
+const STYLE_OF = { fills: "fillStyleId", textRangeFills: "fillStyleId", strokes: "strokeStyleId",
+  effects: "effectStyleId", layoutGrids: "gridStyleId" };
+for (const f of TEXT_FIELDS) STYLE_OF[f] = "textStyleId";
+// figma.mixed: a text's segments say which style each of them has.
+const styleOf = (n, field) => (STYLE_OF[field] ? safe(() => n[STYLE_OF[field]]) : null);
 // The overridden fields that may stand for a key of boundVariables that isn't a field itself.
 const BOUND_BY = {
   textRangeFills: ["fills", "styledTextSegments"], fontSize: ["styledTextSegments"],
@@ -105,12 +115,19 @@ const STYLES = ["fillStyleId", "strokeStyleId", "effectStyleId", "gridStyleId", 
 const reads = (n, only) => {
   const wants = (f) => !only || only.has(f);
   const bound = safe(() => n.boundVariables) || {};
-  for (const k of Object.keys(bound)) if (wants(k) || (BOUND_BY[k] || []).some(wants)) aliases(bound[k], n);
-  for (const f of ["fills", "strokes"]) if (wants(f)) paints(safe(() => n[f]), n);
+  for (const k of Object.keys(bound)) {
+    if (!(wants(k) || (BOUND_BY[k] || []).some(wants))) continue;
+    const style = styleOf(n, k);
+    if (style !== figma.mixed) aliases(bound[k], n, style);
+  }
+  for (const f of ["fills", "strokes"]) {
+    const style = wants(f) && styleOf(n, f);
+    if (wants(f) && style !== figma.mixed) paints(safe(() => n[f]), n, style);
+  }
   if (n.type === "PAGE") paints(safe(() => n.backgrounds), n);
   for (const f of ["effects", "layoutGrids"]) {
     const list = wants(f) && safe(() => n[f]);
-    if (Array.isArray(list)) for (const e of list) aliases(e.boundVariables, n);
+    if (Array.isArray(list)) for (const e of list) aliases(e.boundVariables, n, styleOf(n, f));
   }
   for (const f of STYLES) {
     if (wants(f) || (f === "fillStyleId" && wants("backgroundStyleId"))) styleUse(safe(() => n[f]), n);
@@ -121,8 +138,8 @@ const reads = (n, only) => {
   for (const s of segments || []) {
     styleUse(s.textStyleId, n);
     styleUse(s.fillStyleId, n);
-    paints(s.fills, n);
-    aliases(s.boundVariables, n);
+    paints(s.fills, n, s.fillStyleId);
+    aliases(s.boundVariables, n, s.textStyleId);
   }
 };
 
@@ -248,7 +265,27 @@ const at = (seen) => {
   }
   return out;
 };
-const said = (u, o) => Object.assign(o, { layers: u.seen.size, at: at(u.seen) });
+// A number for each layer: what counts several things together counts each layer once.
+const numbers = new Map();
+const num = (id) => {
+  if (!numbers.has(id)) numbers.set(id, numbers.size);
+  return numbers.get(id);
+};
+const said = (u, o) => Object.assign(o, { layers: u.seen.size, at: at(u.seen), ids: [...u.seen.keys()].map(num) });
+const styleCache = new Map();
+const styleAt = async (id) => {
+  if (!styleCache.has(id)) {
+    let s = null;
+    try { s = await figma.getStyleByIdAsync(id); } catch (e) { h.ck(); unread++; }
+    styleCache.set(id, s);
+  }
+  return styleCache.get(id);
+};
+for (const [id, layer, style] of bindings) {
+  h.ck();
+  const s = typeof style === "string" && style ? await styleAt(style) : null;
+  if (!(s && s.remote)) use(varIds, id, layer);
+}
 const components = [];
 for (const u of comps.values()) {
   if (!u.remote && !u.noPage) continue;
@@ -257,8 +294,7 @@ for (const u of comps.values()) {
 const byKey = new Map();
 for (const [id, u] of styleIds) {
   h.ck();
-  let s = null;
-  try { s = await figma.getStyleByIdAsync(id); } catch (e) { h.ck(); unread++; }
+  const s = await styleAt(id);
   if (!s || !s.remote) continue;
   if (!byKey.has(s.key || id)) byKey.set(s.key || id, { key: s.key, name: s.name, type: s.type, seen: new Map() });
   for (const [lid, layer] of u.seen) byKey.get(s.key || id).seen.set(lid, layer);
@@ -281,8 +317,8 @@ for (const [id, u] of varIds) {
   if (v && !v.remote) continue;
   const gid = v ? (c && c.key) || v.variableCollectionId : "missing";
   if (!groups.has(gid)) {
-    groups.set(gid, { key: c ? c.key : null, name: c ? c.name : null, missing: !v, variables: new Map(),
-                      seen: new Map() });
+    groups.set(gid, { key: c ? c.key : null, name: c ? c.name : null, hidden: !!(c && c.hiddenFromPublishing),
+                      missing: !v, variables: new Map(), seen: new Map() });
   }
   const g = groups.get(gid);
   g.variables.set((v && v.key) || id, v ? v.name : id);
@@ -294,7 +330,7 @@ const present = new Map((got.list || []).map((c) => [c.key, c.name]));
 return {
   fileKey: figma.fileKey || null, file: figma.root.name, scope, layers, stopped, pagesLeft: left, unread,
   components, styles, collections: [...groups.values()].map((g) => said(g, {
-    key: g.key, name: present.get(g.key) || g.name, missing: g.missing,
+    key: g.key, name: present.get(g.key) || g.name, hidden: g.hidden, missing: g.missing,
     variables: [...g.variables.values()] })),
   enabled: got.list || null, enabledError: got.error || null,
 };
@@ -317,9 +353,10 @@ const add = (kind, o, hide, extra) => {
   else todo.push({ kind, o, extra });
 };
 const pages = [];
+// Reading the pages gets half of the time, so that what was found is asked about.
 for (const page of figma.root.children) {
   h.ck();
-  if (late()) { stopped = true; pages.push(page.name); continue; }
+  if (Date.now() - started > job.budget / 2) { stopped = true; pages.push(page.name); continue; }
   if (typeof page.loadAsync === "function") await page.loadAsync();
   for (const n of page.findAllWithCriteria({ types: ["COMPONENT", "COMPONENT_SET"] })) {
     h.ck();
@@ -347,7 +384,9 @@ for (const v of await figma.variables.getLocalVariablesAsync()) {
   const c = collections.get(v.variableCollectionId) || { name: "", hide: false };
   add("variable", v, c.hide || !!v.hiddenFromPublishing || hidden(v.name), { collection: c.name });
 }
-// Asked a batch at a time: one after another, a kit's components take half a minute.
+// Asked a batch at a time: one after another, a kit's components take half a minute. A page that
+// took longer than its share still leaves a quarter of the budget to ask in.
+const askBy = Math.max(job.budget, Date.now() - started + job.budget / 4);
 let silent = false;
 const ask = async ({ o }) => {
   try {
@@ -356,7 +395,7 @@ const ask = async ({ o }) => {
 };
 for (let i = 0; i < todo.length; i += job.atOnce) {
   h.ck();
-  if (late()) { stopped = true; unread += todo.length - i; break; }
+  if (Date.now() - started > askBy) { stopped = true; unread += todo.length - i; break; }
   const batch = todo.slice(i, i + job.atOnce);
   for (const t of batch) total[t.kind]++;
   if (silent) { failed += batch.length; continue; }
@@ -511,8 +550,11 @@ def look_up(cli, wanted, unnamed=()):
            for what in ("components", "styles") for key, answer in (resp.get(what) or {}).items()}
     names = resp.get("names") or {}
     if new or names:
+        # a file the account can't open today may open for the next token: asked every run
+        closed = [k for k, a in new.items() if a.get("closed")]
         try:
-            catalog.keep_keys(new, {k: {"name": name, "at": now} for k, name in names.items()})
+            catalog.keep_keys({k: a for k, a in new.items() if k not in closed},
+                              {k: {"name": name, "at": now} for k, name in names.items()}, forget=closed)
         except OSError as e:
             say(f"  ⚠ can't keep the answers in {catalog.folder()}: {e.strerror or e}")
     stop = resp.get("stopped")
@@ -523,25 +565,28 @@ def look_up(cli, wanted, unnamed=()):
 # ─── the report ──────────────────────────────────────────────────────────
 
 def _problem(kind, text, items, **more):
-    """A problem over one or more entries, with up to AT of the layers that use them."""
+    """A problem over one or more entries, with up to AT of the layers that use them, and how
+    many layers do: one that uses two of them counts once."""
     layers = list({layer["id"]: layer for item in items for layer in item["at"]}.values())[:AT]
-    return dict(more, kind=kind, text=text, layers=layers, count=sum(item["layers"] for item in items))
+    return dict(more, kind=kind, text=text, layers=layers,
+                count=len({number for item in items for number in item["ids"]}))
 
 
-def _several(kind, things, tail, **more):
-    """One problem for several components and styles: `things` is [(what, name, items)]."""
+def _several(kind, things, tail="", head="", **more):
+    """One line for several components and styles: `things` is [(what, name, items)]."""
     counts = [_count(sum(1 for w, _, _ in things if w == word), word)
               for word in ("component", "style") if any(w == word for w, _, _ in things)]
     names = [name for _, name, _ in things]
     shown = ", ".join(f'"{n}"' for n in names[:NAMES]) + (f" +{len(names) - NAMES}" if len(names) > NAMES else "")
-    return _problem(kind, f"{' and '.join(counts)} {tail} ({shown})", [i for _, _, items in things for i in items],
-                    names=names, **more)
+    return _problem(kind, f"{head}{' and '.join(counts)}{tail} ({shown})",
+                    [i for _, _, items in things for i in items], names=names, **more)
 
 
 def build(answer, answers, listed, names, now, told=None):
-    """(libraries, problems, keys not judged) from the script's answer and what is known. `names`
-    are shown; `told`, the ones Figma itself gave (all of `names` without it), are compared with
-    the enabled libraries': a name read off a link may differ from the library's."""
+    """(libraries, lines, keys not judged) from the script's answer and what is known. A line of
+    the kind "elsewhere" is something to check, the others are problems. `names` are shown;
+    `told`, the ones Figma itself gave within a day (all of `names` without it), are compared with
+    the enabled libraries': an older name, or one read off a link, may differ from the library's."""
     told = names if told is None else told
     enabled = answer.get("enabled")
     by_key = {c["key"]: c["library"] for c in enabled or []}
@@ -586,8 +631,8 @@ def build(answer, answers, listed, names, now, told=None):
             hidden.append(_problem("hidden", f"{label} isn't published: it may be a hidden {what_name} of "
                                    "a library", dead, name=name))
         else:
-            gone.append(_problem("unpublished", f"{label} is published no more (or never was)", dead,
-                                 name=name))
+            gone.append(_problem("unpublished", f"{label} is published no more, or was never in a library "
+                                 "REST can see", dead, name=name))
 
     for group in _groups(answer["components"]):
         place("components", "component", group["name"], group["items"])
@@ -615,7 +660,7 @@ def build(answer, answers, listed, names, now, told=None):
             continue  # Figma didn't say what is enabled, or what the collection is: nothing is judged
         listed_names = ", ".join(c["variables"][:NAMES]) + (f", +{n - NAMES}" if n > NAMES else "")
         head = f'{_count(n, "variable")} of collection "{name}" ({listed_names})'
-        if _hidden(name):
+        if _hidden(name) or c.get("hidden"):
             hidden.append(_problem("hidden", f"{head}: may be a hidden collection of an enabled library", [c],
                                    name=name, variables=c["variables"]))
         else:
@@ -629,11 +674,11 @@ def build(answer, answers, listed, names, now, told=None):
     out.sort(key=lambda x: (-(x["components"] + x["styles"] + x["variables"]), x["name"] or x["fileKey"] or ""))
     if any(unknown.values()):
         out.append(dict(unknown, name=None, fileKey=None, enabled=None, unknown=True))
-    # Figma tells a plugin only of the enabled libraries that have variables, so this says no more.
-    other = [_several("elsewhere", things, f'from "{told[where]}", which is not among the libraries with '
-                      "variables enabled here", fileKey=where) for where, things in elsewhere.items()]
+    # To check, not problems: Figma tells a plugin only of the enabled libraries that have variables.
+    other = [_several("elsewhere", things, head=f'"{told[where]}": ', fileKey=where)
+             for where, things in elsewhere.items()]
     if closed:
-        closed = [_several("closed", closed, "from a library your account can't open")]
+        closed = [_several("closed", closed, " from a library your account can't open")]
     return out, other + deleted + gone + closed + foreign + hidden, unjudged
 
 
@@ -696,8 +741,16 @@ def report(args, cli, answer):
     unnamed = nameless(groups, answer["styles"], answers, listed, cached, now)
     new, said_names, notes = look_up(cli, wanted, unnamed)
     answers.update(new)
-    told = dict({k: a["name"] for k, a in cached.items()}, **said_names)
-    libraries, problems, unjudged = build(answer, answers, listed, dict(names, **told), time.time(), told)
+    told = {k: a["name"] for k, a in cached.items() if now - a["at"] < catalog.FRESH}
+    told.update(said_names)
+    shown = dict({k: a["name"] for k, a in cached.items()}, **dict(names, **told))
+    libraries, found, unjudged = build(answer, answers, listed, shown, time.time(), told)
+    others = [p for p in found if p["kind"] == "elsewhere"]
+    problems = [p for p in found if p["kind"] != "elsewhere"]
+    catalogues = {file_key for file_key, _ in listed.values()}
+    for lib in libraries:  # a catalogue this report leans on is one in use: it isn't swept away
+        if lib.get("fileKey") in catalogues:
+            catalog._used(lib["fileKey"])
     partial = _partial(answer)
     if not unjudged:
         notes = []
@@ -706,10 +759,10 @@ def report(args, cli, answer):
     elif not notes:
         notes = [f"Figma didn't say whether {_count(unjudged, 'key')} are published: run it again"]
     if args.json:
+        said = lambda lines: [{k: v for k, v in p.items() if k != "text"} | {"says": p["text"]} for p in lines]
         data = {"ok": True, "file": answer["file"], "fileKey": answer["fileKey"], "scope": answer["scope"],
-                "layers": answer["layers"], "libraries": libraries,
-                "problems": [{k: v for k, v in p.items() if k != "text"} | {"says": p["text"]}
-                             for p in problems],
+                "layers": answer["layers"], "libraries": libraries, "elsewhere": said(others),
+                "problems": said(problems),
                 "unchecked": unjudged, "notes": partial + notes}
         print(json.dumps(data, ensure_ascii=False))
         return 0
@@ -718,10 +771,14 @@ def report(args, cli, answer):
         print(f"Libraries used {where}:")
         print("\n".join(_capped([_library_line(x) for x in libraries], args.all)))
         if (answer.get("enabled") is not None and any(not (x["enabled"] or x.get("unknown")) for x in libraries)
-                and not any(p["kind"] == "elsewhere" for p in problems)):
+                and not others):
             print("  (Figma tells a plugin only which libraries with variables are enabled)")
     else:
         print(f"No library is used {where}.")
+    if others:
+        print("From libraries not seen as enabled here (Figma tells a plugin only of those with variables): "
+              "check them.")
+        print("\n".join(_capped([_problem_line(p) for p in others], args.all)))
     if problems:
         print("Problems:")
         print("\n".join(_capped([_problem_line(p) for p in problems], args.all)))
@@ -753,6 +810,9 @@ def _url(answer, item):
     return figma_links.node_url(answer.get("fileKey"), answer["file"], item.get("id"))
 
 
+_DELETED = "(deleted ones aren't visible to a plugin: Figma's Publish dialog shows them)"
+
+
 def publish_text(answer, every=False):
     """The lines of `libs --publish`."""
     name, total, items = answer["file"], answer["total"], answer["items"]
@@ -763,13 +823,13 @@ def publish_text(answer, every=False):
     if not all_of:
         if not complete:
             return [f'"{name}": nothing was read']
-        return [f'"{name}": it has no components, styles or variables to publish{hidden}']
+        return [f'"{name}": it has no components, styles or variables to publish{hidden}', _DELETED]
     if complete and not answer["current"] and len(items) == all_of and all(i["status"] == "UNPUBLISHED"
                                                                           for i in items):
         return [f'"{name}" was never published: {_totals(total)}{hidden}']
     if not items:
-        what = "everything" if complete else f"the {checked:,} checked"
-        return [f'Nothing to publish in "{name}": {what} is published and unchanged ({_totals(total)}){hidden}']
+        where = f'"{name}"' if complete else f'the {checked:,} checked of "{name}"'
+        return [f'Nothing new or changed to publish in {where} ({_totals(total)}){hidden}', _DELETED]
     new = sum(1 for i in items if i["status"] == "UNPUBLISHED")
     lines = [f'To publish from "{name}": {new} new, {len(items) - new} changed '
              f"({answer['current']:,} published and unchanged{hidden})"]
@@ -828,8 +888,12 @@ def _publish_partial(answer):
         lines.append(f"Figma didn't give the status of {answer['failed']:,}: run it again")
     if answer.get("stopped"):
         pages = answer.get("pagesLeft") or []
-        left = f" (pages not read: " + ", ".join(f'"{p}"' for p in pages[:5]) + ")" if pages else ""
-        lines.append(f"stopped at the time limit{left}: run it again with a longer --timeout")
+        left = [f"pages not read: " + ", ".join(f'"{p}"' for p in pages[:5])
+                + (f" +{len(pages) - 5}" if len(pages) > 5 else "")] if pages else []
+        if answer.get("unread"):
+            left.append(f"{answer['unread']:,} found but not asked about")
+        lines.append("stopped at the time limit" + (f" ({'; '.join(left)})" if left else "")
+                     + ": run it again with a longer --timeout")
     return lines
 
 
