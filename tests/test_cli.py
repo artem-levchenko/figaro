@@ -511,9 +511,9 @@ def test_doctors_checks_dont_show_in_the_plugin_window(monkeypatch, capsys):
     assert [(c["quick"], c["probe"]) for c in calls[1:]] == [(True, True)] * 3
 
 
-def doctor_with_library(answer):
+def doctor_with_library(answer, files=()):
     """doctor's calls: /status, the round trip, the library probe (`answer`), the file."""
-    status = {"ok": True, "version": "1.1.0", "plugin_connected": True, "files": []}
+    status = {"ok": True, "version": "1.1.0", "plugin_connected": True, "files": list(files)}
 
     def trip(p):
         if "1 + 1" in p["code"]:
@@ -524,70 +524,47 @@ def doctor_with_library(answer):
     return FakeBridge(status, trip)
 
 
-OK, HUNG = {"ms": 89}, {"hung": True, "ms": 7012}
-LIST_HUNG = {"hung": True, "ms": 9003}
-NONE = []  # nothing of that kind from a library on the open page
-UP, DOWN = [OK], [HUNG, HUNG, HUNG]  # what the samples of a kind said
+ANSWERS = {"ok": True, "value": 89}
+HIDDEN = ("  !  library: this file's tab is hidden: imports by key of what Figma hasn't loaded yet wait until it "
+          "is on the screen (then about 2 s)")
 
 
-def test_doctor_tries_the_imports_in_one_read_only_call_of_a_bounded_time(monkeypatch, capsys):
-    reply = {"ok": True, "value": {"list": OK, "component": UP, "style": UP, "variable": UP}}
-    rc, out, _, calls = cli(monkeypatch, capsys, "doctor", bridge_reply=doctor_with_library(reply))
-    assert rc == 0
-    assert "✓  library: answers (89 ms); imports of components, styles and variables answer" in out
+def tab_file(name, visible=None, **more):
+    f = {"name": name, "fileKey": name + "0" * 12, "doc": name.lower() + "-doc0", "conn": name.lower() + "-conn"}
+    f.update(more)
+    if visible is not None:  # None: an older window, or an older bridge
+        f["visible"] = visible
+    return f
+
+
+@pytest.mark.parametrize("files", [[], [tab_file("Draft")], [tab_file("Draft", True)]])
+def test_doctor_asks_one_read_only_list_of_libraries_and_imports_nothing(monkeypatch, capsys, files):
+    rc, out, _, calls = cli(monkeypatch, capsys, "doctor", bridge_reply=doctor_with_library(ANSWERS, files))
+    assert rc == 0 and "  ✓  library: answers (89 ms)\n" in out
     (probe,) = [c for c in calls if c and "teamLibrary" in c["code"]]
-    # one call, 10 s at most, by the library limit and the script's own alike
     assert probe["import_timeout"] == 10 and probe["timeout"] == 10
     assert probe["quick"] is True and probe["probe"] is True
-    # its own waits end before that, all together, so it answers whatever hangs
-    assert probe["code"].startswith("const WAIT_MS = 9000;")
-    for call in ("importComponentByKeyAsync", "importStyleByKeyAsync", "importVariableByKeyAsync",
-                 "getAvailableLibraryVariableCollectionsAsync"):
-        assert call in probe["code"]
+    assert not any("ByKeyAsync" in c["code"] for c in calls if c)
 
 
-ASK = ("ask the designer to open the Assets panel in this file and wait a few seconds; if that doesn't help, "
-       "to insert any component from it")
-HELP = "     → take it from an instance on the page, or " + ASK
-LATER = "     → " + ASK
-ONE = "the one tried didn't answer (7 s): imports may hang, or its library isn't enabled in this file"
-
-
-@pytest.mark.parametrize("got, lines", [
-    ((OK, DOWN, UP, UP), ["  !  library: components don't answer (7 s); styles and variables do", HELP]),
-    ((LIST_HUNG, DOWN, DOWN, DOWN), ["  !  library: the list of libraries, components, styles and variables "
-                                     "don't answer (7 s)", HELP]),
-    ((LIST_HUNG, UP, UP, UP), ["  !  library: the list of libraries doesn't answer (9 s); components, styles "
-                               "and variables do", LATER]),
-    # one sample of three answering is enough for its kind
-    ((OK, [HUNG, OK, HUNG], UP, [HUNG, HUNG]), ["  !  library: variables don't answer (7 s); components and "
-                                                "styles do", HELP]),
-    # one sample alone can't tell a hang from a library the file lacks
-    ((OK, [HUNG], UP, UP), [f"  !  library: components: {ONE}; styles and variables answer", HELP]),
-    ((OK, DOWN, [HUNG], UP), ["  !  library: components don't answer (7 s); styles: " + ONE + "; variables answer",
-                              HELP]),
-    ((OK, UP, [HUNG], [HUNG]), ["  !  library: styles and variables: the one of each tried didn't answer (7 s): "
-                                "imports may hang, or their libraries aren't enabled in this file; components answer",
-                                HELP]),
-    ((OK, DOWN, NONE, UP), ["  !  library: components don't answer (7 s); variables do; not tried: styles "
-                            "(none from a library found on the open page)", HELP]),
-    ((OK, UP, NONE, NONE), ["  ✓  library: answers (89 ms); imports of components answer; not tried: styles "
-                            "and variables (none from a library found on the open page)"]),
-    ((OK, NONE, NONE, NONE), ["  ✓  library: answers (89 ms); imports not tried: nothing from a library found "
-                              "on the open page"]),
-    (({"ms": 3, "error": "no teamlibrary permission"}, NONE, NONE, NONE),
-     ["  !  library: the list of libraries failed: no teamlibrary permission"]),
-])
-def test_doctor_says_per_kind_what_answers(monkeypatch, capsys, got, lines):
-    value = dict(zip(("list", "component", "style", "variable"), got))
-    rc, out, _, _ = cli(monkeypatch, capsys, "doctor",
-                        bridge_reply=doctor_with_library({"ok": True, "value": value}))
+def test_doctor_says_that_a_hidden_tab_loads_nothing(monkeypatch, capsys):
+    rc, out, _, calls = cli(monkeypatch, capsys, "doctor",
+                            bridge_reply=doctor_with_library(ANSWERS, [tab_file("Draft", False)]))
     assert rc == 0  # never a failure of doctor
-    said = out.splitlines()
-    at = said.index(lines[0])
-    assert said[at:at + len(lines)] == lines
-    assert sum("library:" in line for line in said) == 1
+    assert HIDDEN in out.splitlines() and out.count("library:") == 1
+    assert not any("teamLibrary" in c["code"] for c in calls if c)
     assert 'editing "Draft"' in out  # the checks after it still run
+
+
+@pytest.mark.parametrize("target, hidden", [("Draft", False), ("Kit", True), ("Kit000000000000", True),
+                                             ("kit-doc0", True),
+                                             ("https://www.figma.com/design/Kit000000000000/Kit", True)])
+def test_doctor_looks_at_the_tab_of_the_file_it_checks(monkeypatch, capsys, target, hidden):
+    files = [tab_file("Draft", True), tab_file("Kit", False),
+             tab_file("Kit", True, conn="kit-conn2", sameDocAs="kit-conn")]  # scripts go to the first window
+    out = cli(monkeypatch, capsys, "doctor", "-T", target,
+              bridge_reply=doctor_with_library(ANSWERS, files))[1]
+    assert (HIDDEN in out) is hidden
 
 
 @pytest.mark.parametrize("error", [
@@ -596,12 +573,13 @@ def test_doctor_says_per_kind_what_answers(monkeypatch, capsys, got, lines):
     # an older plugin, which has no library limit: the script's own 10 s end it
     "aborted: figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync() did not answer before "
     "--timeout ran out — the script was stopped"])
-def test_doctor_names_library_requests_that_hang_and_still_passes(monkeypatch, capsys, error):
+@pytest.mark.parametrize("files", [[], [tab_file("Draft", True)]])
+def test_doctor_promises_nothing_about_imports_when_the_list_does_not_answer(monkeypatch, capsys, error, files):
     rc, out, _, _ = cli(monkeypatch, capsys, "doctor",
-                        bridge_reply=doctor_with_library({"ok": False, "error": error}))
+                        bridge_reply=doctor_with_library({"ok": False, "error": error}, files))
     assert rc == 0
-    assert "  !  library: no answer in 10 s — imports by key will hang\n" + LATER in out
-    assert "reload the file" not in out
+    assert "  !  library: no answer in 10 s\n" in out
+    assert "will hang" not in out and "reload the file" not in out and "Assets" not in out
     assert 'editing "Draft"' in out  # the checks after it still run
 
 

@@ -133,7 +133,8 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   later window of the same file waits until that one closes), the queue and lock per file, Origin/Host
   checks, the API token and the plugin socket's User-Agent (`_guard`; `figaro_token.py` is the path and the
   reader both sides share), the release check and the release the user skipped (the window's Skip,
-  kept in `skipped-release` next to the token), `ERROR_HINTS`.
+  kept in `skipped-release` next to the token), `ERROR_HINTS`. A window says whether its tab is shown
+  (`visible` in `hello`, then `{type: "visible"}`), which `/status` passes on and `find_hint` reads.
   A script that ran out of time and answers later is not dropped: `_remember_late` keeps its answer (`ENDED`, the
   latest per file, trimmed, `ENDED_KEEP` an hour), `/status` has it as the file's `ended`, `figaro wait` prints it
   once the script is over, and the next non-quick reply to the same `-A` name (calls without one share one name) carries one `notice` line (`_ended_notice`: never on a probe or a quick read, the CLI's own
@@ -366,6 +367,8 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   window shows it, and Clear, only when the board's `reviewer` has a number in `intentional`, so a new window
   with an older bridge sends no `review-intentional` or `review-unmark`; an older window ignores the key, and
   the marks it can't show still keep their layers off the notes. The answer's `marked` is optional too.
+  Whether the tab is shown likewise: an older window sends no `visible`, so `/status` has none and `doctor`
+  and the hints read as before; an older bridge ignores a new window's `visible` and its message.
   Sign agents' comments likewise: a window shows the switch only when `settings` has `sign`. An ask's
   `what: "write"` makes a window say "wants to post comments"; an older window says "read" all the same.
   The ✕ on an island likewise: a window shows it only on a file the board calls `closable`, so a new window
@@ -531,28 +534,26 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   `COPY_MS`, ending before the script's deadline) for a component or a variable with that key, with a `⚠`
   line. The page is walked once a script (`walkPage`): what it found is kept by key, and a walk that ran out
   of time isn't repeated. A key that got a copy gets it again without importing. Plain `figma.import…` throws.
-- **An import by key can hang in one file only, and one kind of it only.** Measured on 2026-12-22, two files
-  open at once with the same library enabled: in one, `importComponentByKeyAsync` and
-  `importComponentSetByKeyAsync` never answered and variables and styles did in ~260 ms; in the other none of
-  the four did. The list of libraries answered in 9–155 ms in both, so it says nothing about imports. The
-  file already using the component made no difference. `getMainComponentAsync()` of an instance answers at
-  once there, and `createInstance()` of what it returns works.
-  - Opening the Assets panel was enough (2026-12-22, seen once): the designer opened it in the second file and
-    inserted nothing, and then every import there answered in 24–39 ms, and components in the first file too.
-    On 2026-12-08 they came back a minute after the designer inserted a component from that panel. The first
-    file, closed and opened again without the panel, answered at once (150–230 ms): a freshly opened file
-    doesn't bring the hang. What causes it isn't known.
-  - A hung import is not lost: one started during the hang was fulfilled 280 s later, when Figma answered
-    again. An import that hit its limit may still come through later; it changes no layer.
-  - A made-up key can hang in a file whose real imports answer in 30 ms (seen twice), and another time fails
-    after 0.4 s with "Could not find a published component with the key …". So one hung key doesn't prove the
-    file is stuck: the other kinds, or a component the page already uses, tell.
-  - Figma rejects such a key with a plain string, not an `Error`: `e.message` is undefined.
-  - `figaro doctor` (`LIBRARY_SCRIPT` in `figaro.py`) imports up to three components, styles and variables that
-    the open page uses, all at once, in one quick script whose own waits end before its time does, and says a
-    kind doesn't answer only when all of its samples hang: one key that no enabled library publishes can hang
-    in a healthy file. With one sample alone it says it may be that. Layers outside instances are looked at
-    first, components nested in instances and names that start with `.` or `_` not at all.
+- **Figma loads from a library only while the file's tab is on the screen.** Checked live on 2026-12-22: 7
+  published components and styles never imported before were left pending in each of two files with Figma behind
+  other apps, and nothing came for six minutes; 2–3 s after the designer brought Figma to the front, all 7 came in
+  the file whose tab was on the screen, with nothing else touched, and the other file's went on waiting. A hidden
+  tab's import waits, isn't lost, finishes about 2 s after the tab is shown, and changes no layer.
+  - What the session has loaded before answers from a cache in 10–40 ms, hidden or not: an import of what the
+    page uses says nothing about new ones, and the list of libraries answers too. So `figaro doctor` imports
+    nothing and tells whether the tab is hidden.
+  - An import of a style also puts a copy of its newest version in the file, reported as a change of "styles";
+    layers keep the version they had.
+  - The plugin's window says its `document.visibilityState` (`hello`, then a `visible` message on a change), and
+    `/status` has it as the file's `visible`, absent for an older window. Whether the plugin's iframe sees the
+    state of Figma's tab is not checked yet, so only `false` is taken as a fact: the hint of a library call that
+    hit its limit is certain then and names the likely cause otherwise, and `true` reads as before.
+  - The hangs seen earlier (25 to 420 s on 2026-11-28; in one file and not in another on 2026-12-08) fit this,
+    though the tab wasn't checked then.
+  - A key no enabled library publishes can hang instead of failing. Figma rejects a refused key with a plain
+    string, not an `Error`: `e.message` is undefined.
+  - `getMainComponentAsync()` of an instance answers on a hidden tab, and `createInstance()` of what it returns
+    works.
 - **`documentchange` doesn't say who made a change**, only `origin` LOCAL or REMOTE: Figma's own updates
   (instances on a page that a script loads for the first time in a large file) and the user's edits during
   a script come as the script's, though they aren't its undo step — and the Plugin API has no redo. So the
