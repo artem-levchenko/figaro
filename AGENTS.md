@@ -530,8 +530,10 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   it, the script's next ones of that kind get `IMPORT_SHORT_MS` (4 s) until one answers; once a call given up
   on answers after all, the kind is slow, not hung, and nothing of it is cut short again in that script.
   `figma.teamLibrary` and import by key are the usual culprits.
-- **A layer's method can hang for ever too** (`getDevResourcesAsync` in Figma Desktop, three times on
-  2026-12-22: the file stayed red until a reload). Its methods are non-writable and non-configurable on a
+- **A layer's method can hang too** (`getDevResourcesAsync`, three times on 2026-12-22: the file stayed red
+  until a reload). It asks Figma's server, so on a hidden tab it waits as an import does: left pending for 2.5
+  minutes, it answered (a 403) 2 s after the tab was shown, together with five imports (checked live). A layer's
+  methods are non-writable and non-configurable on a
   prototype per layer type, whose own prototype is `Object.prototype`, which takes new properties; a proxy
   round a layer would break identity, and Figma's methods refuse it as an argument (checked live). So
   `compileScript` and `compileLib` rewrite `x.exportAsync(a)` to `x.exportAsync⁠(CALL, a)` (`markCalls`, in the
