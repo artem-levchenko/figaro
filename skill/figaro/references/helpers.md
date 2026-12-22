@@ -13,7 +13,8 @@ A `figaro exec` script runs as the body of an async function with the parameters
   `h.importComp`, `h.importVar`, `h.var_`, `h.bF`, `h.bS` and `h.bN`. A library call — import by key or
   `figma.teamLibrary` — has a shorter limit, **`--import-timeout`** (20 s; `icomp`: 30 s): then it throws
   "did not answer in 20 s, the limit for library requests", which the script can catch to go on without
-  the import (`try { … } catch (e) { … }`). When many calls that each answered used
+  the import (`try { … } catch (e) { … }`). After one, the next calls of its kind (components, styles,
+  variables, `teamLibrary`) get 3 s until one answers; your `--import-timeout` holds for every call. When many calls that each answered used
   the time up, the error says "--timeout ran out while the script waited for figma.…()" (or "the loop on line N
   waited for Figma most of its time") and where the time went: `of the 181 s it ran, its calls to Figma took 178 s: figma.importComponentByKeyAsync() ×41, 150 s`.
   A `while`, `do … while` or `for (;;)` loop ends at the deadline too: "the loop on line N was still running when --timeout ran out". Node methods
@@ -94,7 +95,7 @@ The auto-layout helpers load the text's fonts themselves and explain what Figma 
 |---|---|
 | `await h.variant(inst, props)` | `inst.setProperties(props)`. Property names short (`"Label"`, `"Size"`) or full (`"Label#12:0"`); `"true"`/`"false"` for a BOOLEAN become booleans |
 | `await h.variantsOf(inst)` | `{current, groups, all}` — which variants the set has |
-| `await h.importComp(key)` | a component of a **published** library, by key (`figaro ds` lists them) |
+| `await h.importComp(key)` | a component of a **published** library, by key (`figaro ds` lists them). If Figma doesn't answer the import, the component with that key that the open page uses, with a `⚠` line (`h.importVar`, `h.var_`, `h.bF`, `h.bS`, `h.bN` with a key do the same for a variable) |
 | `h.cloneNext(node, {direction, gap, name})` | a copy right after the node in its parent, `gap` px (100) to the `right`, `left`, `up` or `down`; in auto-layout it takes the next place. Not for a page |
 
 A component the file already has (its own or a library's; `inspect` prints its id) needs no import:
@@ -261,9 +262,9 @@ const set = await figma.importComponentSetByKeyAsync(SET_KEY);
 const v = await figma.variables.importVariableByKeyAsync(VAR_KEY);
 ```
 
-Import by key takes only what is published in an enabled library, and at times Figma doesn't answer it for
-minutes, then does again: the call fails at `--import-timeout` (20 s). `figaro doctor` says whether library
-requests answer right now.
+Import by key takes only what is published in an enabled library, and at times Figma doesn't answer it, for
+minutes or hours: the call fails at `--import-timeout` (20 s). `figaro doctor` says which kinds of import
+answer right now; the way around is in `pitfalls.md`.
 
 **The variables of the enabled libraries** (the collections list holds variables only; a library's
 components and styles, with their keys, are `figaro ds`, not the Plugin API). When Figma doesn't answer `teamLibrary` (the call fails at `--import-timeout`), take the

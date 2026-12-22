@@ -415,23 +415,22 @@ async def guard(request: web.Request, handler):
 FROZEN_HINT = ("node.fills, node.strokes, node.effects and their paints are frozen: copy the array "
                "(JSON.parse(JSON.stringify(node.fills))), change the copy and assign it whole, "
                "or use h.solid(), h.bF(), h.bS()")
-# Import by key and figma.teamLibrary went 25 to 420 s without an answer on
-# 2026-11-28, and the same call took 89 ms 40 minutes later, with no restart.
-# On 2026-12-08 the same component imported in 40 ms in one file and hung in
-# another in the same minute, its library enabled in both; and of two keys no
-# enabled library had, one failed at once and the other hung. In a file where
-# every import hung, they answered again right after the designer inserted a
-# component from the Assets panel.
-LIBRARY_HINT = ("library requests do not answer right now. It can last minutes, and it can be this "
-                "file's: the same import may answer in another file meanwhile. A key that none of the "
-                "file's libraries publishes can hang too, instead of failing with \"Could not find a "
-                "published component\". Retry in a few minutes, not in a loop. If it still hangs, ask the "
-                "user to insert any library component from Figma's Assets panel (and delete it) or to "
-                "reload the file: in a file where every import hung, imports answered again right after "
-                "such an insert. What the file already uses needs no import: take a component from one of its "
-                "instances, (await inst.getMainComponentAsync()).createInstance(), and a style or a "
-                "variable by id (`figaro inspect` of a layer that uses it prints the id). A script can "
-                "catch the error and go on without the import")
+# Import by key and figma.teamLibrary go without an answer at times, for minutes
+# or hours (25 to 420 s on 2026-11-28), in one file and not in another, its
+# library enabled in both. On 2026-12-22 one file answered imports of variables
+# and styles and never those of components; another answered none of them; the
+# list of libraries answered in both. A key no library published hangs too. In
+# such a file, imports answered again after the designer inserted a component
+# from the Assets panel, and a layer's own component needed no import at all.
+LIBRARY_HINT = ("library requests do not answer right now. It can last minutes or hours, and it can be this "
+                "file's: the same import may answer in another file meanwhile, and components can hang while "
+                "variables and styles answer. The shortest way out, in this order: take it from an instance on "
+                "the page, (await inst.getMainComponentAsync()).createInstance(), and a style or a variable by "
+                "id (`figaro inspect` of a layer that uses it prints the id; h.importComp, h.var_ and the other "
+                "helpers that import by key do this on their own for what the open page uses); else ask the user "
+                "to insert any library component from Figma's Assets panel (and delete it) or to reload the "
+                "file; else go on without it (a script can catch the error). Don't retry in a loop: a key that "
+                "none of the file's libraries publishes hangs the same way")
 ERROR_HINTS = [
     # The errors agents hit most come first, so they win over the broader
     # matches below.
@@ -457,9 +456,9 @@ ERROR_HINTS = [
      "seconds: import each component, style or variable once, and take what the file already has "
      "by id"),
     ("the limit for library requests",  # a library call past --import-timeout (plugin/code.js makeGate)
-     LIBRARY_HINT + ". `figaro doctor`'s library line checks the list of libraries, which kept "
-     "answering while imports hung. Keep imports in a short script of their own before a large edit, "
-     "so a hung one does not hold the file's queue in the middle of the work"),
+     LIBRARY_HINT + ". `figaro doctor`'s library line says which kinds of import answer. Keep imports "
+     "in a short script of their own before a large edit, so a hung one does not hold the file's queue "
+     "in the middle of the work"),
     ("did not answer before --timeout ran out",
      "Figma never answered this call: the script was stopped and the file is free. If it was an "
      "import by key or figma.teamLibrary: " + LIBRARY_HINT),

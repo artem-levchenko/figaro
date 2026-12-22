@@ -126,6 +126,10 @@ function figmaOf(h) {
   return (h && h[SCRIPT_FIGMA]) || figma;
 }
 
+// What the script's h needs for an import by key that hung (importOrCopy): its
+// deadline, its print() and the copies found so far.
+const SCRIPT_RUN = Symbol("run");
+
 // The files that came with the script (`exec --image NAME=FILE`, `figaro
 // image`): name -> base64, so h.image(node, "name") finds its bytes.
 const SCRIPT_IMAGES = Symbol("images");
@@ -148,10 +152,100 @@ function unanswered(e) {
   return !!e && e.libraryTimeout === true;
 }
 
-async function resolveVar(varOrId, fig) {
+// An import by key that hit the library limit still has a way out when the open
+// page already uses that component or variable: a look through its layers,
+// bounded by their number and by time, that loads no other page.
+const COPY_LAYERS = 5000;
+const COPY_MS = 3000;
+const COPY_MARGIN_MS = 500;  // left to the script after the look
+
+// The ids of the variables a layer's boundVariables names, in lists and maps.
+function aliasIds(bound, out) {
+  if (bound && typeof bound === "object") {
+    if (bound.type === "VARIABLE_ALIAS") out.push(bound.id);
+    else for (const k of Object.keys(bound)) aliasIds(bound[k], out);
+  }
+  return out;
+}
+
+// The component or variable with this key among what the open page uses, or
+// null: none there, or `over()` said the time is up.
+async function lookOnPage(kind, key, over) {
+  const queue = Array.from(figma.currentPage.children || []);
+  const asked = new Set();  // variable ids
+  for (let i = 0; i < queue.length && !over(); i++) {
+    const n = queue[i];
+    try {
+      const below = queue.length < COPY_LAYERS && n.children;
+      if (below) for (const c of below) queue.push(c);
+      if (kind === "variable") {
+        for (const id of aliasIds(n.boundVariables, [])) {
+          if (asked.has(id) || over()) continue;
+          asked.add(id);
+          const v = await figma.variables.getVariableByIdAsync(id);
+          if (v && v.key === key) return v;
+        }
+      } else if (n.type === "COMPONENT") {
+        if (n.key === key) return n;
+      } else if (n.type === "INSTANCE") {
+        const c = await n.getMainComponentAsync();
+        if (c && c.key === key) return c;
+      }
+    } catch (e) { /* a layer or a component that can't be read: the next one */ }
+  }
+  return null;
+}
+
+// lookOnPage, within COPY_MS and the script's deadline.
+async function findOnPage(kind, key, run) {
+  const until = Math.min(Date.now() + COPY_MS, run.deadline - COPY_MARGIN_MS);
+  if (!(until > Date.now())) return null;
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), until - Date.now()); });
+  try {
+    return await Promise.race([late, lookOnPage(kind, key, () => Date.now() >= until || run.aborted())]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// `load()`, the import by key, for a helper of `h`. Only when it hits the library
+// limit (not the deadline, not a key Figma refused), the file's own copy stands
+// in, with a ⚠ line; none there, the import's error. A key that got a copy gets
+// it again at once, so a loop doesn't wait for the same import over and over.
+async function importOrCopy(h, kind, key, load) {
+  const run = h && h[SCRIPT_RUN];
+  if (!run) return await load();
+  const id = kind + " " + key;
+  if (run.copies.has(id)) {
+    const known = await run.copies.get(id);
+    if (known) return known;
+  }
+  try {
+    return await load();
+  } catch (e) {
+    if (!unanswered(e)) throw e;
+    if (!run.copies.has(id)) {
+      run.copies.set(id, findOnPage(kind, key, run).then((got) => {
+        if (!got) run.copies.delete(id);
+        else {
+          const set = got.parent && got.parent.type === "COMPONENT_SET" ? got.parent.name + " / " : "";
+          run.print("⚠ Figma did not answer the import of " + kind + " \"" + set + got.name + "\" by key: this is " +
+            "the copy the file already has (used on the open page), which may be older than the library's");
+        }
+        return got;
+      }));
+    }
+    const got = await run.copies.get(id);
+    if (!got) throw e;
+    return got;
+  }
+}
+
+async function resolveVar(varOrId, h) {
   if (varOrId == null) return null;
   if (typeof varOrId !== "string") return varOrId;
-  fig = fig || figma;
+  const fig = figmaOf(h);
 
   // Local variables are addressed as "VariableID:1:23"; anything else is a
   // library key, which has to be imported rather than looked up.
@@ -171,7 +265,7 @@ async function resolveVar(varOrId, fig) {
   if (local) return local;
 
   try {
-    return await fig.variables.importVariableByKeyAsync(varOrId);
+    return await importOrCopy(h, "variable", varOrId, () => fig.variables.importVariableByKeyAsync(varOrId));
   } catch (e) {
     if (stopped(e) || unanswered(e)) throw e;  // the deadline or the library limit, not a key Figma refused
     return null;
@@ -261,7 +355,7 @@ function noVar(who, varOrId) {
 const HELPERS = {
   // Bind fill paint at index to a variable (id or instance)
   async bF(node, idx, varOrId) {
-    const v = await resolveVar(varOrId, figmaOf(this));
+    const v = await resolveVar(varOrId, this);
     if (!v) throw noVar("h.bF", varOrId);
     const f = copyPaints(node, "fills", "h.bF");
     if (!f[idx]) throw new Error("h.bF: '" + node.name + "' has no fill at index " + idx);
@@ -274,7 +368,7 @@ const HELPERS = {
 
   // Bind stroke paint at index
   async bS(node, idx, varOrId) {
-    const v = await resolveVar(varOrId, figmaOf(this));
+    const v = await resolveVar(varOrId, this);
     if (!v) throw noVar("h.bS", varOrId);
     const s = copyPaints(node, "strokes", "h.bS");
     if (!s[idx]) throw new Error("h.bS: '" + node.name + "' has no stroke at index " + idx);
@@ -287,7 +381,7 @@ const HELPERS = {
 
   // Bind numeric property (radii, padding, sizes, itemSpacing, etc.)
   async bN(node, prop, varOrId) {
-    const v = await resolveVar(varOrId, figmaOf(this));
+    const v = await resolveVar(varOrId, this);
     if (!v) throw noVar("h.bN", varOrId);
     node.setBoundVariable(prop, v);
     return v;
@@ -454,9 +548,13 @@ const HELPERS = {
     warnNoPage(n);
     return n;
   },
-  async var_(idOrKey) { return await resolveVar(idOrKey, figmaOf(this)); },
-  async importComp(key) { return await figmaOf(this).importComponentByKeyAsync(key); },
-  async importVar(key)  { return await figmaOf(this).variables.importVariableByKeyAsync(key); },
+  async var_(idOrKey) { return await resolveVar(idOrKey, this); },
+  async importComp(key) {
+    return await importOrCopy(this, "component", key, () => figmaOf(this).importComponentByKeyAsync(key));
+  },
+  async importVar(key) {
+    return await importOrCopy(this, "variable", key, () => figmaOf(this).variables.importVariableByKeyAsync(key));
+  },
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -490,13 +588,22 @@ const GATES = new Map();  // exec id -> fail()
 // a component the file already used, and 40 minutes later took 89 ms. At the
 // limit the call fails with an error the script can catch and go on without the
 // import; uncaught, the reply names the call and how long it waited, and the
-// change report says what the script had done before it.
+// change report says what the script had done before it. After one has hit its
+// limit, later ones of its kind get only `shortMs` until one of them answers: a
+// file where imports hang kept a script with nine of them three minutes.
 const LIBRARY_CALL = /^(?:import\w*ByKeyAsync|variables\.importVariableByKeyAsync|teamLibrary\.\w+)$/;
 const IMPORT_LIMIT_MS = 20000;
+const IMPORT_SHORT_MS = 3000;
+// The library calls that share a fate: Figma can stop answering imports of
+// components and still answer those of variables and styles.
+function libraryKind(name) {
+  return name.indexOf("teamLibrary.") === 0 ? "teamLibrary"
+    : name.replace(/^variables\./, "").replace(/^import(\w*?)(?:Set)?ByKeyAsync$/, "$1");
+}
 function seconds(ms) {
   return (ms < 10000 ? Math.round(ms / 100) / 10 : Math.round(ms / 1000)) + " s";
 }
-function makeGate(id, deadline, importMs) {
+function makeGate(id, deadline, importMs, shortMs) {
   let fail;
   const lost = new Promise((_, reject) => { fail = reject; });
   lost.catch(() => {});  // a script that awaited nothing never looks at it
@@ -504,6 +611,7 @@ function makeGate(id, deadline, importMs) {
   const timer = deadline === Infinity ? null : setTimeout(() => fail("timeout"), Math.max(0, deadline - started));
   const calls = new Map();  // name -> { n, ms, open: the calls not answered yet, each { t0 } }
   const limits = new Set();  // the library limits' timers still running
+  const silent = new Set();  // the kinds of library call whose limit was last hit
   GATES.set(id, fail);
   return {
     race(p, name) {
@@ -525,15 +633,21 @@ function makeGate(id, deadline, importMs) {
       Promise.resolve(p).then(done, done);
       const racers = [p];
       if (importMs > 0 && importMs !== Infinity && LIBRARY_CALL.test(name)) {
-        const slow = new Error("figma." + name + "() did not answer in " + seconds(importMs) +
-          ", the limit for library requests (--import-timeout)");
+        const kind = libraryKind(name);
+        const ms = silent.has(kind) ? Math.min(importMs, shortMs) : importMs;
+        const slow = new Error("figma." + name + "() did not answer in " + seconds(ms) +
+          ", the limit for library requests (--import-timeout)" +
+          (ms < importMs ? ", cut short as one like it had just not answered" : ""));
         slow.libraryTimeout = true;
+        const answered = () => silent.delete(kind);
+        Promise.resolve(p).then(answered, answered);
         racers.push(new Promise((_, reject) => {
           limit = setTimeout(() => {
             limits.delete(limit);
             limit = null;
+            silent.add(kind);
             reject(slow);
-          }, importMs);
+          }, ms);
           limits.add(limit);
         }));
       }
@@ -837,12 +951,14 @@ figma.ui.onmessage = async (msg) => {
   let ok = false;
   let result, error, shifts = null;
   const libErrors = { missing: [] };
-  const importMs = typeof msg.importTimeout === "number" && msg.importTimeout > 0
-    ? msg.importTimeout * 1000 : IMPORT_LIMIT_MS;
-  const gate = makeGate(id, deadline, importMs);
+  // a limit the caller gave holds for every call; the default is cut short after a hang
+  const given = typeof msg.importTimeout === "number" && msg.importTimeout > 0;
+  const gate = makeGate(id, deadline, given ? msg.importTimeout * 1000 : IMPORT_LIMIT_MS,
+    given ? Infinity : IMPORT_SHORT_MS);
   try {
     const fig = scriptFigma(h.aborted, print, gate);
     h[SCRIPT_FIGMA] = fig;  // a helper's import by key ends at the deadline too
+    h[SCRIPT_RUN] = { deadline, print, aborted: h.aborted, copies: new Map() };
     h[SCRIPT_IMAGES] = scriptImages(msg.images);
     const guard = (name) => loopGuard(id, deadline, name);
     const lib = loadLibs(msg.libs, fig, print, h, libErrors, guard);  // --lib files

@@ -45,6 +45,7 @@ venv/bin/python -m pytest -q -n 4 --dist loadgroup   # the same on four workers,
 /usr/bin/python3 -m venv /tmp/figaro-py39 && /tmp/figaro-py39/bin/pip install -q -r requirements-dev.txt
 /tmp/figaro-py39/bin/python -m pytest -q # the same on macOS's own python3 (3.9), the oldest we support
 node tests/helpers.test.js               # pure helpers of plugin/code.js on a stub of Figma
+node tests/imports.test.js               # a hung import: the short limit after it, the helpers' copy from the page
 node tests/plugin.test.js                # the plugin writes nothing to the file; the document id is the fileKey;
                                          # links open only the project's pages and Figma's help, the old address as the new;
                                          # `close` (the ✕ on its island) closes it
@@ -521,13 +522,25 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   `h.bN` with a key) call through it too (`figmaOf`); node methods (`getMainComponentAsync`) and the other
   helpers aren't covered. A library call (import by key, `figma.teamLibrary`) has its own, shorter limit:
   `--import-timeout`, `IMPORT_LIMIT_MS` = 20 s in `plugin/code.js` (30 s for `icomp`'s default, `figaro.py`).
-  `figma.teamLibrary` and import by key are the usual culprits; in a draft, import by
-  key may fail even for what the file already uses.
-- **An import by key can hang in one file only.** On 2026-12-08 the same component imported in 40 ms in one
-  file and hung in another in the same minute, its library enabled in both; a key that none of the file's
-  libraries publishes sometimes failed with "Could not find a published component" and sometimes hung; and in
-  a file where every import hung, imports answered again right after the designer inserted a component from
-  the Assets panel. `figaro doctor`'s library line reads the list of libraries, which kept answering meanwhile.
+  Without a given limit, after one call of a kind (component and set; style; variable; `teamLibrary`) hit
+  it, the script's next ones of that kind get `IMPORT_SHORT_MS` (3 s) until one answers.
+  `figma.teamLibrary` and import by key are the usual culprits.
+- **The helpers that import by key fall back to the open page** (`importOrCopy`, `figaro icomp` too through
+  `h.importComp`): only when the import hit its limit, a look through the page's layers (`COPY_LAYERS`,
+  `COPY_MS`, ending before the script's deadline) for a component or a variable with that key, with a `⚠`
+  line. A key that got one gets it again in the same script without importing. Plain `figma.import…` throws.
+- **An import by key can hang in one file only, and one kind of it only.** Measured on 2026-12-22, two files
+  open at once with the same library enabled: in one, `importComponentByKeyAsync` and
+  `importComponentSetByKeyAsync` never answered and variables and styles did in ~260 ms; in the other none of
+  the four did. The list of libraries answered in 9–155 ms in both, so it says nothing about imports. The
+  file already using the component made no difference, and a made-up key hung the same way (in a healthy
+  file it fails with "Could not find a published component"). A hung import had not answered 45 s later; on
+  2026-12-08 they came back a minute after the designer inserted a component from the Assets panel.
+  `getMainComponentAsync()` of an instance answers at once there, and `createInstance()` of what it returns
+  works. `figaro doctor` (`LIBRARY_SCRIPT` in `figaro.py`) imports one component, style and variable that the
+  open page uses, all at once, in one quick script whose own waits end before its time does. It takes no
+  component nested in an instance and no name that starts with `.` or `_`: what isn't published would look
+  like a hang.
 - **`documentchange` doesn't say who made a change**, only `origin` LOCAL or REMOTE: Figma's own updates
   (instances on a page that a script loads for the first time in a large file) and the user's edits during
   a script come as the script's, though they aren't its undo step — and the Plugin API has no redo. So the

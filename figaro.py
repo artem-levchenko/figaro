@@ -43,7 +43,8 @@ the first one in a file and then hourly; a script whose code only reads, selects
 moves the view or switches the page gets none. --checkpoint LABEL forces one,
 --no-checkpoint skips it. Every reply says what the script changed. An import by
 key or a figma.teamLibrary call that doesn't answer in 20 s (--import-timeout;
-icomp: 30 s) fails with an error the script can catch.
+icomp: 30 s) fails with an error the script can catch; icomp and the h.* helpers
+that import by key then use the copy the open page has, when there is one.
 
 Anywhere a node id is taken, `page` (current page) and `sel` (first selected
 node) work too, and so does a Figma link (Copy link to selection): its file
@@ -837,22 +838,130 @@ def _piped_script():
         return None, ""
 
 
+# doctor's library check, run in the file as a quick script: the list of libraries and, at the
+# same time, the import by key of one component, one style and one variable that the open page
+# uses from a library. Every request ends after WAIT_MS, so the script answers in time whatever
+# hangs, with any plugin. The look reads the open page only, its first 3000 layers for 2 s at
+# most; it takes no component nested in an instance and no name that starts with . or _, which
+# may be unpublished and then hangs in a healthy file too.
+LIBRARY_SCRIPT = """
+const t0 = Date.now();
+const ask = (run) => {
+  const started = Date.now();
+  let timer;
+  const late = new Promise((r) => { timer = setTimeout(() => r({ hung: true }), t0 + WAIT_MS - started); });
+  const got = new Promise((r) => r(run())).then(() => ({ ms: Date.now() - started }), (e) => {
+    const error = String((e && e.message) || e);
+    return /did not answer/.test(error) ? { hung: true } : { ms: Date.now() - started, error };
+  });
+  return Promise.race([got, late]).then((x) => { clearTimeout(timer); return x; });
+};
+const list = ask(() => figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync());
+const found = {};
+const aliases = (b, out) => {
+  if (b && typeof b === "object") {
+    if (b.type === "VARIABLE_ALIAS") out.push(b.id);
+    else for (const k of Object.keys(b)) aliases(b[k], out);
+  }
+  return out;
+};
+const shown = (x) => !!x && !/^[._]/.test(x.name || "");
+let over = false;
+const look = async () => {
+  const queue = Array.from(figma.currentPage.children || [], (n) => [n, false]);
+  for (let i = 0; i < queue.length && i < 3000 && !over; i++) {
+    if (found.component && found.style && found.variable) break;
+    const [n, inside] = queue[i];
+    try {
+      const below = queue.length < 3000 && n.children;
+      if (below) for (const c of below) queue.push([c, inside || n.type === "INSTANCE"]);
+      if (!found.component && !inside && n.type === "INSTANCE") {
+        const c = await n.getMainComponentAsync();
+        const set = c && c.parent && c.parent.type === "COMPONENT_SET" ? c.parent : null;
+        if (c && c.remote && shown(c) && (!set || shown(set))) found.component = c.key;
+      }
+      for (const p of ["fillStyleId", "strokeStyleId", "textStyleId", "effectStyleId", "gridStyleId"]) {
+        if (found.style || typeof n[p] !== "string" || !n[p]) continue;
+        const s = await figma.getStyleByIdAsync(n[p]);
+        if (s && s.remote && shown(s)) found.style = s.key;
+      }
+      for (const id of aliases(n.boundVariables, [])) {
+        if (found.variable) break;
+        const v = await figma.variables.getVariableByIdAsync(id);
+        if (v && v.remote && !v.hiddenFromPublishing && shown(v)) found.variable = v.key;
+      }
+    } catch (e) { /* a layer or a library that is gone: the next one */ }
+  }
+};
+let timer;
+await Promise.race([look().catch(() => {}), new Promise((r) => { timer = setTimeout(r, Math.min(2000, WAIT_MS / 3)); })]);
+clearTimeout(timer);
+over = true;
+const imports = (key, run) => (key ? ask(() => run(key)) : null);
+const [component, style, variable] = await Promise.all([
+  imports(found.component, (k) => figma.importComponentByKeyAsync(k)),
+  imports(found.style, (k) => figma.importStyleByKeyAsync(k)),
+  imports(found.variable, (k) => figma.variables.importVariableByKeyAsync(k)),
+]);
+return { list: await list, component, style, variable };
+"""
+
+
+def _library_script(wait_ms):
+    return f"const WAIT_MS = {int(wait_ms)};" + LIBRARY_SCRIPT
+
+
+def _and(words):
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
 def _library_probe(ok):
-    """One read-only library request, LIBRARY_PROBE seconds at most: import by key
-    and figma.teamLibrary go minutes without an answer at times (2026-11-28),
-    while the rest of Figma answers. A line either way; never a failure of doctor."""
-    code = ("const t0 = Date.now();"
-            "await figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync();"
-            "return Date.now() - t0;")
-    status, r = _exec(code, LIBRARY_PROBE, quick=True, probe=True, import_timeout=LIBRARY_PROBE)
-    if r.get("ok"):
-        ms = r.get("value")
-        ok(f"library: answers ({ms} ms)" if isinstance(ms, (int, float)) else "library: answers")
-    elif status in (0, 504) or "did not answer" in str(r.get("error", "")):
-        print(f"  !  library: no answer in {LIBRARY_PROBE} s — imports by key will hang; "
-              "retry later or reload the file")
+    """Whether library requests answer, LIBRARY_PROBE seconds in all: import by key and
+    figma.teamLibrary go without an answer at times, one kind and not another, while the rest
+    of Figma answers. A line either way; never a failure of doctor."""
+    waited = LIBRARY_PROBE - 1  # the script's answer needs a moment too
+    status, r = _exec(_library_script(waited * 1000), LIBRARY_PROBE, quick=True, probe=True,
+                      import_timeout=LIBRARY_PROBE)
+    if not r.get("ok"):
+        if status in (0, 504) or "did not answer" in str(r.get("error", "")):
+            print(f"  !  library: no answer in {LIBRARY_PROBE} s — imports by key will hang; "
+                  "retry later or reload the file")
+        else:
+            print(f"  !  library: {r.get('error', 'no answer')}")
+        return
+    value = r.get("value")
+    if not isinstance(value, dict) or not isinstance(value.get("list"), dict):
+        ok("library: answers")
+        return
+    lst = value["list"]
+    kinds = [(name, value.get(key)) for key, name in
+             (("component", "components"), ("style", "styles"), ("variable", "variables"))]
+    hung = [name for name, got in kinds if got and got.get("hung")]
+    answer = [name for name, got in kinds if got and not got.get("hung")]
+    untried = [name for name, got in kinds if not got]
+    if lst.get("error"):
+        print(f"  !  library: the list of libraries failed: {lst['error']}")
+        if not hung and not answer:
+            return
+    listed = f"answers ({lst['ms']} ms)" if "ms" in lst and not lst.get("error") else None
+    if len(untried) == len(kinds):
+        note = "imports not tried: nothing on the open page comes from a library"
+    elif untried:
+        note = f"not tried: {_and(untried)} (the open page uses none from a library)"
     else:
-        print(f"  !  library: {r.get('error', 'no answer')}")
+        note = None
+    if hung or lst.get("hung"):
+        silent = (["the list of libraries"] if lst.get("hung") else []) + hung
+        verb = "doesn't" if silent == ["the list of libraries"] else "don't"
+        line = f"{_and(silent)} {verb} answer ({waited} s)"
+        if answer:
+            line += f"; {_and(answer)} do"
+        print(f"  !  library: {line}" + (f"; {note}" if note else ""))
+        print("     → insert any component from Figma's Assets panel, or take it from an instance "
+              "on the page" if hung else "     → retry later or reload the file")
+        return
+    parts = [listed, f"imports of {_and(answer)} answer" if answer else None, note]
+    ok("library: " + "; ".join(p for p in parts if p))
 
 
 def cmd_exec(args):
@@ -1032,7 +1141,8 @@ def cmd_rm(args):
 
 def cmd_import_component(args):
     code = (
-        f"const comp = await figma.importComponentByKeyAsync({json.dumps(args.key)});"
+        # h.importComp: when the import hangs, the copy the open page uses stands in
+        f"const comp = await h.importComp({json.dumps(args.key)});"
         f"const inst = comp.createInstance();"
         f"figma.currentPage.appendChild(inst);"
         + ("figma.viewport.scrollAndZoomIntoView([inst]);" if args.focus else "")

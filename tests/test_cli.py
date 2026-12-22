@@ -524,15 +524,56 @@ def doctor_with_library(answer):
     return FakeBridge(status, trip)
 
 
-def test_doctor_says_whether_library_requests_answer(monkeypatch, capsys):
-    rc, out, _, calls = cli(monkeypatch, capsys, "doctor",
-                            bridge_reply=doctor_with_library({"ok": True, "value": 89}))
-    assert rc == 0 and "✓  library: answers (89 ms)" in out
+OK, HUNG = {"ms": 89}, {"hung": True}
+NONE = None  # nothing of that kind from a library on the open page
+
+
+def test_doctor_tries_the_imports_in_one_read_only_call_of_a_bounded_time(monkeypatch, capsys):
+    reply = {"ok": True, "value": {"list": OK, "component": OK, "style": OK, "variable": OK}}
+    rc, out, _, calls = cli(monkeypatch, capsys, "doctor", bridge_reply=doctor_with_library(reply))
+    assert rc == 0
+    assert "✓  library: answers (89 ms); imports of components, styles and variables answer" in out
     (probe,) = [c for c in calls if c and "teamLibrary" in c["code"]]
-    # one read-only call, 10 s at most, by the library limit and the script's own alike
+    # one call, 10 s at most, by the library limit and the script's own alike
     assert probe["import_timeout"] == 10 and probe["timeout"] == 10
     assert probe["quick"] is True and probe["probe"] is True
-    assert "getAvailableLibraryVariableCollectionsAsync" in probe["code"] and "import" not in probe["code"]
+    # its own waits end before that, all together, so it answers whatever hangs
+    assert probe["code"].startswith("const WAIT_MS = 9000;")
+    for call in ("importComponentByKeyAsync", "importStyleByKeyAsync", "importVariableByKeyAsync",
+                 "getAvailableLibraryVariableCollectionsAsync"):
+        assert call in probe["code"]
+
+
+HELP = "     → insert any component from Figma's Assets panel, or take it from an instance on the page"
+LATER = "     → retry later or reload the file"
+
+
+@pytest.mark.parametrize("got, lines", [
+    ((OK, HUNG, OK, OK), ["  !  library: components don't answer (9 s); styles and variables do", HELP]),
+    ((HUNG, HUNG, HUNG, HUNG), ["  !  library: the list of libraries, components, styles and variables "
+                                "don't answer (9 s)", HELP]),
+    ((OK, HUNG, HUNG, HUNG), ["  !  library: components, styles and variables don't answer (9 s)", HELP]),
+    ((HUNG, OK, OK, OK), ["  !  library: the list of libraries doesn't answer (9 s); components, styles "
+                          "and variables do", LATER]),
+    ((OK, HUNG, NONE, OK), ["  !  library: components don't answer (9 s); variables do; not tried: styles "
+                            "(the open page uses none from a library)", HELP]),
+    ((OK, OK, NONE, NONE), ["  ✓  library: answers (89 ms); imports of components answer; not tried: styles "
+                            "and variables (the open page uses none from a library)"]),
+    ((OK, NONE, NONE, NONE), ["  ✓  library: answers (89 ms); imports not tried: nothing on the open page "
+                              "comes from a library"]),
+    (({"ms": 3, "error": "no teamlibrary permission"}, NONE, NONE, NONE),
+     ["  !  library: the list of libraries failed: no teamlibrary permission"]),
+])
+def test_doctor_says_per_kind_what_answers(monkeypatch, capsys, got, lines):
+    value = dict(zip(("list", "component", "style", "variable"), got))
+    rc, out, _, _ = cli(monkeypatch, capsys, "doctor",
+                        bridge_reply=doctor_with_library({"ok": True, "value": value}))
+    assert rc == 0  # never a failure of doctor
+    said = out.splitlines()
+    at = said.index(lines[0])
+    assert said[at:at + len(lines)] == lines
+    assert sum("library:" in line for line in said) == 1
+    assert 'editing "Draft"' in out  # the checks after it still run
 
 
 @pytest.mark.parametrize("error", [
@@ -548,6 +589,18 @@ def test_doctor_names_library_requests_that_hang_and_still_passes(monkeypatch, c
     assert ("  !  library: no answer in 10 s — imports by key will hang; retry later or reload the file"
             in out)
     assert 'editing "Draft"' in out  # the checks after it still run
+
+
+def test_doctor_reports_a_library_check_that_failed(monkeypatch, capsys):
+    rc, out, _, _ = cli(monkeypatch, capsys, "doctor",
+                        bridge_reply=doctor_with_library({"ok": False, "error": "boom"}))
+    assert rc == 0 and "  !  library: boom" in out and 'editing "Draft"' in out
+
+
+def test_icomp_imports_through_h_so_the_pages_copy_can_stand_in(monkeypatch, capsys):
+    calls = cli(monkeypatch, capsys, "icomp", "abc")[3]
+    assert 'const comp = await h.importComp("abc");' in calls[0]["code"]
+    assert "figma.importComponentByKeyAsync" not in calls[0]["code"]
 
 
 def test_import_timeout_goes_to_the_bridge_and_icomp_has_30_s(monkeypatch, capsys):
