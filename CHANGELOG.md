@@ -9,6 +9,8 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+## [1.19.0] — 2026-12-24
+
 ### Added
 
 - **A script that spends more than 5 s going through layers is told how to read less.** While it runs, Figma stands
