@@ -199,9 +199,9 @@ order. If you write it by hand:
 - **Don't walk every page in your own script** (`for (const p of figma.root.children) { await p.loadAsync();
   p.findAll(…) }`): it is the same freeze, spread over the pages, and it holds the file's queue the whole time
   — one such read took 18.8 s in a large settings file and 1.5 s in a small one. Ask a narrower question:
-  `figaro find file text~…` or `name~…`, which stops at 500 results and, out of time, gives what it has found, or
-  one page you already know. When you do need several pages, take only those (by name or id) and call `h.ck()`
-  between them.
+  `figaro find file text~…` or `name~…`, which stops at 500 results and, out of time, gives what it has found
+  (with nothing found it fails: that is not "no such layer"), or one page you already know. When you do need
+  several pages, take only those (by name or id) and call `h.ck()` between them.
 - **A big `return`** (thousands of nodes) is slow: return only what you need.
 - **An error in a `--lib` library** prints as `file.js, line N`; `libMissing` — the plugin restarted, and the
   CLI sends the library again by itself.

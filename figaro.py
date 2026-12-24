@@ -8,7 +8,7 @@ Commands:
     figaro status                   # check server / plugin connection
     figaro doctor                   # diagnose the whole chain, with fixes
     figaro sel                      # what is selected in Figma right now
-    figaro tree <id> [--depth N] [--layout]
+    figaro tree <id> [--depth N] [--layout] [--hidden]   # 3000 lines at most
     figaro find <id> <filter>       # find descendants (name=X, name~X, type=X, text=X)
     figaro text <id> "<new text>"   # set TEXT node characters (autoloads font)
     figaro variant <id> "P=V" ...   # set INSTANCE variant property values
@@ -60,7 +60,7 @@ exec --image NAME=FILE (repeatable): a PNG, JPEG or GIF for h.image(node, "NAME"
 Helpers available inside exec'd code (as `h.*`):
     h.bF(node, idx, varOrId)    h.bS(node, idx, varOrId)   h.bN(node, prop, varOrId)
     h.findByName(root, name)    h.findAllByName(root, name)
-    h.dumpTree(node, {maxDepth, showSize, showText, showLayout})
+    h.dumpTree(node, {maxDepth, showSize, showText, showLayout, skipHidden, maxLines})
     h.withFonts(root, asyncFn)  h.setText(node, text)
     h.cloneNext(node, {direction, gap, name})
     h.variant(instance, props)  h.variantsOf(instance)
@@ -73,6 +73,7 @@ Helpers available inside exec'd code (as `h.*`):
     h.image(node, source, mode) fill with a picture: a file name from exec --image, or bytes
     h.fonts(node)  h.fa()       h.fill(node, axis)  h.hug(node, axis)  h.fixed(node, w, h)
     h.wrapText(node, w?)        h.find(root, {name, nameHas, type, text, textHas, hidden})
+    h.findAsync(root, {…})      the same in slices, so a big page doesn't freeze Figma
     h.annotations(scope?)       Dev Mode notes: [{frame, node, name, visible, labels, properties?}]
 """
 

@@ -15,6 +15,11 @@ file; the release notes say when it has to be imported again.
   still or lags for the designer, and the agent doesn't see that. The reply now says how long it took, and to search
   one section or frame, to skip the hidden layers of instances, or to use `figaro find`. Only a message, and only
   after a script that changed nothing.
+- **`h.findAsync(root, query)`** searches as `h.find` does, with the same results, but in slices: between them Figma
+  goes on working for the designer. Of the whole file (`await h.resolve("file")`) it gives what it has found when
+  `--timeout` runs out, and fails when that is nothing. `figaro find` uses it; it is for scripts that only read.
+- **`h.dumpTree` takes `skipHidden` and `maxLines`,** as `figaro tree` now uses them. Without them it returns the
+  whole tree, as before.
 
 ### Changed
 

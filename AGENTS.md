@@ -533,7 +533,9 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   `for … of` and `for … in` aren't guarded: a long one needs `h.ck()`. In a WASM build of QuickJS a guard
   costs ~25 ns a round (1e6 rounds of an empty loop: 73 ms, guarded 98 ms).
 - **A script that changed nothing and worked over `HEAVY_MS` (5 s) with a layer search in its code gets a notice**
-  (`heavySearch`): the time its calls to Figma waited (`makeGate`'s `worked`) is left out, and so are `quick` runs, scripts with a timer of their own and those another script ran beside.
+  (`heavySearch`): the time its calls to Figma waited (`makeGate`'s `worked`) is left out, and so are
+  `quick` runs, scripts with a timer of their own and those another script ran beside. A search by `h.findAsync`
+  alone earns none: it is what the notice advises.
 - **A layer on no page.** Figma keeps a deleted main component or component set while instances use it and
   returns it by id with `parent: null`. `h.node`, `h.resolve` and the script's `getNodeByIdAsync` print a
   warning once per id per run (`warnNoPage`), `inspect` has `noPage: true`, and `remove()` fails with
