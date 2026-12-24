@@ -9,7 +9,7 @@ figma.showUI(__html__, { width: UI_WIDTH, height: 70, title: "Figaro Relay", the
 // disk and asks for a re-Run when they differ, because a running plugin keeps
 // the code it started with. Bump it on every change to plugin/ —
 // tests/test_plugin_version.py fails until you do.
-const PLUGIN_VERSION = "2026-12-22.3";
+const PLUGIN_VERSION = "2026-12-24.2";
 
 // What this build can do beyond a plain exec, so the bridge knows which
 // requests it may send (an older build gets `figaro reload` first).
@@ -406,16 +406,25 @@ const HELPERS = {
     return root.findAll((n) => n.name === name);
   },
 
-  // Dump subtree as indented text
+  // Dump subtree as indented text. For scripts that name none of the options below it is as it always was.
+  // The CLI's `tree` adds three: `skipHidden` (true: layers hidden inside instances are left out, as in
+  // h.find, which is much faster on a big file; false: they are shown; a number of its own only when set),
+  // `maxLines` (stop there and say so on the last line) and, with either, h.ck() while it walks.
   dumpTree(node, opts) {
     opts = opts || {};
     const maxDepth = opts.maxDepth == null ? 99 : opts.maxDepth;
     const showSize = opts.showSize !== false;
     const showText = opts.showText !== false;
     const showLayout = opts.showLayout === true;
+    const maxLines = opts.maxLines == null ? Infinity : opts.maxLines;
+    const ck = (opts.maxLines != null || typeof opts.skipHidden === "boolean") && this && typeof this.ck === "function"
+      ? this.ck : null;
     const lines = [];
+    let cut = false, instances = false;
     const walk = (n, d) => {
-      if (d > maxDepth) return;
+      if (d > maxDepth || cut) return;
+      if (lines.length >= maxLines) { cut = true; return; }
+      if (ck) ck();
       const pad = "  ".repeat(d);
       let line = pad + n.name + " [" + n.type + "] " + n.id;
       if (showSize && n.width !== undefined) {
@@ -429,9 +438,29 @@ const HELPERS = {
       }
       if (showText && n.type === "TEXT") line += " " + JSON.stringify(n.characters);  // a line break as \n
       lines.push(line);
-      if (n.children) for (const c of n.children) walk(c, d + 1);
+      // the children of a layer at the depth limit are never read: that is the slow part on a big file
+      if (d < maxDepth && n.children) {
+        if (n.type === "INSTANCE") instances = true;
+        for (const c of n.children) walk(c, d + 1);
+      }
     };
-    walk(node, 0);
+    if (typeof opts.skipHidden === "boolean") {
+      // Nothing awaits between setting the flag and putting it back: no other script sees it.
+      const was = figma.skipInvisibleInstanceChildren;
+      try {
+        figma.skipInvisibleInstanceChildren = opts.skipHidden && !hiddenInInstance(node);
+        walk(node, 0);
+      } finally { figma.skipInvisibleInstanceChildren = was; }
+    } else {
+      walk(node, 0);
+    }
+    if (instances && opts.skipHidden === true) {
+      lines.push("(layers hidden inside instances are left out: --hidden shows them)");
+    }
+    if (cut) {
+      lines.push("⚠ tree: stopped at " + maxLines + " lines, there is more: narrow it with --depth N or " +
+        "name a smaller layer");
+    }
     return lines.join("\n");
   },
 
@@ -585,6 +614,7 @@ function markAborted(id) {
 // the bridge's `abort`. figma.teamLibrary has gone minutes without an answer,
 // and the file stayed blocked (409) until the plugin restarted.
 const GATES = new Map();  // exec id -> fail()
+let gatesMade = 0;  // tells a gate whether another script ran beside its own
 
 // It also keeps how long the script waited for each of Figma's calls, so a
 // script stopped at --timeout is told where its time went (`spent`): 68 imports
@@ -660,7 +690,12 @@ function makeGate(id, deadline, importMs, shortMs) {
   const limits = new Set();  // the library limits' timers still running
   const silent = new Set();  // the kinds of library call whose limit was last hit
   const slowKinds = new Set();  // those where one that hit its limit answered after all
+  const beside = GATES.size > 0, nth = ++gatesMade;
   GATES.set(id, abandon);
+  // the time at least one call was waited for: calls made together wait at the same time
+  let waits = 0, waitFrom = 0, waited = 0;
+  const waitBegins = () => { if (waits++ === 0) waitFrom = Date.now(); };
+  const waitEnds = () => { if (--waits === 0) waited += Date.now() - waitFrom; };
   const tallyOf = (name) => {
     const tally = calls.get(name) || { n: 0, ms: 0, open: new Set() };
     calls.set(name, tally);
@@ -676,9 +711,11 @@ function makeGate(id, deadline, importMs, shortMs) {
         "the script was stopped");
       const call = { t0: Date.now(), name, error, tally: tallyOf(name) };
       call.tally.open.add(call);
+      waitBegins();
       waiting.add(call);
       return new Promise((resolve, reject) => {
         const answer = (settle, value) => {
+          waitEnds();
           if (expired() || isAborted()) return end();  // a late answer is dropped
           waiting.delete(call);
           call.tally.open.delete(call);
@@ -705,8 +742,10 @@ function makeGate(id, deadline, importMs, shortMs) {
       const tally = tallyOf(name);
       const call = { t0 };  // its own object: two calls can start in the same millisecond
       tally.open.add(call);
+      waitBegins();
       let limit = null;  // the library limit's timer
       const done = () => {
+        waitEnds();
         tally.ms += Date.now() - t0;
         tally.open.delete(call);
         if (limit !== null) { clearTimeout(limit); limits.delete(limit); }
@@ -760,6 +799,13 @@ function makeGate(id, deadline, importMs, shortMs) {
         rows.slice(0, 3).filter((r) => r.ms >= 100).map((r) => callName(r.name) + " ×" + r.n + ", " + sec(r.ms))
           .join("; ") + (rows.length > 3 ? "; …" : "");
       return { text, mostly: total * 2 >= now - started };
+    },
+    // ms the script ran without waiting for Figma's calls: its own work on the main thread. 0 when another
+    // script ran beside it: the time can be the other's.
+    worked() {
+      if (beside || gatesMade !== nth) return 0;
+      const now = Date.now();
+      return now - started - waited - (waits > 0 ? now - waitFrom : 0);
     },
     close() {
       if (timer !== null) clearTimeout(timer);
@@ -1082,7 +1128,12 @@ figma.ui.onmessage = async (msg) => {
   if (stoodStill && figma.skipInvisibleInstanceChildren !== skipInvisible) {
     figma.skipInvisibleInstanceChildren = skipInvisible;
   }
+  const worked = run ? gate.worked() : 0;  // before finishRun, which waits for Figma's report
   const outcome = run ? await finishRun(run) : { fields: {}, error: null };
+  const c = outcome.fields.changes;  // it can hold a colleague's edits alone (`remote`)
+  const wrote = c && (c.created || c.deleted || c.changed || c.styles || c.variables);
+  const heavy = worked > HEAVY_MS && !wrote ? heavySearch(code, worked) : null;
+  if (heavy) outcome.fields.notice = outcome.fields.notice ? outcome.fields.notice + "; " + heavy : heavy;
   // what of it still runs (a timer, a promise of its own) must go on being refused
   if (stoodStill) markAborted(id);
   else ABORTED.delete(id);
@@ -1098,6 +1149,26 @@ figma.ui.onmessage = async (msg) => {
     figma.ui.postMessage(Object.assign(reply, outcome.fields));
   }
 };
+
+// A script that changed nothing and worked this long was reading layers, and Figma stood still or lagged for
+// the designer meanwhile. The agent doesn't see that, so the reply says it and how to read less.
+const HEAVY_MS = 5000;
+const LAYER_SEARCH = /\.\s*(?:findAll|findOne|findChild|findChildren|findAllWithCriteria|findAllByName|findByName|dumpTree|children)\b/;
+const HELPER_SEARCH = /\bh\s*\.\s*find(?:Async)?\b/;  // not an array's own find
+function heavySearch(code, ms) {
+  const src = codeOnly(code);
+  const raw = LAYER_SEARCH.test(src);
+  if (!(raw || HELPER_SEARCH.test(src)) || /\bsetTimeout\b/.test(src)) return null;  // a timer's wait is not work
+  const tips = ["search one section or frame, not the page or the file"];
+  // h.find and h.findAsync set the flag themselves
+  if (!/\bskipInvisibleInstanceChildren\b/.test(src) && raw) {
+    tips.push("unless you need hidden layers, set figma.skipInvisibleInstanceChildren = true first and put it back " +
+      "in finally (often 10 times faster)");
+  }
+  tips.push("or use `figaro find` (in a script, h.findAsync)");
+  return "the script went through layers for " + seconds(ms) + " and slowed Figma down for the designer; next time " +
+    tips.join("; ");
+}
 
 // ─── exec core ───────────────────────────────────────────────────────────
 // What Figma reports about the document while each script runs: so a reply can
@@ -1161,7 +1232,7 @@ const VARIABLE_WRITES = /\b(setValueForMode|createVariable|createVariableCollect
 // when it ends, and what Figma updates after that is counted as made in Figma
 // itself (OUTSIDE), never as the next script's change (afterRead).
 const FIGMA_READS = /^(?:get\w*|load\w*|import\w*ByKeyAsync|listAvailableFontsAsync|notify|on|once|off|base64Encode|base64Decode|setCurrentPageAsync|saveVersionHistoryAsync|commitUndo)$/;
-const HELPER_READS = /^(?:node|resolve|sel|find|findByName|findAllByName|dumpTree|link|inspect|shot|hex|solid|fonts|withFonts|fa|variantsOf|var_|importComp|importVar|annotations|audit|ck|aborted)$/;
+const HELPER_READS = /^(?:node|resolve|sel|find|findAsync|findByName|findAllByName|dumpTree|link|inspect|shot|hex|solid|fonts|withFonts|fa|variantsOf|var_|importComp|importVar|annotations|audit|ck|aborted)$/;
 // Methods that change the file, called or bound on anything; a call by a
 // computed name; code that runs code.
 const WRITE_CALLS = /\.\s*(?:set(?!CurrentPageAsync\b|Timeout\b|Interval\b)[A-Z]\w*|create[A-Z]\w*|(?:add|edit|delete|remove|reset|clear)[A-Z]\w*|remove|appendChild|insertChild|resize|resizeWithoutConstraints|rescale|clone|detachInstance|swapComponent|outlineStroke|insertCharacters|(?:lock|unlock)AspectRatio|group|ungroup|flatten|union|subtract|intersect|exclude|combineAsVariants|moveLocal\w*|triggerUndo|renameMode)\s*(?:\?\.\s*)?(?:\(|\.\s*(?:call|apply|bind)\b)|\]\s*\(|\b(?:eval|Function|import)\s*\(|(?:^|[;{}\n])\s*with\s*\(|\bReflect\s*\.|\bObject\s*\.\s*(?:defineProperty|defineProperties|setPrototypeOf)\b/;
@@ -4264,12 +4335,7 @@ Object.assign(HELPERS, {
     q = q || {};
     if (root && root.type === "DOCUMENT") return findInFile(this, q);  // `file`: every page
     if (!root || typeof root.findAll !== "function") throw new Error("h.find: " + nodeLabel(root) + " has no children");
-    const type = q.type ? String(q.type).toUpperCase() : q.text != null || q.textHas != null ? "TEXT" : null;
-    const text = (n) => (typeof n.characters === "string" ? n.characters : null);
-    const match = (n) => (q.name == null || n.name === q.name)
-      && (q.nameHas == null || n.name.indexOf(q.nameHas) !== -1)
-      && (q.text == null || text(n) === q.text)
-      && (q.textHas == null || (text(n) !== null && text(n).indexOf(q.textHas) !== -1));
+    const { type, match } = findFilter(q);
     // Set either way: a script before may have left it on.
     const was = figma.skipInvisibleInstanceChildren;
     figma.skipInvisibleInstanceChildren = !q.hidden;
@@ -4277,12 +4343,67 @@ Object.assign(HELPERS, {
       const found = type && typeof root.findAllWithCriteria === "function"
         ? root.findAllWithCriteria({ types: [type] }).filter(match)
         : root.findAll((n) => (!type || n.type === type) && match(n));
-      return found.map((n) => ({
-        id: n.id, name: n.name, type: n.type, w: n.width, h: n.height,
-        chars: n.type === "TEXT" ? n.characters : undefined,
-      }));
+      return found.map(findRow);
     } finally {
       figma.skipInvisibleInstanceChildren = was;
+    }
+  },
+
+  // `find` for the CLI: the same results in the same order, but a search with no type walks the layers in
+  // slices and lets Figma and the plugin take messages between them (Stop, --timeout, the designer's own
+  // clicks) instead of freezing on a big page. With a type it is h.find's findAllWithCriteria, which is
+  // fast. Called by a script it is a read like h.find. Older plugins lack it: the CLI falls back to h.find.
+  //
+  // The flag that skips hidden layers of instances is on only while this code reads layers, and put back
+  // before every pause: another script or an undo that runs in the pause must see the value it had.
+  // A designer's edit during a pause can leave a layer out (one moved to a part already walked) or list a
+  // layer that is no longer where it was, or has been deleted since. A layer hidden inside an
+  // instance during a pause, while the walk holds it, can make the next read of it throw.
+  // `slice` is findInFile's, one for all its pages: `breath`, when the slice began, and `until`, past which
+  // the walk ends with what it has found and sets `cut`.
+  async findAsync(root, q, slice) {
+    q = q || {};
+    if (root && root.type === "DOCUMENT") return findInFile(this, q, true);  // `file`: every page
+    if (!root || typeof root.findAll !== "function") throw new Error("h.find: " + nodeLabel(root) + " has no children");
+    const { type, match } = findFilter(q);
+    // A layer hidden inside an instance is a root the flag can't read.
+    const skip = !q.hidden && !hiddenInInstance(root);
+    const ck = this && typeof this.ck === "function" ? this.ck : null;
+    let was = null;
+    const enter = () => { was = { v: figma.skipInvisibleInstanceChildren }; figma.skipInvisibleInstanceChildren = skip; };
+    const leave = () => { if (was) { figma.skipInvisibleInstanceChildren = was.v; was = null; } };
+    const found = [];
+    enter();
+    try {
+      if (type && typeof root.findAllWithCriteria === "function") {
+        return root.findAllWithCriteria({ types: [type] }).filter(match).map(findRow);
+      }
+      // root.findAll's order: parents before children, siblings as they are, the root left out
+      const hit = (n) => (!type || n.type === type) && match(n);
+      const stack = [];
+      const push = (n) => { const kids = n.children; if (kids) for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]); };
+      push(root);
+      const s = slice || { breath: Date.now(), until: null };
+      while (stack.length) {
+        if (Date.now() - s.breath > FIND_SLICE_MS) {
+          leave();
+          await wait(0);
+          if (s.until !== null && Date.now() > s.until) { s.cut = true; return found; }
+          if (ck) ck();
+          enter();
+          s.breath = Date.now();
+        }
+        const n = stack.pop();
+        if (n.removed) continue;  // deleted in a pause
+        if (hit(n)) found.push(findRow(n));  // read now: a pause may delete it
+        // Most layers of a big page are inside instances, a few at a time: Figma's own findAll goes through
+        // them several times faster than this walk, in the same order, and the pauses stay between instances.
+        if (n.type === "INSTANCE") for (const m of n.findAll(hit)) found.push(findRow(m));
+        else push(n);
+      }
+      return found;
+    } finally {
+      leave();
     }
   },
 
@@ -4343,26 +4464,93 @@ Object.assign(HELPERS, {
   },
 });
 
+// What `find` asks for: the layer type (a text query is a TEXT one) and whether a layer matches the rest.
+function findFilter(q) {
+  const type = q.type ? String(q.type).toUpperCase() : q.text != null || q.textHas != null ? "TEXT" : null;
+  const text = (n) => (typeof n.characters === "string" ? n.characters : null);
+  const match = (n) => (q.name == null || n.name === q.name)
+    && (q.nameHas == null || n.name.indexOf(q.nameHas) !== -1)
+    && (q.text == null || text(n) === q.text)
+    && (q.textHas == null || (text(n) !== null && text(n).indexOf(q.textHas) !== -1));
+  return { type, match };
+}
+const findRow = (n) => ({
+  id: n.id, name: n.name, type: n.type, w: n.width, h: n.height,
+  chars: n.type === "TEXT" ? n.characters : undefined,
+});
+const FIND_SLICE_MS = 40;  // how long findAsync works before it lets go
+
+// Whether a layer is hidden inside an instance, or inside a hidden layer of one: with
+// skipInvisibleInstanceChildren on, Figma can't be asked about such a layer's subtree, so a walk that starts
+// there must not turn the flag on.
+function hiddenInInstance(node) {
+  const was = figma.skipInvisibleInstanceChildren;
+  figma.skipInvisibleInstanceChildren = false;  // left on by a script before, it would refuse to read such a layer
+  try {
+    let hidden = false;
+    for (let n = node; n && n.type !== "PAGE" && n.type !== "DOCUMENT"; n = n.parent) {
+      if (hidden && n.type === "INSTANCE") return true;
+      if (n.visible === false) hidden = true;
+    }
+    return false;
+  } finally {
+    figma.skipInvisibleInstanceChildren = was;
+  }
+}
+
 // `find file …`: page by page, so a big file stops at the script's deadline (h.ck() between
 // pages) and at FIND_FILE_MAX results. Each result says its page.
+// Sliced (h.findAsync, the CLI's), it ends shortly before the deadline instead and gives what it has found: the
+// first search after a big file was opened loads its pages, and failing at the deadline threw it all away.
 const FIND_FILE_MAX = 500;
-async function findInFile(h, q) {
+const FIND_FILE_MARGIN_MS = 700;  // to end the walk's slice and send the reply before the deadline
+async function findInFile(h, q, sliced) {
   const out = [];
-  let cut = false;
-  for (const page of figma.root.children) {
+  const pages = figma.root.children;
+  const run = h && h[SCRIPT_RUN];
+  // the script's own print: CURRENT_PRINT is another script's, or nobody's, when one ran in a pause
+  const say = run ? run.print : CURRENT_PRINT;
+  const now = Date.now();
+  // a quarter of the time left at most, so a short --timeout still searches
+  const until = sliced && run && run.deadline !== Infinity
+    ? run.deadline - Math.min(FIND_FILE_MARGIN_MS, (run.deadline - now) / 4) : null;
+  const slice = { breath: now, until, cut: false };
+  const late = () => until !== null && Date.now() > until;
+  let cut = false, done = 0;
+  for (const page of pages) {
+    // small pages add up: the slice goes on from page to page
+    if (sliced && Date.now() - slice.breath > FIND_SLICE_MS) {
+      await wait(0);
+      slice.breath = Date.now();
+    }
+    if (late()) break;
     if (h && typeof h.ck === "function") h.ck();
-    if (typeof page.loadAsync === "function") await layerCall(h, page, "loadAsync");
-    for (const r of HELPERS.find(page, q)) {
+    if (typeof page.loadAsync === "function") {
+      const loaded = layerCall(h, page, "loadAsync");
+      if (until === null) await loaded;
+      else if (!await inTime(loaded, until)) break;
+    }
+    for (const r of sliced ? await HELPERS.findAsync.call(h, page, q, slice) : HELPERS.find(page, q)) {
       if (out.length >= FIND_FILE_MAX) { cut = true; break; }
       out.push(Object.assign(r, { page: page.name, pageId: page.id }));
     }
-    if (cut) break;
+    if (cut || slice.cut) break;
+    done++;
   }
   if (cut) {
-    CURRENT_PRINT("⚠ find file: stopped at " + FIND_FILE_MAX + " layers, there are more: narrow the filter " +
+    say("⚠ find file: stopped at " + FIND_FILE_MAX + " layers, there are more: narrow the filter " +
       "(a longer name~, a type=) or search one page");
+  } else if (done < pages.length) {
+    say("⚠ find file: --timeout ran out after " + done + " of " + pages.length + " pages, so there may be " +
+      "more: run it again (pages already loaded go faster), give a longer --timeout, or search one page");
   }
   return out;
+}
+// Whether `p` answers before `until`; what it throws is thrown.
+async function inTime(p, until) {
+  let timer;
+  const up = new Promise((res) => { timer = setTimeout(() => res(false), Math.max(0, until - Date.now())); });
+  try { return await Promise.race([p.then(() => true), up]); } finally { clearTimeout(timer); }
 }
 
 // ─── h.audit: a check of one's own work ─────────────────────────────────

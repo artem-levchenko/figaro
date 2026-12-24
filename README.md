@@ -307,7 +307,8 @@ Look
   figaro inspect <layer>          everything about a layer; --json for data
   figaro shot <layer>…            a PNG of each layer, tall ones in parts; --format svg; --absolute for the layer's exact size;
                                   --bg page (or --bg '#1e1e1e') paints a background under a PNG or JPG; needs Pillow
-  figaro tree <layer>             the layer tree; --layout adds auto-layout
+  figaro tree <layer>             the layer tree; --layout adds auto-layout; --hidden shows layers hidden in instances;
+                                  stops at 3000 lines (narrow it with --depth)
   figaro find <layer> name~Card   search by name=, name~, type=, text= and text~; page is the page you have
                                    open, file is every page (figaro find file name~Card)
   figaro sel                      what you have selected, with links

@@ -74,7 +74,15 @@ function makeFigma(opts) {
   function build(spec, parent) {
     const top = spec.type === "PAGE" ? figma.root : spec.orphan ? null : home;
     const n = Object.assign(Object.create(proto), { visible: true, removed: false }, spec, { parent: parent || top });
-    if (spec.children) n.children = spec.children.map((c) => build(c, n));
+    if (spec.children) {
+      let kids = spec.children.map((c) => build(c, n));
+      // with the flag on, a layer lists no hidden layer inside an instance
+      Object.defineProperty(n, "children", {
+        configurable: true,
+        get() { return figma.skipInvisibleInstanceChildren ? kids.filter((c) => !(c.visible === false && inInstance(c))) : kids; },
+        set(v) { kids = v; },
+      });
+    }
     nodes.set(n.id, n);
     return n;
   }
@@ -425,6 +433,211 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
       '  Title [TEXT] 1:2 288×24 "Hello\\nworld"');
   }
 
+  // ─── find in slices, tree caps (the CLI's find and tree) ───────────────
+  {
+    const busy = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);  // longer than a slice
+    // The layer's name, read through a hook: the walk's reads are what the tests watch.
+    const spy = (n, hook) => {
+      const real = n.name;
+      Object.defineProperty(n, "name", { configurable: true, get() { hook(n); return real; } });
+    };
+    const box = (id, name, extra) => Object.assign({ id, name, type: "FRAME", width: 1, height: 1, children: [] }, extra);
+    const ids = (r) => (r.value || []).map((x) => x.id);
+
+    {
+      // same results, same order as h.find
+      const env = makeFigma();
+      card(env);
+      for (const q of [{ nameHas: "S" }, { nameHas: "S", hidden: true }, { name: "Badge" }, { type: "TEXT" }, { textHas: "wor" },
+                       { nameHas: "e" }]) {
+        const a = await exec(env, "return h.find(await h.node('1:1'), " + JSON.stringify(q) + ")");
+        const b = await exec(env, "return await h.findAsync(await h.node('1:1'), " + JSON.stringify(q) + ")");
+        check("findAsync answers as find does: " + JSON.stringify(q), [b.type, b.value], [a.type, a.value]);
+      }
+    }
+    {
+      // an instance's inside is one findAll; its place among the results is where a walk would meet it
+      const env = makeFigma();
+      env.build(box("9:1", "Frame", { children: [
+        box("9:2", "a-inst", { type: "INSTANCE", children: [
+          box("9:3", "a-in", { children: [box("9:4", "a-deep"), box("9:5", "a-hid", { visible: false })] }),
+          box("9:6", "a-nested", { type: "INSTANCE", children: [box("9:7", "a-last")] })] }),
+        box("9:8", "a-after")] }));
+      for (const [q, want] of [[{ nameHas: "a-" }, ["9:2", "9:3", "9:4", "9:6", "9:7", "9:8"]],
+                               [{ nameHas: "a-", hidden: true }, ["9:2", "9:3", "9:4", "9:5", "9:6", "9:7", "9:8"]]]) {
+        const a = await exec(env, "return h.find(await h.node('9:1'), " + JSON.stringify(q) + ")");
+        const b = await exec(env, "return await h.findAsync(await h.node('9:1'), " + JSON.stringify(q) + ")");
+        check("find through instances keeps findAll's order: " + JSON.stringify(q), [ids(b), ids(a)], [want, want]);
+      }
+    }
+    {
+      // b: the flag is on while it reads layers, off in every pause, on again after, put back at the end
+      const env = makeFigma();
+      const flag = () => env.figma.skipInvisibleInstanceChildren;
+      env.build(box("9:1", "Frame", { children: [box("9:2", "a1"), box("9:3", "a2"), box("9:4", "a3")] }));
+      const atRead = [], inPause = [];
+      let stalled = false;
+      spy(env.nodes.get("9:2"), () => {
+        atRead.push(flag());
+        if (!stalled) { stalled = true; setTimeout(() => inPause.push(flag()), 0); busy(60); }
+      });
+      const afterPause = [];
+      spy(env.nodes.get("9:3"), () => afterPause.push(flag()));  // its first read comes after the pause
+      const r = await exec(env, "return await h.findAsync(await h.node('9:1'), {nameHas: 'a'})");
+      check("find in slices: all layers, in order", ids(r), ["9:2", "9:3", "9:4"]);
+      check("…layers are read with hidden-in-instance skipping on, again after a pause",
+        [atRead[0], afterPause[0]], [true, true]);
+      check("…and a pause sees the value from before it (another script, an undo)", inPause, [false]);
+      check("…which is back at the end", flag(), false);
+      env.figma.skipInvisibleInstanceChildren = true;
+      const h = await exec(env, "return (await h.findAsync(await h.node('9:1'), {nameHas: 'a', hidden: true})).length");
+      check("…and hidden: true leaves the flag as the script before had it", [h.value, flag()], [3, true]);
+    }
+    {
+      // b: also when the walk throws
+      const env = makeFigma();
+      env.build(box("9:1", "Frame", { children: [box("9:2", "a1"), box("9:3", "a2")] }));
+      spy(env.nodes.get("9:3"), () => { throw new Error("node does not exist"); });
+      const r = await exec(env, "return await h.findAsync(await h.node('9:1'), {nameHas: 'a'})");
+      check("a layer that throws mid-search: the error, the flag back", [r.type, /node does not exist/.test(r.text),
+        env.figma.skipInvisibleInstanceChildren], ["error", true, false]);
+    }
+    {
+      // c: a layer deleted in a pause is skipped, not read
+      const env = makeFigma();
+      env.build(box("9:1", "Frame", { children: [box("9:2", "a1"), box("9:3", "a2"), box("9:4", "a3")] }));
+      const gone = env.nodes.get("9:3");
+      spy(gone, (n) => { if (n.removed) throw new Error("node does not exist"); });
+      let stalled = false;
+      spy(env.nodes.get("9:2"), () => {
+        if (!stalled) { stalled = true; setTimeout(() => gone.remove(), 0); busy(60); }
+      });
+      const r = await exec(env, "return await h.findAsync(await h.node('9:1'), {nameHas: 'a'})");
+      check("a layer removed during a pause is left out, nothing throws", [r.type, ids(r)], ["result", ["9:2", "9:4"]]);
+    }
+    {
+      // c: …and one found before it was deleted is in the answer: its fields were read when it was found
+      const env = makeFigma();
+      env.build(box("9:1", "Frame", { children: [box("9:2", "a1"), box("9:3", "a2"), box("9:4", "a3")] }));
+      const first = env.nodes.get("9:2");
+      let stalled = false;
+      spy(first, (n) => { if (n.removed) throw new Error("node does not exist"); });
+      spy(env.nodes.get("9:3"), () => {
+        if (!stalled) { stalled = true; setTimeout(() => first.remove(), 0); busy(60); }
+      });
+      const r = await exec(env, "return await h.findAsync(await h.node('9:1'), {nameHas: 'a'})");
+      check("a layer deleted after it was found: no throw", [r.type, ids(r), first.removed], ["result", ["9:2", "9:3", "9:4"], true]);
+    }
+    {
+      // b: as Figma does, a hidden layer of an instance can't be read while the flag is on
+      const env = makeFigma();
+      env.build(box("8:1", "Inst", { type: "INSTANCE", children: [box("8:2", "a-hid", { visible: false })] }));
+      spy(env.nodes.get("8:2"), () => { if (env.figma.skipInvisibleInstanceChildren) throw new Error("hidden instance sublayer"); });
+      env.figma.skipInvisibleInstanceChildren = true;  // left by a script before, or held by one beside it
+      const r = await exec(env, "return await h.findAsync(await h.node('8:1'), {nameHas: 'a', hidden: true})");
+      check("hidden: true finds hidden layers though the flag was on", [r.type, ids(r)], ["result", ["8:2"]]);
+    }
+    {
+      // d: Stop and --timeout end the walk at the next slice
+      const env = makeFigma();
+      env.build(box("9:1", "Frame", { children: [box("9:2", "a1"), box("9:3", "a2"), box("9:4", "a3")] }));
+      let later = 0;
+      spy(env.nodes.get("9:2"), () => busy(80));
+      spy(env.nodes.get("9:3"), () => later++);
+      spy(env.nodes.get("9:4"), () => later++);
+      const r = await exec(env, "return await h.findAsync(await h.node('9:1'), {nameHas: 'a'})", { timeout: 0.05 });
+      check("the deadline ends the search at the next slice: the rest is not read, the flag is back",
+        [r.type, /^aborted/.test(r.text), later, env.figma.skipInvisibleInstanceChildren], ["error", true, 0, false]);
+    }
+    {
+      // e: a root that is hidden inside an instance is walked without the skip
+      const env = makeFigma();
+      env.build(box("8:1", "Inst", { type: "INSTANCE", children: [
+        box("8:2", "Hid", { visible: false, children: [box("8:3", "a-x"), box("8:4", "a-y", { visible: false })] })] }));
+      const seen = [];
+      for (const id of ["8:3", "8:4"]) spy(env.nodes.get(id), () => seen.push(env.figma.skipInvisibleInstanceChildren));
+      let r = await exec(env, "return await h.findAsync(await h.node('8:2'), {nameHas: 'a'})");
+      check("find under a hidden layer of an instance: no throw, everything under it, flag off",
+        [r.type, ids(r), [...new Set(seen)]], ["result", ["8:3", "8:4"], [false]]);
+      r = await exec(env, "return await h.findAsync(await h.node('8:1'), {nameHas: 'a'})");
+      check("…while from the instance itself its hidden layers stay skipped", [r.type, ids(r)], ["result", []]);
+    }
+    {
+      // the CLI's tree: hidden layers of instances, the cap, depth, the deadline
+      const env = makeFigma();
+      const flag = () => env.figma.skipInvisibleInstanceChildren;
+      const inst = env.build(box("7:2", "Inst", { type: "INSTANCE", children: [box("7:3", "Vis"), box("7:4", "Hid", { visible: false })] }));
+      const kids = inst.children;
+      // as Figma does with the flag on: an instance does not list its hidden layers
+      Object.defineProperty(inst, "children", { get: () => (flag() ? kids.filter((c) => c.visible !== false) : kids) });
+      const frame = env.build(box("7:1", "Frame", { children: [box("7:5", "Plain")] }));
+      frame.children.push(inst);
+      const tree = async (opts, id) => (await exec(env, "return h.dumpTree(await h.node('" + (id || "7:1") + "'), " + JSON.stringify(opts) + ")")).value;
+      let t = await tree({ skipHidden: true });
+      check("tree skipHidden: hidden layers of instances are left out, the flag is back",
+        [/Vis/.test(t), /Hid/.test(t), flag()], [true, false, false]);
+      t = await tree({ skipHidden: false });
+      check("…skipHidden false shows them", [/Hid/.test(t), flag()], [true, false]);
+      env.figma.skipInvisibleInstanceChildren = true;
+      t = await tree({ skipHidden: false });
+      check("…and puts back what a script before had left", [/Hid/.test(t), flag()], [true, true]);
+      t = await tree({});
+      check("a script that names none of the options: the flag as it was, nothing is cut", [/Hid/.test(t), flag()], [false, true]);
+      env.figma.skipInvisibleInstanceChildren = false;
+      t = await tree({});
+      check("…and with it off the hidden layers are shown", [/Hid/.test(t), flag()], [true, false]);
+
+      // a hidden layer inside an instance as the root
+      const seen = [];
+      const hid = kids[1];
+      hid.children = [env.build(box("6:2", "Under"), hid)];
+      spy(env.nodes.get("6:2"), () => seen.push(flag()));
+      t = await tree({ skipHidden: true }, "7:4");
+      check("tree of a layer hidden inside an instance: no throw, walked without the skip",
+        [/Under/.test(t), seen], [true, [false]]);
+
+      spy(env.nodes.get("7:5"), () => { throw new Error("node does not exist"); });
+      const bad = await exec(env, "return h.dumpTree(await h.node('7:1'), {skipHidden: true})");
+      check("a layer that throws mid-tree: the flag is back", [bad.type, flag()], ["error", false]);
+    }
+    {
+      // the cap
+      const env = makeFigma();
+      const many = (n) => { const c = []; for (let i = 0; i < n; i++) c.push(box("5:" + i, "L" + i)); return c; };
+      env.build(box("4:1", "Big", { children: many(3005) }));
+      env.build(box("4:2", "Exact", { children: many(2999) }));
+      const tree = async (id, opts) => (await exec(env, "return h.dumpTree(await h.node('" + id + "'), " + JSON.stringify(opts) + ")")).value.split("\n");
+      let lines = await tree("4:1", { maxLines: 3000 });
+      check("tree stops at the cap and says so on its last line",
+        [lines.length, lines[2999], /^⚠ tree: stopped at 3000 lines.*--depth/.test(lines[3000])], [3001, "  L2998 [FRAME] 5:2998 1×1", true]);
+      lines = await tree("4:2", { maxLines: 3000 });
+      check("…a tree of exactly the cap is whole, with no such line", [lines.length, /stopped/.test(lines[lines.length - 1])], [3000, false]);
+      lines = await tree("4:1", {});
+      check("…and without the option nothing is cut", lines.length, 3006);
+    }
+    {
+      // depth: the children of a layer at the depth limit are not read
+      const env = makeFigma();
+      env.build(box("3:1", "Top", { children: [box("3:2", "Deep", { children: [box("3:3", "Deeper")] })] }));
+      const deep = env.nodes.get("3:2");
+      const kids = deep.children;
+      let reads = 0;
+      Object.defineProperty(deep, "children", { get() { reads++; return kids; } });
+      const r = await exec(env, "return h.dumpTree(await h.node('3:1'), {maxDepth: 1})");
+      check("tree --depth: the layers past it are neither listed nor read", [r.value.split("\n").length, reads], [2, 0]);
+    }
+    {
+      // the deadline reaches a long walk
+      const env = makeFigma();
+      const c = []; for (let i = 0; i < 10; i++) c.push(box("2:" + i, "N" + i));
+      env.build(box("2:99", "Many", { children: c }));
+      for (const n of env.nodes.get("2:99").children) spy(n, () => busy(30));
+      const r = await exec(env, "return h.dumpTree(await h.node('2:99'), {skipHidden: true, maxLines: 3000})", { timeout: 0.05 });
+      check("tree with the CLI's options stops at --timeout", [r.type, /^aborted/.test(r.text), env.figma.skipInvisibleInstanceChildren],
+        ["error", true, false]);
+    }
+  }
+
   // ─── a layer on no page ─────────────────────────────────────────────────
   {
     const env = makeFigma();
@@ -452,6 +665,25 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     check("the getNodeByIdAsync line says it too", r.logs.filter((l) => /wait a few seconds/.test(l)).length, 1);
   }
 
+  // ─── tree says what it left out ──────────────────────────────────────────
+  {
+    const env = makeFigma();
+    card(env);
+    const tree = async (o) => (await exec(env, "return h.dumpTree(await h.node('1:1'), " + JSON.stringify(o) + ")")).value;
+    const note = /layers hidden inside instances are left out: --hidden shows them/;
+    const skipped = await tree({ skipHidden: true }), all = await tree({ skipHidden: false });
+    check("tree without the hidden layers of instances says so", [/Spinner/.test(skipped), note.test(skipped)], [false, true]);
+    check("…with them, or with no instance opened, it says nothing",
+      [/Spinner/.test(all), note.test(all), note.test(await tree({ skipHidden: true, maxDepth: 1 }))], [true, false, false]);
+    // a flag left on by a script before: Figma refuses to read a layer hidden inside an instance
+    const spinner = env.nodes.get("I1:3;5:2");
+    Object.defineProperty(spinner, "visible", { get() { if (env.figma.skipInvisibleInstanceChildren) throw new Error("does not exist"); return false; } });
+    env.figma.skipInvisibleInstanceChildren = true;
+    const r = await exec(env, "return h.dumpTree(await h.node('I1:3;5:2'), {skipHidden: true})");
+    check("tree of a hidden layer works with the skip flag left on, and leaves it as it was",
+      [r.type, /Spinner/.test(r.value), env.figma.skipInvisibleInstanceChildren], ["result", true, true]);
+  }
+
   // ─── find file ──────────────────────────────────────────────────────────
   {
     const env = makeFigma();
@@ -475,7 +707,74 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     r = await exec(env, "return h.find(await h.resolve('file'), {nameHas: 'Button'})", { timeout: 1 });
     check("find file stops at the script's deadline, on the page that was loading: no later page loaded",
       [r.type, /^aborted: loadAsync\(\) did not answer before --timeout ran out/.test(r.text), later], ["error", true, 0]);
-    delete p1.loadAsync; delete p2.loadAsync; delete p3.loadAsync;
+    // findAsync, what the CLI calls: it ends just before the deadline and keeps what it has
+    later = 0;
+    delete p1.loadAsync;
+    p2.loadAsync = () => new Promise((res) => setTimeout(res, 1600));
+    r = await exec(env, "return h.findAsync(await h.resolve('file'), {nameHas: 'Button'})", { timeout: 1.2 });
+    check("find file by findAsync: out of time, it gives what it has found and says how many pages it searched",
+      [r.type, (r.value || []).map((x) => x.id), later, r.logs.filter((l) => /ran out after 1 of 3 pages/.test(l)).length],
+      ["result", ["1:2"], 0, 1]);
+    p2.loadAsync = async () => { throw new Error("no such page"); };
+    r = await exec(env, "return h.findAsync(await h.resolve('file'), {nameHas: 'Button'})");
+    check("…a page that fails to load is still an error", [r.type, /no such page/.test(r.text)], ["error", true]);
+    delete p2.loadAsync; delete p3.loadAsync;
+    {
+      const FIND = "return h.findAsync(await h.resolve('file'), {nameHas: 'Button'})";
+      const ms = (n) => { const t = Date.now(); while (Date.now() - t < n) {} };
+      const pause = (n) => new Promise((res) => setTimeout(res, n));
+      // `count` pages of one button each, whose name takes `slow` ms to read
+      const file = (count, slow, per) => {
+        const e = makeFigma();
+        for (let i = 0; i < count; i++) {
+          const kids = [];
+          for (let k = 0; k < (per || 1); k++) kids.push(btn(i + 1 + ":" + k, "Button"));
+          const p = e.build({ type: "PAGE", id: "0:" + (i + 1), name: "P" + i, children: kids });
+          if (slow) for (const n of p.children) Object.defineProperty(n, "name", { get() { ms(slow); return "Button"; } });
+          e.figma.root.children.push(p);
+        }
+        return e;
+      };
+      const ranOut = (x) => x.logs.filter((l) => /--timeout ran out/.test(l)).length;
+      // another script in the pause takes CURRENT_PRINT with it
+      let e = file(3);
+      e.figma.root.children[1].loadAsync = () => pause(2000);
+      const going = exec(e, FIND, { timeout: 0.8 });
+      await pause(30);
+      const other = await exec(e, "return 1");
+      r = await going;
+      check("find file out of time beside another script: the warning is its own", [r.value.length, ranOut(r), other.logs], [1, 1, []]);
+      e = file(3);
+      r = await exec(e, FIND, { timeout: 0.4 });
+      check("…a short --timeout still searches", [r.value.length, ranOut(r)], [3, 0]);
+      e = file(1, 0, 1);
+      const only = e.figma.root.children[0].children[0];
+      Object.defineProperty(only, "name", { get() { ms(200); return "Button"; } });
+      r = await exec(e, FIND, { timeout: 0.5 });
+      check("…a page searched to its end counts, though the time was up by then", [r.type, (r.value || []).length, ranOut(r)], ["result", 1, 0]);
+      e = file(2, 15, 60);
+      r = await exec(e, FIND, { timeout: 0.6 });
+      check("…out of time in the middle of a page, it keeps what that page gave",
+        [r.type, !!r.value && r.value.length > 0 && r.value.length < 60, r.logs.filter((l) => /after 0 of 2 pages/.test(l)).length], ["result", true, 1]);
+      // pages under a slice each still let go between them
+      e = file(30, 10);
+      let last = Date.now(), freeze = 0;
+      const beat = setInterval(() => { freeze = Math.max(freeze, Date.now() - last); last = Date.now(); }, 5);
+      r = await exec(e, FIND);
+      const byName = freeze;
+      last = Date.now(); freeze = 0;
+      await exec(e, FIND.replace("{nameHas", "{type: 'COMPONENT', nameHas"));
+      clearInterval(beat);
+      check("…nor when a search by type takes each page in one call", freeze > 0 && freeze < 250, true);
+      freeze = byName;
+      check("small pages add up to one slice: no long freeze over many of them", [r.value.length, freeze > 0 && freeze < 250], [30, true]);
+      const stop = e.figma.ui.onmessage({ type: "exec", id: "stop1", code: FIND, timeout: 60, quick: true });
+      setTimeout(() => e.figma.ui.onmessage({ type: "abort", id: "stop1" }), 60);
+      await stop;
+      check("…and Stop gets in between them", e.figma.ui.posted.filter((m) => m.id === "stop1").map((m) => m.type), ["error"]);
+    }
+    r = await exec(env, "return h.findAsync(await h.resolve('file'), {nameHas: 'Button'})");
+    check("…and a search that ends in time says nothing", [r.value.length, r.logs.length], [4, 0]);
     // the cap
     const many = [];
     for (let i = 0; i < 520; i++) many.push(btn("5:" + i, "Item " + i));

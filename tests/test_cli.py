@@ -734,10 +734,11 @@ def test_builtin_readers_are_quick(monkeypatch, capsys, argv):
 ])
 def test_find_asks_h_find(monkeypatch, capsys, flt, query):
     rc, out, err, calls = cli(monkeypatch, capsys, "find", "page", flt, bridge_reply={"ok": True, "value": []})
-    assert f"h.find(root, {json.dumps(query)})" in calls[0]["code"]
+    assert f"const q = {json.dumps(query)};" in calls[0]["code"]
+    assert "h.findAsync(root, q)" in calls[0]["code"]
     rc, out, err, calls = cli(monkeypatch, capsys, "find", "page", flt, "--hidden",
                               bridge_reply={"ok": True, "value": []})
-    assert f"h.find(root, {json.dumps(dict(query, hidden=True))})" in calls[0]["code"]
+    assert f"const q = {json.dumps(dict(query, hidden=True))};" in calls[0]["code"]
 
 
 def test_find_file_asks_every_page(monkeypatch, capsys):
@@ -745,7 +746,19 @@ def test_find_file_asks_every_page(monkeypatch, capsys):
                               bridge_reply={"ok": True, "value": []})
     assert rc == 0 and calls[0]["quick"] is True
     assert 'await h.resolve("file")' in calls[0]["code"]
-    assert 'h.find(root, {"nameHas": "Button"})' in calls[0]["code"]
+    assert 'const q = {"nameHas": "Button"};' in calls[0]["code"]
+
+
+def test_find_falls_back_to_h_find_for_an_older_plugin(monkeypatch, capsys):
+    rc, out, err, calls = cli(monkeypatch, capsys, "find", "page", "name=Card", bridge_reply={"ok": True, "value": []})
+    assert "h.findAsync ? h.findAsync(root, q) : h.find(root, q)" in calls[0]["code"]
+
+
+def test_tree_skips_hidden_and_caps_lines_unless_asked(monkeypatch, capsys):
+    rc, out, err, calls = cli(monkeypatch, capsys, "tree", "page", bridge_reply={"ok": True, "value": ""})
+    assert '"skipHidden": true' in calls[0]["code"] and '"maxLines": 3000' in calls[0]["code"]
+    rc, out, err, calls = cli(monkeypatch, capsys, "tree", "page", "--hidden", bridge_reply={"ok": True, "value": ""})
+    assert '"skipHidden": false' in calls[0]["code"] and '"maxLines": 3000' in calls[0]["code"]
 
 
 @pytest.mark.parametrize("argv", [["tree", "file"], ["inspect", "file"], ["shot", "file"],

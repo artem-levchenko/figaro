@@ -210,9 +210,9 @@ function makeFigma() {
            variableList };
 }
 
-function load() {
+function load(patch) {
   const env = makeFigma();
-  env.api = new Function("figma", "__html__", src +
+  env.api = new Function("figma", "__html__", (patch ? patch(src) : src) +
     "\nreturn { HISTORY, OUTSIDE, RUNS, ABORTED, GATES, markAborted, SCRIPT_LINE_OFFSET, codeMayWrite, whyMayWrite };")(env.figma, html);
   return env;
 }
@@ -241,6 +241,38 @@ function check(label, actual, expected) {
 
 process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
 (async () => {
+  // ─── a script that reads layers for long is told how to read less ───────
+  {
+    const env = load((s) => s.replace("const HEAVY_MS = 5000;", "const HEAVY_MS = 60;"));
+    const busy = "const t = Date.now(); while (Date.now() - t < 90) {} ";
+    const heard = async (code, opts) => (await exec(env, code, opts)).notice || "";
+    const told = /went through layers for 0\.1 s .*search one section or frame.*skipInvisibleInstanceChildren = true.*`figaro find`/;
+    check("a long search is told", told.test(await heard("const kids = figma.currentPage.children; " + busy + "return 1")), true);
+    check("…without the advice it already follows", /skipInvisible/.test(
+      await heard("figma.skipInvisibleInstanceChildren = true; const kids = figma.currentPage.children; " + busy + "return 1")), false);
+    env.figma.skipInvisibleInstanceChildren = false;
+    check("…also when it fails", told.test(await heard("const kids = figma.currentPage.children; " + busy + "throw new Error('x')")), true);
+    check("a quick search is not", await heard("return figma.currentPage.children.length"), "");
+    check("nor long work that reads no layers", await heard(busy + "return 1"), "");
+    check("nor a search named in a comment only", await heard("// page.findAll\n" + busy + "return 1"), "");
+    env.figma.loadFontAsync = () => sleep(90);
+    const waited = await exec(env, "const kids = figma.currentPage.children; await figma.loadFontAsync({}); return 1");
+    check("nor time spent waiting for Figma", [waited.type, waited.notice], ["result", undefined]);
+    check("nor the CLI's own readers", await heard("const kids = figma.currentPage.children; " + busy + "return 1", { quick: true }), "");
+    const w = await exec(env, "const kids = figma.currentPage.children; figma.edit('+5:1 Box'); " + busy + "return 1");
+    check("nor a script that changed the file: its time went into the changes", [!!w.changes, w.notice], [true, undefined]);
+    check("nor a script that slept on a timer", await heard("const kids = figma.currentPage.children; await new Promise((r) => setTimeout(r, 90)); return 1"), "");
+    check("nor one whose only find is an array's", await heard("const a = [1, 2].find((x) => x > 1); " + busy + "return a"), "");
+    const together = await heard("const kids = figma.currentPage.children; await Promise.all([1, 2, 3, 4].map((i) => figma.loadFontAsync({ family: 'F' + i, style: 'R' }))); " + busy + "return 1");
+    check("calls waited for together count once: the search after them is told", told.test(together), true);
+    const pair = [exec(env, "const kids = figma.currentPage.children; await figma.loadFontAsync({ family: 'P', style: 'R' }); " + busy + "return 1", { readOnly: true }),
+      exec(env, busy + "return 1", { readOnly: true })];
+    check("nor a script with another beside it: the time can be the other's", (await Promise.all(pair)).map((r) => r.notice || ""), ["", ""]);
+    const own = await heard("h.findAsync; const r = h.find; " + busy + "return 1");
+    check("a search by h.find is told without the flag it sets itself", [/went through layers/.test(own), /skipInvisible/.test(own)], [true, false]);
+    check("the hint leaves no undo step", env.api.HISTORY.length, 1);  // the frame's alone
+  }
+
   // ─── the script ─────────────────────────────────────────────────────────
   {
     const env = load();
@@ -1120,6 +1152,34 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     for (let i = 0; i < 150; i++) env.api.markAborted("x" + i);
     check("aborted ids are bounded", [env.api.ABORTED.size, env.api.ABORTED.has("x0"), env.api.ABORTED.has("x149")],
       [100, false, true]);
+  }
+
+  // ─── h.findAsync is a read ────────────────────────────────────────────────
+  // It pauses to let the plugin take messages. For a script that calls it that is a read like h.find: what
+  // the designer changes meanwhile is made in Figma, not by the script, so no undo step is kept and -R must
+  // not roll it back.
+  {
+    const busy = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    const slowSearch = (env) => {
+      let stalled = false;
+      const kid = (id, hook) => ({ id, type: "FRAME", removed: false, visible: true, width: 1, height: 1,
+        get name() { if (hook) hook(); return "a" + id; } });
+      globalThis.__root = { type: "FRAME", id: "9:1", findAll() { throw new Error("h.find's path"); }, children: [
+        kid("9:2", () => { if (!stalled) { stalled = true; setTimeout(() => env.userEdit("~2:2 Header name"), 0); busy(60); } }),
+        kid("9:3"), kid("9:4")] };
+    };
+    const code = 'return (await h.findAsync(globalThis.__root, { nameHas: "a" })).length;';
+    check("a script that calls h.findAsync only reads", load().api.codeMayWrite(code), false);
+    for (const opts of [{ readOnly: true }, {}]) {
+      const env = load();
+      slowSearch(env);
+      const r = await exec(env, code, opts);
+      await sleep(80);
+      check("a designer's edit during findAsync's pause is not the script's" + (opts.readOnly ? " (-R)" : ""),
+        [r.type, r.value, r.rolledBack, env.undo.log.includes("undo"), env.api.HISTORY.length, env.api.OUTSIDE.local,
+         env.undo.steps.length],
+        ["result", 3, undefined, false, 0, 1, 1]);
+    }
   }
 
   // ─── checkpoints ────────────────────────────────────────────────────────

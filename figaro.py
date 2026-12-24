@@ -117,6 +117,7 @@ QUEUE_TIMEOUT = None  # max seconds to wait for a busy file; bridge default = --
 READ_ONLY = False  # the plugin rolls back whatever the script changed
 CHECKPOINT = None  # a label forces a checkpoint, False skips it, None = hourly rule
 IMPORT_TIMEOUT = None  # seconds for a library call in the script; None = the plugin's 20 s
+TREE_MAX_LINES = 3000  # `tree` stops here: more is not read, and Figma froze on a page of tens of thousands
 LIBRARY_PROBE = 10  # doctor's library probe gives up after this many seconds
 PIPE_WAIT = 0.5  # exec with no code waits this long for a piped script (a heredoc is there at once)
 
@@ -906,8 +907,11 @@ def cmd_exec(args):
 
 
 def cmd_tree(args):
+    # skipHidden and maxLines are for h.dumpTree of a plugin from 2026-12-24; an older one ignores them
     opts = json.dumps({
         "maxDepth": args.depth,
+        "skipHidden": not args.hidden,
+        "maxLines": TREE_MAX_LINES,
         "showSize": not args.no_size,
         "showText": not args.no_text,
         "showLayout": args.layout,
@@ -933,7 +937,8 @@ def cmd_find(args):
     substring_mode = tilde != -1 and (equals == -1 or tilde < equals)
 
     # H.find searches by type with findAllWithCriteria and skips layers
-    # hidden inside instances unless --hidden.
+    # hidden inside instances unless --hidden. h.findAsync (a plugin from 2026-12-24) does the same in
+    # slices, so a big page does not freeze Figma; an older plugin has only h.find.
     if substring_mode:
         key, value = args.filter.split("~", 1)
         if key not in ("name", "text"):
@@ -952,7 +957,8 @@ def cmd_find(args):
     code = (
         f"const root = {node_expr(args.node_id, file_ok=True)};"
         f"if (!root) throw new Error('node not found: ' + {json.dumps(args.node_id)});"
-        f"return h.find(root, {json.dumps(query, ensure_ascii=False)});"
+        f"const q = {json.dumps(query, ensure_ascii=False)};"
+        "return h.findAsync ? h.findAsync(root, q) : h.find(root, q);"
     )
     return _run(args, code, quick=True)
 
@@ -1242,6 +1248,9 @@ def build_parser():
     p_tree.add_argument("--no-text", action="store_true")
     p_tree.add_argument("--layout", action="store_true",
                         help="show layoutMode, gap, padding and sizing modes")
+    p_tree.add_argument("--hidden", action="store_true",
+                        help="show layers hidden inside instances too (left out by default: much faster "
+                             f"on a big file); a tree stops at {TREE_MAX_LINES} lines, narrow it with --depth")
 
     p_find = sub.add_parser("find", help="find layers under a node by name, type or text; "
                                          "`page` is the page the designer has open, `file` is every page")

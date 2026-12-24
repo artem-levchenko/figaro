@@ -121,6 +121,15 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   `file` (every page: `h.find` of `figma.root` goes page by page, `h.ck()` between pages, 500 results, each with
   its `page` and `pageId`); `node_expr` refuses `file` for every other command (`refuse_file` for `rm`, `shot`),
   and `libs` takes it as its own argument.
+  `find` and `tree` run as `quick` reads. `find` calls `h.findAsync` (falls back to `h.find` on an older plugin):
+  a search without a type walks in 40 ms slices, with Figma's own `findAll` for each instance's inside (without it
+  the search took twice as long), and puts `figma.skipInvisibleInstanceChildren` back before each
+  pause, so another `--parallel` script or an undo that runs in it sees the old value; it is in `HELPER_READS`,
+  so a script calling it is a read. `tree` sends `skipHidden` and `maxLines` (3000) to `h.dumpTree`; a root
+  that is itself hidden inside an instance is walked without the skip (`hiddenInInstance`).
+  `find file` by `h.findAsync` keeps one slice from page to page and ends up to 0.7 s before the deadline with what
+  it has (`inTime`, `slice.until`), a `⚠` line and exit code 0; `h.find` of `figma.root` still fails there. It
+  prints by the run's own `print`: `CURRENT_PRINT` is another script's when one ran in a pause.
 - `cli_extras.py` — links in arguments, starting the bridge on demand, `inspect`, `shot`, `link`, `image`,
   `--lib`, `exec --shot`, `exec --image` (a file is checked here: format by its bytes, 4096 px, 30 MB), and
   `probe`: before the token goes anywhere, `GET /` must answer as the bridge (`"service": "figaro-bridge"`).
@@ -521,6 +530,8 @@ sends it as `release` instead of `update`, and the bridge refuses `update-now` (
   comments and a template's text stay as they are, and no line moves); it throws at the script's deadline.
   `for … of` and `for … in` aren't guarded: a long one needs `h.ck()`. In a WASM build of QuickJS a guard
   costs ~25 ns a round (1e6 rounds of an empty loop: 73 ms, guarded 98 ms).
+- **A script that changed nothing and worked over `HEAVY_MS` (5 s) with a layer search in its code gets a notice**
+  (`heavySearch`): the time its calls to Figma waited (`makeGate`'s `worked`) is left out, and so are `quick` runs, scripts with a timer of their own and those another script ran beside.
 - **A layer on no page.** Figma keeps a deleted main component or component set while instances use it and
   returns it by id with `parent: null`. `h.node`, `h.resolve` and the script's `getNodeByIdAsync` print a
   warning once per id per run (`warnNoPage`), `inspect` has `noPage: true`, and `remove()` fails with

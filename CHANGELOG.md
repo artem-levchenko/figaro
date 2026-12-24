@@ -9,6 +9,24 @@ file; the release notes say when it has to be imported again.
 
 ## [Unreleased]
 
+### Added
+
+- **A script that spends more than 5 s going through layers is told how to read less.** While it runs, Figma stands
+  still or lags for the designer, and the agent doesn't see that. The reply now says how long it took, and to search
+  one section or frame, to skip the hidden layers of instances, or to use `figaro find`. Only a message, and only
+  after a script that changed nothing.
+
+### Changed
+
+- **`figaro tree` leaves out layers hidden inside instances and stops at 3000 lines.** On a big page it
+  read every hidden layer and froze Figma. `--hidden` shows them; the last lines say
+  that they are left out and when the tree was cut.
+- **`figaro find name=…` searches in slices,** so Figma does not freeze on a big page, and Stop and
+  `--timeout` end it. The results are the same. A search by type or text is one fast call to Figma, as before.
+- **`figaro find file …` that runs out of time gives what it has found** and says how many pages it searched. The
+  first search after a big file was opened loads its pages; at `--timeout` it failed and showed nothing. The exit
+  code is now 0 there, with a `⚠` line: an empty list with that line does not mean that the layer isn't there.
+
 ## [1.18.0] — 2026-12-22
 
 ### Added
