@@ -270,6 +270,12 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     check("nor a script with another beside it: the time can be the other's", (await Promise.all(pair)).map((r) => r.notice || ""), ["", ""]);
     const own = await heard("h.findAsync; const r = h.find; " + busy + "return 1");
     check("a search by h.find is told without the flag it sets itself", [/went through layers/.test(own), /skipInvisible/.test(own)], [true, false]);
+    check("nor a script that only calls h.findAsync, which the notice advises", await heard("h.findAsync; " + busy + "return 1"), "");
+    const slow = { type: "PAGE", id: "0:7", name: "Slow", children: [] };
+    Object.defineProperty(slow, "loadAsync", { value: () => sleep(90) });  // read-only, as Figma's methods are
+    env.figma.root.children = [slow];
+    const pages = await exec(env, "for (const p of figma.root.children) await p.loadAsync(); return 1");
+    check("nor one that only waits for its pages to load", [pages.type, pages.notice], ["result", undefined]);
     check("the hint leaves no undo step", env.api.HISTORY.length, 1);  // the frame's alone
   }
 

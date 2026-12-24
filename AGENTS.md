@@ -126,9 +126,11 @@ Then read `run.jsonl` (commands, errors, the final report) and clean up what it 
   the search took twice as long), and puts `figma.skipInvisibleInstanceChildren` back before each
   pause, so another `--parallel` script or an undo that runs in it sees the old value; it is in `HELPER_READS`,
   so a script calling it is a read. `tree` sends `skipHidden` and `maxLines` (3000) to `h.dumpTree`; a root
-  that is itself hidden inside an instance is walked without the skip (`hiddenInInstance`).
+  that is itself hidden inside an instance is walked without the skip (`hiddenInInstance`). What `tree` left out
+  or cut goes through `print()`, to stderr: agents pipe the tree to `grep` and `head`.
   `find file` by `h.findAsync` keeps one slice from page to page and ends up to 0.7 s before the deadline with what
-  it has (`inTime`, `slice.until`), a `⚠` line and exit code 0; `h.find` of `figma.root` still fails there. It
+  it has (`inTime`, `slice.until`), a `⚠` line and exit code 0, or, with nothing found, fails with the same text:
+  an agent reads `[]` as "not there". `h.find` of `figma.root` still fails there. It
   prints by the run's own `print`: `CURRENT_PRINT` is another script's when one ran in a pause.
 - `cli_extras.py` — links in arguments, starting the bridge on demand, `inspect`, `shot`, `link`, `image`,
   `--lib`, `exec --shot`, `exec --image` (a file is checked here: format by its bytes, 4096 px, 30 MB), and

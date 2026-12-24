@@ -9,7 +9,7 @@ figma.showUI(__html__, { width: UI_WIDTH, height: 70, title: "Figaro Relay", the
 // disk and asks for a re-Run when they differ, because a running plugin keeps
 // the code it started with. Bump it on every change to plugin/ —
 // tests/test_plugin_version.py fails until you do.
-const PLUGIN_VERSION = "2026-12-24.2";
+const PLUGIN_VERSION = "2026-12-24.3";
 
 // What this build can do beyond a plain exec, so the bridge knows which
 // requests it may send (an older build gets `figaro reload` first).
@@ -409,7 +409,8 @@ const HELPERS = {
   // Dump subtree as indented text. For scripts that name none of the options below it is as it always was.
   // The CLI's `tree` adds three: `skipHidden` (true: layers hidden inside instances are left out, as in
   // h.find, which is much faster on a big file; false: they are shown; a number of its own only when set),
-  // `maxLines` (stop there and say so on the last line) and, with either, h.ck() while it walks.
+  // `maxLines` (stop there) and, with either, h.ck() while it walks. What was left out or cut is said by
+  // print(), not in the tree: `figaro tree … | grep` or `| head` would lose a last line.
   dumpTree(node, opts) {
     opts = opts || {};
     const maxDepth = opts.maxDepth == null ? 99 : opts.maxDepth;
@@ -420,7 +421,9 @@ const HELPERS = {
     const ck = (opts.maxLines != null || typeof opts.skipHidden === "boolean") && this && typeof this.ck === "function"
       ? this.ck : null;
     const lines = [];
-    let cut = false, instances = false;
+    let cut = false;
+    let inside = false;     // the root is a layer of an instance: so is all under it
+    let skipped = false;    // an instance's layers were read with its hidden ones left out
     const walk = (n, d) => {
       if (d > maxDepth || cut) return;
       if (lines.length >= maxLines) { cut = true; return; }
@@ -440,7 +443,7 @@ const HELPERS = {
       lines.push(line);
       // the children of a layer at the depth limit are never read: that is the slow part on a big file
       if (d < maxDepth && n.children) {
-        if (n.type === "INSTANCE") instances = true;
+        if (inside || n.type === "INSTANCE") skipped = true;
         for (const c of n.children) walk(c, d + 1);
       }
     };
@@ -448,17 +451,21 @@ const HELPERS = {
       // Nothing awaits between setting the flag and putting it back: no other script sees it.
       const was = figma.skipInvisibleInstanceChildren;
       try {
-        figma.skipInvisibleInstanceChildren = opts.skipHidden && !hiddenInInstance(node);
+        const skip = opts.skipHidden && !hiddenInInstance(node);
+        for (let p = skip ? node.parent : null; p && !inside; p = p.parent) inside = p.type === "INSTANCE";
+        figma.skipInvisibleInstanceChildren = skip;
         walk(node, 0);
+        if (!skip) skipped = false;
       } finally { figma.skipInvisibleInstanceChildren = was; }
     } else {
       walk(node, 0);
+      skipped = false;
     }
-    if (instances && opts.skipHidden === true) {
-      lines.push("(layers hidden inside instances are left out: --hidden shows them)");
-    }
+    const run = this && this[SCRIPT_RUN];
+    const say = run ? run.print : CURRENT_PRINT;
+    if (skipped) say("tree: layers hidden inside instances are left out: --hidden shows them");
     if (cut) {
-      lines.push("⚠ tree: stopped at " + maxLines + " lines, there is more: narrow it with --depth N or " +
+      say("⚠ tree: stopped at " + maxLines + " lines, there is more: narrow it with --depth N or " +
         "name a smaller layer");
     }
     return lines.join("\n");
@@ -1154,13 +1161,14 @@ figma.ui.onmessage = async (msg) => {
 // the designer meanwhile. The agent doesn't see that, so the reply says it and how to read less.
 const HEAVY_MS = 5000;
 const LAYER_SEARCH = /\.\s*(?:findAll|findOne|findChild|findChildren|findAllWithCriteria|findAllByName|findByName|dumpTree|children)\b/;
-const HELPER_SEARCH = /\bh\s*\.\s*find(?:Async)?\b/;  // not an array's own find
+// Not an array's own find, and not h.findAsync: it lets go of Figma as it works, and is what the notice advises.
+const HELPER_SEARCH = /\bh\s*\.\s*find\b/;
 function heavySearch(code, ms) {
   const src = codeOnly(code);
   const raw = LAYER_SEARCH.test(src);
   if (!(raw || HELPER_SEARCH.test(src)) || /\bsetTimeout\b/.test(src)) return null;  // a timer's wait is not work
   const tips = ["search one section or frame, not the page or the file"];
-  // h.find and h.findAsync set the flag themselves
+  // h.find sets the flag itself
   if (!/\bskipInvisibleInstanceChildren\b/.test(src) && raw) {
     tips.push("unless you need hidden layers, set figma.skipInvisibleInstanceChildren = true first and put it back " +
       "in finally (often 10 times faster)");
@@ -4501,7 +4509,8 @@ function hiddenInInstance(node) {
 // `find file …`: page by page, so a big file stops at the script's deadline (h.ck() between
 // pages) and at FIND_FILE_MAX results. Each result says its page.
 // Sliced (h.findAsync, the CLI's), it ends shortly before the deadline instead and gives what it has found: the
-// first search after a big file was opened loads its pages, and failing at the deadline threw it all away.
+// first search after a big file was opened loads its pages, and failing at the deadline threw it all away. When
+// it has found nothing it fails, as an empty answer would say that there is no such layer.
 const FIND_FILE_MAX = 500;
 const FIND_FILE_MARGIN_MS = 700;  // to end the walk's slice and send the reply before the deadline
 async function findInFile(h, q, sliced) {
@@ -4541,8 +4550,10 @@ async function findInFile(h, q, sliced) {
     say("⚠ find file: stopped at " + FIND_FILE_MAX + " layers, there are more: narrow the filter " +
       "(a longer name~, a type=) or search one page");
   } else if (done < pages.length) {
-    say("⚠ find file: --timeout ran out after " + done + " of " + pages.length + " pages, so there may be " +
-      "more: run it again (pages already loaded go faster), give a longer --timeout, or search one page");
+    const text = "find file: --timeout ran out after " + done + " of " + pages.length + " pages, so there may be " +
+      "more: run it again (pages already loaded go faster), give a longer --timeout, or search one page";
+    if (!out.length) throw new Error("aborted: " + text);
+    say("⚠ " + text);
   }
   return out;
 }

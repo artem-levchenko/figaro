@@ -606,14 +606,18 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
       const many = (n) => { const c = []; for (let i = 0; i < n; i++) c.push(box("5:" + i, "L" + i)); return c; };
       env.build(box("4:1", "Big", { children: many(3005) }));
       env.build(box("4:2", "Exact", { children: many(2999) }));
-      const tree = async (id, opts) => (await exec(env, "return h.dumpTree(await h.node('" + id + "'), " + JSON.stringify(opts) + ")")).value.split("\n");
-      let lines = await tree("4:1", { maxLines: 3000 });
-      check("tree stops at the cap and says so on its last line",
-        [lines.length, lines[2999], /^⚠ tree: stopped at 3000 lines.*--depth/.test(lines[3000])], [3001, "  L2998 [FRAME] 5:2998 1×1", true]);
-      lines = await tree("4:2", { maxLines: 3000 });
-      check("…a tree of exactly the cap is whole, with no such line", [lines.length, /stopped/.test(lines[lines.length - 1])], [3000, false]);
-      lines = await tree("4:1", {});
-      check("…and without the option nothing is cut", lines.length, 3006);
+      const tree = async (id, opts) => {
+        const r = await exec(env, "return h.dumpTree(await h.node('" + id + "'), " + JSON.stringify(opts) + ")");
+        return { lines: r.value.split("\n"), logs: r.logs };
+      };
+      let t = await tree("4:1", { maxLines: 3000 });
+      check("tree stops at the cap and says so beside the tree, not in it",
+        [t.lines.length, t.lines[2999], t.logs.length, /⚠ tree: stopped at 3000 lines.*--depth/.test(t.logs[0])],
+        [3000, "  L2998 [FRAME] 5:2998 1×1", 1, true]);
+      t = await tree("4:2", { maxLines: 3000 });
+      check("…a tree of exactly the cap is whole, with no such line", [t.lines.length, t.logs], [3000, []]);
+      t = await tree("4:1", {});
+      check("…and without the option nothing is cut", [t.lines.length, t.logs], [3006, []]);
     }
     {
       // depth: the children of a layer at the depth limit are not read
@@ -669,12 +673,24 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
   {
     const env = makeFigma();
     card(env);
-    const tree = async (o) => (await exec(env, "return h.dumpTree(await h.node('1:1'), " + JSON.stringify(o) + ")")).value;
-    const note = /layers hidden inside instances are left out: --hidden shows them/;
-    const skipped = await tree({ skipHidden: true }), all = await tree({ skipHidden: false });
-    check("tree without the hidden layers of instances says so", [/Spinner/.test(skipped), note.test(skipped)], [false, true]);
-    check("…with them, or with no instance opened, it says nothing",
-      [/Spinner/.test(all), note.test(all), note.test(await tree({ skipHidden: true, maxDepth: 1 }))], [true, false, false]);
+    const NOTE = /layers hidden inside instances are left out: --hidden shows them/;
+    // [the hidden layer is in the tree, the note is in the tree, the note is printed]
+    const tree = async (id, o, name) => {
+      const r = await exec(env, "return h.dumpTree(await h.node('" + id + "'), " + JSON.stringify(o) + ")");
+      return [r.value.includes(name || "Spinner"), NOTE.test(r.value), r.logs.filter((l) => NOTE.test(l)).length];
+    };
+    check("tree without the hidden layers of instances says so, beside the tree", await tree("1:1", { skipHidden: true }), [false, false, 1]);
+    check("…with them it says nothing", await tree("1:1", { skipHidden: false }), [true, false, 0]);
+    check("…nor with no instance opened", await tree("1:1", { skipHidden: true, maxDepth: 1 }), [false, false, 0]);
+    check("…nor for a script that names no option", await tree("1:1", {}), [true, false, 0]);
+    const box = (id, name, extra) => Object.assign({ id, name, type: "FRAME", width: 1, height: 1, children: [] }, extra);
+    env.build(box("8:1", "Inst", { type: "INSTANCE", children: [
+      box("8:2", "Row", { children: [box("8:3", "Ghost", { visible: false })] }),
+      box("8:4", "Off", { visible: false, children: [box("8:5", "Nested", { type: "INSTANCE", children: [box("8:6", "Dim", { visible: false })] })] })] }));
+    check("a root that is a layer of an instance: its hidden layers are left out, and it says so",
+      await tree("8:2", { skipHidden: true }, "Ghost"), [false, false, 1]);
+    check("a root hidden inside an instance: all is shown, an instance in it too, and nothing says otherwise",
+      await tree("8:4", { skipHidden: true }, "Dim"), [true, false, 0]);
     // a flag left on by a script before: Figma refuses to read a layer hidden inside an instance
     const spinner = env.nodes.get("I1:3;5:2");
     Object.defineProperty(spinner, "visible", { get() { if (env.figma.skipInvisibleInstanceChildren) throw new Error("does not exist"); return false; } });
@@ -715,6 +731,9 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     check("find file by findAsync: out of time, it gives what it has found and says how many pages it searched",
       [r.type, (r.value || []).map((x) => x.id), later, r.logs.filter((l) => /ran out after 1 of 3 pages/.test(l)).length],
       ["result", ["1:2"], 0, 1]);
+    r = await exec(env, "return h.findAsync(await h.resolve('file'), {nameHas: 'No such layer'})", { timeout: 1.2 });
+    check("…with nothing found and pages left it fails, with the same text",
+      [r.type, /^aborted: find file: --timeout ran out after 1 of 3 pages, so there may be more/.test(r.text), later], ["error", true, 0]);
     p2.loadAsync = async () => { throw new Error("no such page"); };
     r = await exec(env, "return h.findAsync(await h.resolve('file'), {nameHas: 'Button'})");
     check("…a page that fails to load is still an error", [r.type, /no such page/.test(r.text)], ["error", true]);
@@ -783,6 +802,10 @@ process.exitCode = 1;  // a check that hangs must not pass: only the end sets 0
     r = await exec(env, "return h.find(await h.resolve('file'), {nameHas: 'Item'})");
     check("find file stops at 500 layers and says so",
       [r.value.length, r.logs.filter((l) => /stopped at 500 layers/.test(l)).length], [500, 1]);
+    r = await exec(env, "return h.findAsync(await h.resolve('file'), {nameHas: 'Item'})");
+    check("…by findAsync too", [r.value.length, r.logs.filter((l) => /stopped at 500 layers/.test(l)).length], [500, 1]);
+    r = await exec(env, "return h.findAsync(await h.resolve('file'), {nameHas: 'No such layer'})");
+    check("a whole file searched with nothing found is an empty answer, not an error", [r.type, r.value, r.logs], ["result", [], []]);
   }
 
   console.log(failed ? `\n${failed} FAILED` : "\nall command checks passed");
